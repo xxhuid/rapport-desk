@@ -150,6 +150,46 @@ impl SendInputInjector {
     }
 }
 
+/// Posts each UTF-16 unit of `s` as WM_CHAR.
+fn post_chars(hwnd: HWND, s: &str) -> Result<(), InputError> {
+    for unit in s.encode_utf16() {
+        // SAFETY: posting a message to a window handle; a stale handle
+        // makes the call fail, which we report.
+        unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(usize::from(unit)), LPARAM(1)) }
+            .map_err(|e| InputError::Platform(format!("PostMessageW(WM_CHAR): {e}")))?;
+    }
+    Ok(())
+}
+
+/// How long the target gets to read the clipboard after Ctrl+V before we
+/// put the user's content back.
+const PASTE_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+
+impl SendInputInjector {
+    /// Pastes `s` and restores the clipboard. Returns false (and touches
+    /// nothing) if the clipboard holds anything we could not restore.
+    fn paste_restoring(&mut self, s: &str) -> bool {
+        let Some(saved) = crate::windows_clipboard::save_if_plain_text() else {
+            return false;
+        };
+        if !crate::windows_clipboard::set_text(s) {
+            crate::windows_clipboard::restore(&saved);
+            return false;
+        }
+        // Ctrl+V with physical keys; not recorded in keys_down because both
+        // are released immediately.
+        const CTRL: u32 = 0xE0;
+        const V: u32 = 0x19;
+        let seq = [(CTRL, true), (V, true), (V, false), (CTRL, false)];
+        let inputs: Result<Vec<INPUT>, InputError> =
+            seq.iter().map(|&(k, d)| Self::key_input(k, d)).collect();
+        let sent = inputs.and_then(|v| Self::send(&v)).is_ok();
+        std::thread::sleep(PASTE_SETTLE);
+        crate::windows_clipboard::restore(&saved);
+        sent
+    }
+}
+
 /// The control with keyboard focus inside the foreground window (falls
 /// back to the foreground window itself).
 fn focused_window() -> Option<HWND> {
@@ -213,12 +253,22 @@ impl InputInjector for SendInputInjector {
         // delivered all 15 lines intact in both modes, including CJK and
         // emoji. WM_CHAR bypasses the keyboard queue and the IME, and does
         // not touch the user's clipboard.
+        //
+        // Exception: characters outside the BMP (emoji, rare CJK) arrive as
+        // two WM_CHAR halves, which WeChat dropped and cmd garbled (T1-5).
+        // Those segments are pasted via the clipboard when it can be
+        // restored exactly (see `windows_clipboard`); otherwise they are
+        // still posted as WM_CHAR, best effort.
         let hwnd = focused_window().ok_or(InputError::Blocked)?;
-        for unit in text.encode_utf16() {
-            // SAFETY: posting a message to a window handle; a stale handle
-            // makes the call fail, which we report.
-            unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(usize::from(unit)), LPARAM(1)) }
-                .map_err(|e| InputError::Platform(format!("PostMessageW(WM_CHAR): {e}")))?;
+        for seg in crate::split_supplementary(text) {
+            match seg {
+                crate::TextSegment::Bmp(s) => post_chars(hwnd, s)?,
+                crate::TextSegment::Supplementary(s) => {
+                    if !self.paste_restoring(s) {
+                        post_chars(hwnd, s)?;
+                    }
+                }
+            }
         }
         // Posted messages and SendInput key events travel through different
         // queues; give the target a moment so a following key (e.g. Enter)
