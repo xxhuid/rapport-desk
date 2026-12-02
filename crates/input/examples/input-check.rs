@@ -33,8 +33,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("cursor") => cursor(),
         Some("type") => typing(),
         Some("unicode") => unicode_experiment(),
+        Some("app") => app_line(),
         _ => {
-            eprintln!("usage: input-check cursor | type | unicode");
+            eprintln!("usage: input-check cursor | type | unicode | app");
             Ok(())
         }
     }
@@ -275,7 +276,9 @@ fn unicode_experiment() -> Result<(), Box<dyn std::error::Error>> {
         };
     let saved = clipboard_text();
 
-    for method in ["sendinput", "wmchar", "paste"] {
+    // "text" is the library's text mode (WM_CHAR since the T1-5 follow-up);
+    // "paste" is the clipboard alternative kept for comparison.
+    for method in ["text", "paste"] {
         // Headers are plain ASCII, which arrived intact in T1-5 under the IME.
         inj.text(&format!("== {method} =="))?;
         enter(&mut inj)?;
@@ -283,8 +286,7 @@ fn unicode_experiment() -> Result<(), Box<dyn std::error::Error>> {
         for (label, ch) in UNICODE_SAMPLES {
             let line = format!("{label} {ch}");
             match method {
-                "sendinput" => inj.text(&line)?,
-                "wmchar" => post_chars(&line),
+                "text" => inj.text(&line)?,
                 _ => paste(&mut inj, &line)?,
             }
             std::thread::sleep(Duration::from_millis(30));
@@ -300,41 +302,7 @@ fn unicode_experiment() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The window that has keyboard focus inside the foreground window.
-#[cfg(windows)]
-fn focused_hwnd() -> windows::Win32::Foundation::HWND {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
-    };
-    // SAFETY: plain getters; GUITHREADINFO.cbSize set as required.
-    unsafe {
-        let fg = GetForegroundWindow();
-        let tid = GetWindowThreadProcessId(fg, None);
-        let mut gi = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        if GetGUIThreadInfo(tid, &mut gi).is_ok() && !gi.hwndFocus.is_invalid() {
-            gi.hwndFocus
-        } else {
-            fg
-        }
-    }
-}
-
-/// Method 2: post WM_CHAR straight to the focused control.
-#[cfg(windows)]
-fn post_chars(text: &str) {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CHAR};
-    let hwnd = focused_hwnd();
-    for unit in text.encode_utf16() {
-        // SAFETY: posting a message to a window handle; harmless if invalid.
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(usize::from(unit)), LPARAM(1)) };
-    }
-}
-
-/// Method 3: clipboard + Ctrl+V.
+/// Alternative: clipboard + Ctrl+V.
 #[cfg(windows)]
 fn paste(
     inj: &mut Box<dyn rapport_input::InputInjector>,
@@ -404,4 +372,23 @@ fn clipboard_text() -> Option<String> {
         let _ = CloseClipboard();
         out
     }
+}
+
+/// Types one line into whatever window has focus, WITHOUT pressing Enter,
+/// so it is safe to try in terminals, browsers and chat apps.
+#[cfg(windows)]
+fn app_line() -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+    println!("Click into a text field of the app to test. Typing (no Enter) starts in 5 s...");
+    for i in (1..=5).rev() {
+        println!("  {i}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let mut inj = rapport_input::create()?;
+    inj.text("Rapport 你好，灵犀！ äöü ñ 日本語 한국어 🙂")?;
+    println!(
+        "
+Expected: Rapport 你好，灵犀！ äöü ñ 日本語 한국어 🙂"
+    );
+    Ok(())
 }

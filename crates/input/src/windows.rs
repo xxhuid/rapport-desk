@@ -3,7 +3,8 @@
 //! * Keys are injected as **scancodes** (`KEYEVENTF_SCANCODE`), i.e. physical
 //!   positions: the active keyboard layout on this machine decides which
 //!   character results, exactly like a local keyboard.
-//! * Text mode uses `KEYEVENTF_UNICODE`, bypassing layout and IME.
+//! * Text mode posts `WM_CHAR` to the focused control, bypassing layout and
+//!   IME (Unicode key events were garbled by Microsoft Pinyin; see `text`).
 //! * Absolute moves target the virtual desktop (`MOUSEEVENTF_VIRTUALDESK`),
 //!   so every monitor is reachable. The process must be Per-Monitor DPI
 //!   Aware V2 (see `rapport_capture::windows::init_process`) so that display
@@ -21,22 +22,27 @@ use crate::keymap::{self, special};
 use crate::{DisplayRect, InputError, InputInjector, LockState, MouseButton, MouseEvent};
 use std::collections::HashSet;
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
-    MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_NUMLOCK,
-    VK_PAUSE, VK_SCROLL,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_NUMLOCK, VK_PAUSE,
+    VK_SCROLL,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW,
+    WM_CHAR,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     XBUTTON1, XBUTTON2,
 };
 
-/// Pause between characters in Unicode text mode (see `text`).
-const TEXT_CHAR_GAP: std::time::Duration = std::time::Duration::from_millis(1);
+/// Pause after posting text so following key events do not overtake it.
+const TEXT_SETTLE: std::time::Duration = std::time::Duration::from_millis(15);
 
 /// HID usages of the lock keys.
 const HID_CAPS: u32 = 0x39;
@@ -144,6 +150,28 @@ impl SendInputInjector {
     }
 }
 
+/// The control with keyboard focus inside the foreground window (falls
+/// back to the foreground window itself).
+fn focused_window() -> Option<HWND> {
+    // SAFETY: plain getters; GUITHREADINFO.cbSize is set as required.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return None;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        let mut gi = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut gi).is_ok() && !gi.hwndFocus.is_invalid() {
+            Some(gi.hwndFocus)
+        } else {
+            Some(fg)
+        }
+    }
+}
+
 /// Converts a virtual-desktop pixel to SendInput's 0..65535 absolute units.
 ///
 /// Windows maps an absolute value `n` back to pixel `floor(n * size / 65536)`
@@ -177,40 +205,25 @@ impl InputInjector for SendInputInjector {
     }
 
     fn text(&mut self, text: &str) -> Result<(), InputError> {
-        // One character per SendInput call, with a short pause; a surrogate
-        // pair stays in one call. KNOWN ISSUE (T1-5): with Microsoft Pinyin
-        // active (even in its English mode) characters from U+00F1 onward
-        // arrive in Notepad as U+FFFD, both batched and one at a time. The
-        // IME is the main suspect; tracked as a 1.6 follow-up.
-        let mut buf = [0u16; 2];
-        for (i, ch) in text.chars().enumerate() {
-            if i > 0 {
-                std::thread::sleep(TEXT_CHAR_GAP);
-            }
-            let mut inputs = Vec::with_capacity(4);
-            for &unit in ch.encode_utf16(&mut buf).iter() {
-                for up in [false, true] {
-                    let flags = if up {
-                        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
-                    } else {
-                        KEYEVENTF_UNICODE
-                    };
-                    inputs.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: unit,
-                                dwFlags: flags,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    });
-                }
-            }
-            Self::send(&inputs)?;
+        // Post WM_CHAR to the control that has keyboard focus instead of
+        // injecting VK_PACKET key events. T1-5 follow-up experiment: with
+        // Microsoft Pinyin active (Chinese or English mode), VK_PACKET
+        // injection garbled roughly half of 15 test lines, at random
+        // positions and even ASCII digits; WM_CHAR (and clipboard paste)
+        // delivered all 15 lines intact in both modes, including CJK and
+        // emoji. WM_CHAR bypasses the keyboard queue and the IME, and does
+        // not touch the user's clipboard.
+        let hwnd = focused_window().ok_or(InputError::Blocked)?;
+        for unit in text.encode_utf16() {
+            // SAFETY: posting a message to a window handle; a stale handle
+            // makes the call fail, which we report.
+            unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(usize::from(unit)), LPARAM(1)) }
+                .map_err(|e| InputError::Platform(format!("PostMessageW(WM_CHAR): {e}")))?;
         }
+        // Posted messages and SendInput key events travel through different
+        // queues; give the target a moment so a following key (e.g. Enter)
+        // does not overtake the text.
+        std::thread::sleep(TEXT_SETTLE);
         Ok(())
     }
 
