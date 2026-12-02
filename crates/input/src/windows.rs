@@ -35,6 +35,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     XBUTTON1, XBUTTON2,
 };
 
+/// Pause between characters in Unicode text mode (see `text`).
+const TEXT_CHAR_GAP: std::time::Duration = std::time::Duration::from_millis(1);
+
 /// HID usages of the lock keys.
 const HID_CAPS: u32 = 0x39;
 const HID_NUM: u32 = 0x53;
@@ -174,29 +177,41 @@ impl InputInjector for SendInputInjector {
     }
 
     fn text(&mut self, text: &str) -> Result<(), InputError> {
-        let mut inputs = Vec::with_capacity(text.len() * 2);
-        for unit in text.encode_utf16() {
-            for up in [false, true] {
-                let flags = if up {
-                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
-                } else {
-                    KEYEVENTF_UNICODE
-                };
-                inputs.push(INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(0),
-                            wScan: unit,
-                            dwFlags: flags,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                });
+        // One character per SendInput call, with a short pause. The
+        // character travels with the VK_PACKET key event and is only
+        // recovered if the target window processes events promptly; a large
+        // batch (T1-5: 64 events at once) garbled every character after
+        // the first ~20 into U+FFFD. A surrogate pair stays in one call.
+        let mut buf = [0u16; 2];
+        for (i, ch) in text.chars().enumerate() {
+            if i > 0 {
+                std::thread::sleep(TEXT_CHAR_GAP);
             }
+            let mut inputs = Vec::with_capacity(4);
+            for &unit in ch.encode_utf16(&mut buf).iter() {
+                for up in [false, true] {
+                    let flags = if up {
+                        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                    } else {
+                        KEYEVENTF_UNICODE
+                    };
+                    inputs.push(INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0),
+                                wScan: unit,
+                                dwFlags: flags,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    });
+                }
+            }
+            Self::send(&inputs)?;
         }
-        Self::send(&inputs)
+        Ok(())
     }
 
     fn mouse(&mut self, event: MouseEvent) -> Result<(), InputError> {
