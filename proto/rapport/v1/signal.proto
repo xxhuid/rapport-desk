@@ -1,0 +1,81 @@
+syntax = "proto3";
+
+package rapport.v1;
+
+import "rapport/v1/common.proto";
+import "rapport/v1/peer.proto";
+
+// Contract for docs/protocol.md. Changes require owner approval (AGENTS.md §9.3).
+// Only additive, backward-compatible changes: never renumber, remove or repurpose fields.
+
+message SignalMessage {
+  oneof body {
+    ServerHello server_hello = 1;
+    ClientHello client_hello = 2;
+    Register register = 3;
+    Registered registered = 4;
+    Login login = 5;
+    LoggedIn logged_in = 6;
+    Heartbeat heartbeat = 7;
+    HeartbeatAck heartbeat_ack = 8;
+    WatchPresence watch_presence = 9;
+    UnwatchPresence unwatch_presence = 10;
+    Presence presence = 11;
+    PeerEnvelope peer = 12;
+    TurnCredentials turn_credentials = 13;
+    TurnRefresh turn_refresh = 14;
+    Error error = 15;
+  }
+}
+
+message ServerHello {
+  uint64 server_time_s = 1;
+  bytes nonce = 2;                // 32 字节
+  uint32 min_protocol_major = 3;
+  uint32 max_protocol_major = 4;
+  uint32 protocol_minor = 5;
+  string min_client_version = 6;
+  string server_id = 7;
+}
+
+message ClientHello {
+  VersionInfo version = 1;
+  string locale = 2;              // BCP 47，如 "zh-CN"
+}
+
+message Register {
+  bytes device_pk = 1;            // Ed25519，32 字节
+  bytes signature = 2;            // register_sig
+}
+message Registered { string device_id = 1; }
+
+message Login {
+  string device_id = 1;
+  bytes device_pk = 2;
+  bytes signature = 3;            // login_sig
+}
+message LoggedIn {
+  string device_id = 1;
+  uint32 heartbeat_interval_s = 2;
+  uint32 session_ttl_s = 3;
+}
+
+message Heartbeat {}
+message HeartbeatAck { uint64 server_time_s = 1; }
+
+message WatchPresence { string device_id = 1; }
+message UnwatchPresence { string device_id = 1; }
+message Presence { string device_id = 1; bool online = 2; }
+
+message TurnServer {
+  string region = 1;              // "hk", "fra", "usw"
+  repeated string urls = 2;       // turn:/turns: URL
+}
+message TurnCredentials {
+  bytes session_id = 1;
+  string username = 2;
+  string password = 3;
+  uint64 expires_at_s = 4;
+  repeated TurnServer servers = 5;
+}
+message TurnRefresh { bytes session_id = 1; }

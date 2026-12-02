@@ -1,0 +1,186 @@
+syntax = "proto3";
+
+package rapport.v1;
+
+import "rapport/v1/common.proto";
+import "rapport/v1/peer.proto";
+
+// Contract for docs/protocol.md. Changes require owner approval (AGENTS.md §9.3).
+// Only additive, backward-compatible changes: never renumber, remove or repurpose fields.
+
+enum Permission {
+  PERMISSION_UNSPECIFIED = 0;
+  PERMISSION_VIEW = 1;
+  PERMISSION_INPUT = 2;
+  PERMISSION_CLIPBOARD = 3;
+  PERMISSION_FILE = 4;
+  PERMISSION_REBOOT = 5;
+}
+
+message DisplayInfo {
+  uint32 display_id = 1;
+  string name = 2;
+  int32 x = 3;                    // 虚拟桌面中的位置（物理像素）
+  int32 y = 4;
+  uint32 width = 5;               // 物理像素
+  uint32 height = 6;
+  uint32 scale_percent = 7;       // 100 / 125 / 150 ...
+  bool primary = 8;
+}
+
+enum QualityMode {
+  QUALITY_MODE_UNSPECIFIED = 0;
+  QUALITY_AUTO = 1;
+  QUALITY_CLARITY = 2;
+  QUALITY_SMOOTH = 3;
+}
+
+enum PathPolicy {
+  PATH_POLICY_UNSPECIFIED = 0;
+  PATH_DIRECT_FIRST = 1;          // ICE 默认
+  PATH_BEST_MEASURED = 2;         // 并行建立、按实测择优【待定】
+}
+
+enum PathType {
+  PATH_TYPE_UNSPECIFIED = 0;
+  PATH_LAN = 1;
+  PATH_DIRECT_V6 = 2;
+  PATH_DIRECT_V4 = 3;
+  PATH_RELAY_UDP = 4;
+  PATH_RELAY_TCP = 5;
+  PATH_RELAY_TLS = 6;
+}
+
+message ControlMessage {
+  oneof body {
+    SessionHello session_hello = 1;
+    SessionHelloAck session_hello_ack = 2;
+    Ping ping = 3;
+    Pong pong = 4;
+    DisplayList display_list = 5;
+    SelectDisplay select_display = 6;
+    QualitySettings quality = 7;
+    CursorShape cursor_shape = 8;
+    PermissionsUpdate permissions = 9;
+    RestoreTokenIssue restore_token = 10;
+    RebootRequest reboot_request = 11;
+    RebootAck reboot_ack = 12;
+    SendSas send_sas = 13;
+    PathReport path_report = 14;
+    Notice notice = 15;
+    Hangup hangup = 16;
+  }
+}
+
+message SessionHello {
+  repeated string features = 1;
+  PathPolicy path_policy = 2;
+  repeated Permission requested_permissions = 3;
+  uint32 preferred_display_id = 4;
+}
+message SessionHelloAck {
+  repeated string features = 1;
+  repeated Permission granted_permissions = 2;
+  repeated DisplayInfo displays = 3;
+  uint32 active_display_id = 4;
+  bytes restore_token = 5;
+  uint32 restore_token_ttl_after_disconnect_s = 6;
+}
+message Ping { uint64 seq = 1; uint64 sent_at_ms = 2; }
+message Pong { uint64 seq = 1; uint64 echo_sent_at_ms = 2; }
+message DisplayList { repeated DisplayInfo displays = 1; uint32 active_display_id = 2; }
+message SelectDisplay { uint32 display_id = 1; }
+message QualitySettings { QualityMode mode = 1; uint32 max_fps = 2; uint32 max_bitrate_kbps = 3; }
+message CursorShape {
+  uint32 shape_id = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 hotspot_x = 4;
+  uint32 hotspot_y = 5;
+  bytes rgba = 6;                 // width*height*4
+}
+message PermissionsUpdate { repeated Permission granted = 1; }
+message RestoreTokenIssue { bytes token = 1; uint32 ttl_after_disconnect_s = 2; }
+message RebootRequest {}
+message RebootAck { bool accepted = 1; }
+message SendSas {}
+message PathReport {
+  PathType path = 1;
+  string relay_region = 2;
+  uint32 rtt_ms = 3;
+  uint32 loss_permille = 4;
+  uint32 bitrate_kbps = 5;
+}
+enum NoticeLevel { NOTICE_LEVEL_UNSPECIFIED = 0; NOTICE_INFO = 1; NOTICE_WARNING = 2; }
+enum NoticeKind {
+  NOTICE_KIND_UNSPECIFIED = 0;
+  PERMISSION_DENIED_NOTICE = 1;   // 无权限，消息被丢弃
+  PEER_SCREEN_LOCKED = 2;         // 对方已锁屏
+  PEER_SECURE_DESKTOP = 3;        // 对方处于登录界面 / UAC
+  PEER_USER_CHANGED_PERMISSIONS = 4;
+  PEER_DISPLAY_CHANGED = 5;
+}
+message Notice { NoticeLevel level = 1; NoticeKind kind = 2; map<string, string> args = 3; }
+
+message InputMessage {
+  oneof body {
+    KeyEvent key = 1;
+    TextInput text = 2;
+    MouseMove mouse_move = 3;
+    MouseMoveRelative mouse_move_relative = 4;
+    MouseButtonEvent mouse_button = 5;
+    MouseWheel mouse_wheel = 6;
+    ReleaseAll release_all = 7;
+    // 100–199 预留：TouchEvent、PenEvent ...
+  }
+}
+message LockState { bool caps = 1; bool num = 2; bool scroll = 3; }
+message KeyEvent { uint32 hid_usage = 1; bool down = 2; LockState lock_state = 3; }
+message TextInput { string text = 1; }
+message MouseMove { uint32 display_id = 1; uint32 x = 2; uint32 y = 3; }   // 0–65535
+message MouseMoveRelative { int32 dx = 1; int32 dy = 2; }
+enum MouseButton {
+  MOUSE_BUTTON_UNSPECIFIED = 0;
+  MOUSE_LEFT = 1;
+  MOUSE_RIGHT = 2;
+  MOUSE_MIDDLE = 3;
+  MOUSE_BACK = 4;
+  MOUSE_FORWARD = 5;
+}
+message MouseButtonEvent { MouseButton button = 1; bool down = 2; }
+message MouseWheel { int32 delta_x = 1; int32 delta_y = 2; }              // 1/120 格
+message ReleaseAll {}
+
+message CursorMessage {
+  oneof body { CursorPosition position = 1; }
+}
+message CursorPosition { uint32 display_id = 1; uint32 x = 2; uint32 y = 3; uint32 shape_id = 4; bool visible = 5; }
+
+message ClipboardMessage {
+  oneof body {
+    ClipboardUpdate update = 1;
+    ClipboardChunk chunk = 2;
+  }
+}
+message ClipboardUpdate { uint64 update_id = 1; string text = 2; uint32 total_chunks = 3; }  // total_chunks > 0 表示后续分块
+message ClipboardChunk { uint64 update_id = 1; uint32 index = 2; bytes data = 3; }
+
+message FileMessage {
+  oneof body {
+    FileOffer offer = 1;
+    FileAccept accept = 2;
+    FileReject reject = 3;
+    FileChunk chunk = 4;
+    FileComplete complete = 5;
+    FileVerified verified = 6;
+    FileCancel cancel = 7;
+  }
+}
+enum FileDirection { FILE_DIRECTION_UNSPECIFIED = 0; FILE_C_TO_A = 1; FILE_A_TO_C = 2; }
+message FileOffer { uint64 transfer_id = 1; string name = 2; uint64 size = 3; bytes sha256 = 4; FileDirection direction = 5; }
+message FileAccept { uint64 transfer_id = 1; uint64 resume_offset = 2; }
+message FileReject { uint64 transfer_id = 1; ErrorCode reason = 2; }
+message FileChunk { uint64 transfer_id = 1; uint64 offset = 2; bytes data = 3; }
+message FileComplete { uint64 transfer_id = 1; }
+message FileVerified { uint64 transfer_id = 1; }
+message FileCancel { uint64 transfer_id = 1; ErrorCode reason = 2; }

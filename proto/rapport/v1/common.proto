@@ -1,0 +1,69 @@
+syntax = "proto3";
+
+package rapport.v1;
+
+// Contract for docs/protocol.md. Changes require owner approval (AGENTS.md §9.3).
+// Only additive, backward-compatible changes: never renumber, remove or repurpose fields.
+
+enum Platform {
+  PLATFORM_UNSPECIFIED = 0;
+  PLATFORM_WINDOWS = 1;
+  PLATFORM_MACOS = 2;
+  PLATFORM_LINUX = 3;
+}
+
+message VersionInfo {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+  string client_version = 3;      // SemVer
+  Platform platform = 4;
+  repeated string features = 5;   // "video.h264", "auth.opaque", ...
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  INTERNAL = 1;
+  MALFORMED_MESSAGE = 2;
+  RATE_LIMITED = 3;
+  UNEXPECTED_MESSAGE = 4;
+  PROTOCOL_UNSUPPORTED = 10;
+  UPGRADE_REQUIRED = 11;
+  INVALID_SIGNATURE = 20;
+  DEVICE_UNKNOWN = 21;
+  DEVICE_KEY_MISMATCH = 22;
+  DEVICE_REVOKED = 23;
+  REPLACED_BY_NEW_LOGIN = 24;
+  ID_EXHAUSTED = 25;
+  REGISTRATION_TIMEOUT = 26;
+  PEER_OFFLINE = 30;
+  PEER_NOT_FOUND = 31;
+  NOT_ALLOWED = 32;
+  USER_DECLINED = 33;
+  PEER_BUSY = 34;
+  SESSION_UNKNOWN = 35;
+  CONNECT_TIMEOUT = 36;
+  AUTH_FAILED = 40;
+  AUTH_LOCKED = 41;
+  TOTP_REQUIRED = 42;
+  TOTP_INVALID = 43;
+  AUTH_METHOD_UNAVAILABLE = 44;
+  IDENTITY_CHANGED = 45;
+  RESUME_REJECTED = 46;
+  SEALED_DECRYPT_FAILED = 50;
+  FINGERPRINT_MISMATCH = 51;
+  ICE_FAILED = 52;
+  TURN_CREDENTIALS_EXPIRED = 53;
+  PERMISSION_DENIED = 60;
+  SESSION_TIMEOUT = 61;
+  ENDED_BY_PEER = 62;
+  ENDED_BY_LOCAL_USER = 63;
+}
+
+message Error {
+  ErrorCode code = 1;
+  reserved 2;                     // 原 detail，改为 args + debug
+  map<string, string> args = 5;   // 文案参数，键名在 locales 中定义
+  string debug = 6;               // 英文诊断信息，只进日志
+  uint32 retry_after_s = 3;
+  bytes session_id = 4;           // 与会话相关时填写
+}

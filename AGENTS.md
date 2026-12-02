@@ -125,7 +125,7 @@ rapport-desk/
 
 ## 8. Git 与提交
 
-- `main` 受保护；在功能分支开发（`feat/…`、`fix/…`、`docs/…`），CI 通过后合并。
+- **不直接推送 `main`**：在功能分支开发（`feat/…`、`fix/…`、`docs/…`），开 PR，CI 全绿后 squash 合并。私有仓库在 GitHub 免费账号下无法设置分支保护，这条靠约定执行，所有参与者（人和 AI）都必须遵守。
 - 提交信息用 Conventional Commits，英文，如 `feat(signal): add device heartbeat`。
 - **提交信息和 PR 中不加任何 AI 署名**（不加 `Co-Authored-By: Claude` 等）。
 - 不提交机密：`.env`、私钥、证书、`config.json`（netprobe 等工具的真实配置）。
