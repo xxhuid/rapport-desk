@@ -38,6 +38,12 @@ pub fn default_dll_path() -> Option<PathBuf> {
     DLL_NAMES.iter().map(|n| dir.join(n)).find(|p| p.is_file())
 }
 
+/// Leave cores for capture, networking and the rest of the system.
+fn encoder_threads() -> u16 {
+    let n = std::thread::available_parallelism().map_or(2, |n| n.get());
+    u16::try_from((n / 2).clamp(1, 4)).unwrap_or(1)
+}
+
 pub struct OpenH264Encoder {
     cfg: EncoderConfig,
     converter: Converter,
@@ -69,7 +75,13 @@ impl OpenH264Encoder {
                 cfg.fps.saturating_mul(cfg.keyframe_interval_s.max(1)),
             ))
             // Never drop frames on its own: the sender decides the frame rate.
-            .skip_frames(false);
+            .skip_frames(false)
+            // Note: OpenH264 forces scene-change detection on in screen-content
+            // mode (it overrides `scene_change_detect(false)`), so this path
+            // can emit extra IDR frames on large screen changes (T1-3).
+            // T1-3: single-threaded encoding took 40-117 ms per 1080p frame
+            // during video playback.
+            .num_threads(encoder_threads());
         let encoder = H264Encoder::with_api_config(api, h264cfg)
             .map_err(|e| EncoderError::Failed(format!("OpenH264 init: {e}")))?;
         Self::finish(device, in_size, cfg, encoder).map_err(EncoderError::Failed)
