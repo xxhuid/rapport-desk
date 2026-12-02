@@ -1,0 +1,47 @@
+# cargo-deny: advisories (replaces a separate `cargo audit`), licenses,
+# banned crates and sources. See AGENTS.md §3 and §10.
+
+[graph]
+all-features = true
+
+[advisories]
+# Every RustSec advisory fails the build; unmaintained crates are reported
+# for workspace dependencies only.
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+# Until the project's own license is decided, only licenses compatible with
+# both closed and open source are allowed (AGENTS.md §10).
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CC0-1.0",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+# Our own crates are `publish = false` and have no license yet.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

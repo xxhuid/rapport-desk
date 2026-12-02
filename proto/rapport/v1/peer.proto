@@ -1,0 +1,112 @@
+syntax = "proto3";
+
+package rapport.v1;
+
+import "rapport/v1/common.proto";
+
+// Contract for docs/protocol.md. Changes require owner approval (AGENTS.md §9.3).
+// Only additive, backward-compatible changes: never renumber, remove or repurpose fields.
+
+message PeerEnvelope {
+  bytes session_id = 1;           // 16 字节
+  string from_device_id = 2;      // 由信令覆盖填写
+  string to_device_id = 3;
+  oneof body {
+    ConnectRequest connect_request = 10;
+    ConnectAccept connect_accept = 12;
+    ConnectReject connect_reject = 13;
+    // 认证消息：以发送方原始字节嵌套，便于计算转录哈希（7.1）
+    bytes opaque_ke1 = 20;
+    bytes opaque_ke2 = 21;
+    bytes opaque_ke3 = 22;
+    bytes spake2_msg = 23;          // Spake2Msg
+    bytes spake2_confirm = 24;      // Spake2Confirm
+    bytes device_auth1 = 25;        // DeviceAuth1
+    bytes device_auth2 = 26;        // DeviceAuth2
+    bytes device_auth3 = 27;        // DeviceAuth3
+    Sealed sealed = 30;
+    Hangup hangup = 31;
+  }
+  // 认证消息的最后一条可以与随后的几条密封消息同包发送（按 seq 顺序）
+  repeated Sealed piggyback_sealed = 40;
+  // 仅 S→A，随 connect_request 一起；客户端发送时填写会被信令丢弃
+  PeerContext peer_context = 41;
+}
+
+enum AuthMethod {
+  AUTH_METHOD_UNSPECIFIED = 0;
+  AUTH_OPAQUE = 1;
+  AUTH_SPAKE2 = 2;
+  AUTH_DEVICE = 3;
+}
+
+message ConnectRequest {
+  string target_device_id = 1;
+  bytes controller_pk = 2;
+  VersionInfo version = 3;
+  repeated AuthMethod preferred_auth = 4;
+  bytes resume_session_id = 5;    // 断线恢复时填写
+}
+
+message PeerContext {
+  string controller_device_id = 1;
+  string controller_ip = 2;
+  string controller_country = 3;  // ISO 3166-1 alpha-2，可能为空
+}
+
+message ConnectAccept {
+  bytes agent_pk = 1;
+  VersionInfo version = 2;
+  AuthMethod auth_method = 3;
+}
+
+message ConnectReject {
+  ErrorCode code = 1;
+  uint32 retry_after_s = 2;
+}
+
+message Spake2Msg {
+  bytes message = 1;
+  bytes confirm_mac = 2;          // 仅 A→C 时填写
+}
+message Spake2Confirm { bytes confirm_mac = 1; }
+
+message DeviceAuth1 { bytes ephemeral_pk = 1; }          // X25519
+message DeviceAuth2 { bytes ephemeral_pk = 1; bytes signature = 2; bytes confirm_mac = 3; }
+message DeviceAuth3 { bytes signature = 1; bytes confirm_mac = 2; }
+
+message Sealed {
+  uint64 seq = 1;
+  bytes ciphertext = 2;
+}
+
+// 解密后的内容
+message SealedPayload {
+  oneof body {
+    SessionDescription offer = 1;
+    SessionDescription answer = 2;
+    IceCandidate ice_candidate = 3;
+    IceEndOfCandidates ice_end = 4;
+    TotpProof totp = 5;
+    ResumeProof resume = 6;
+    SessionDescription ice_restart = 7;
+    ControllerProof controller_proof = 8;
+  }
+}
+
+message ControllerProof { bytes signature = 1; }   // 6.3.4
+
+message SessionDescription {
+  string sdp = 1;
+  bytes dtls_fingerprint_sha256 = 2;  // 32 字节
+}
+message IceCandidate {
+  string candidate = 1;
+  string sdp_mid = 2;
+  uint32 sdp_mline_index = 3;
+}
+message IceEndOfCandidates {}
+message TotpProof { string code = 1; }
+message ResumeProof { bytes token = 1; }  // 32 字节
+
+message Hangup { ErrorCode reason = 1; }
