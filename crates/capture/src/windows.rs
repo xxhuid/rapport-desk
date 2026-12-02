@@ -312,10 +312,27 @@ impl DxgiCapturer {
     fn ensure_duplication(&mut self) -> Result<&IDXGIOutputDuplication, CaptureError> {
         if self.dupl.is_none() {
             self.dupl = Some(self.duplicate()?);
+            // A rebuild usually follows a mode change: re-read the output so
+            // `display()` reports the current resolution, position and scale.
+            self.refresh_info();
         }
         self.dupl
             .as_ref()
             .ok_or_else(|| CaptureError::Platform("duplication missing".into()))
+    }
+
+    fn refresh_info(&mut self) {
+        // SAFETY: GetDesc fills a plain struct; on failure keep the old info.
+        let Ok(desc) = (unsafe { self.output.GetDesc() }) else {
+            return;
+        };
+        let r = desc.DesktopCoordinates;
+        self.info.x = r.left;
+        self.info.y = r.top;
+        self.info.width = (r.right - r.left).unsigned_abs();
+        self.info.height = (r.bottom - r.top).unsigned_abs();
+        self.info.scale_percent = scale_percent(desc.Monitor);
+        self.info.primary = is_primary(desc.Monitor);
     }
 
     fn duplicate(&self) -> Result<IDXGIOutputDuplication, CaptureError> {

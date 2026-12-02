@@ -61,6 +61,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dirty_px: u64 = 0;
     let mut total_px: u64 = 0;
     let mut saved = false;
+    let mut last_size: Option<(u32, u32)> = None;
     let mut state;
     let mut sec = 0;
 
@@ -81,6 +82,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         ages.push(a.as_secs_f64() * 1000.0);
                     }
                     frames += 1;
+                    if last_size.is_some_and(|s| s != (f.width, f.height)) {
+                        let d = cap.display();
+                        println!(
+                            "  (resolution changed: frames now {}x{}; display info now {}x{} scale {}%)",
+                            f.width, f.height, d.width, d.height, d.scale_percent
+                        );
+                    }
+                    last_size = Some((f.width, f.height));
                     skipped += f.accumulated.saturating_sub(1);
                     let area = u64::from(f.width) * u64::from(f.height);
                     total_px += area;
