@@ -10,7 +10,12 @@
 cargo build -p rapport-capture --release --example capture-bench
 ```
 
-工具用法：`.\target\release\examples\capture-bench.exe [秒数] [显示器编号] [PNG 路径]`。每秒输出一行：
+工具用法：`.\target\release\examples\capture-bench.exe [秒数] [显示器编号] [截图路径]`
+
+- **显示器编号**：工具开头会列出所有显示器，`#` 后的数字就是编号；不填则采集主显示器。只想指定截图路径时，编号位置填 `-`。
+- **截图路径**：可以是文件，也可以是目录（自动在里面存 `capture-bench.png`，目录不存在会自动创建）；不填则存在当前目录。截图失败只警告，不影响测试。
+
+每秒输出一行：
 
 | 列 | 含义 | 正常范围 |
 |---|---|---|
