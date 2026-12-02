@@ -125,10 +125,19 @@ fn typing() -> Result<(), Box<dyn std::error::Error>> {
         GetAsyncKeyState, GetKeyState, VK_CAPITAL, VK_CONTROL, VK_SHIFT,
     };
 
-    println!("Focus an empty Notepad window now. Typing starts in 5 s...");
+    println!("Click into an empty Notepad window now. Typing starts in 5 s...");
     for i in (1..=5).rev() {
         println!("  {i}");
         std::thread::sleep(Duration::from_secs(1));
+    }
+    // Safety: this test presses Enter. Typing into a terminal would run the
+    // typed lines as commands, so refuse unless Notepad has the focus.
+    if !notepad_has_focus() {
+        println!(
+            "\nThe focused window is not Notepad: nothing was typed. Open Notepad, run again,"
+        );
+        println!("and click into Notepad during the countdown.");
+        return Ok(());
     }
     let mut inj = rapport_input::create()?;
     let tap =
@@ -203,4 +212,21 @@ fn num_now() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_NUMLOCK};
     // SAFETY: plain getter.
     unsafe { GetKeyState(i32::from(VK_NUMLOCK.0)) & 1 != 0 }
+}
+
+/// True if the foreground window is Notepad (classic or Windows 11; both
+/// use the window class "Notepad").
+#[cfg(windows)]
+fn notepad_has_focus() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+    // SAFETY: plain getter; may return a null handle.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    // SAFETY: buffer of 64 UTF-16 units; returns the length written.
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    let n = usize::try_from(n).unwrap_or(0).min(buf.len());
+    String::from_utf16_lossy(&buf[..n]) == "Notepad"
 }

@@ -16,7 +16,7 @@ cargo build -p rapport-input --release --example input-check
 | # | 操作 | 预期 |
 |---|---|---|
 | 1 | 运行 `.\target\release\examples\input-check.exe cursor`，**期间不要动鼠标**（约 1 秒） | 鼠标依次跳到每块显示器的 4 个角、4 条边中点和中心；每行 `error 0 px`（最多 1 px）；最后一行 `PASS`；鼠标回到原位 |
-| 2 | 打开一个**空白记事本**，**把输入法切到英文**（或中文输入法的英文模式），然后运行 `.\target\release\examples\input-check.exe type`，在 5 秒倒计时内点一下记事本窗口 | 记事本中出现两行：`hello 123A` 和 `Unicode: 你好，灵犀！ äöü ñ 日本語 🙂`；PowerShell 中两行都是 `PASS`；运行结束后 Caps Lock 灯与运行前一致 |
+| 2 | 打开一个**空白记事本**，**把输入法切到英文**（或中文输入法的英文模式），然后运行 `.\target\release\examples\input-check.exe type`，在 5 秒倒计时内**点一下记事本窗口的编辑区**（工具只在焦点是记事本时才打字；否则提示"nothing was typed"并退出，不会打进 PowerShell 等其他窗口） | 记事本中出现两行：`hello 123A` 和 `Unicode: 你好，灵犀！ äöü ñ 日本語 🙂`；PowerShell 中两行都是 `PASS`；运行结束后 Caps Lock 灯与运行前一致 |
 | 3 | 同第 2 步，但**输入法保持中文模式**（如微软拼音） | 观察：第一行的 `hello` 会进入拼音候选（这与真键盘一致，说明按的是"物理按键"）；第二行 Unicode 文字不受输入法影响，照样正确出现。记下实际现象即可 |
 | 4 | 第 2 步结束后，在记事本里用真键盘随便打几个字、按几次 Ctrl+C / Ctrl+V | 一切正常，**没有任何键"卡住"**（例如不会一直是大写或一直像按着 Ctrl） |
 | 5 | 以管理员身份打开"任务管理器"并让它在最前面，运行 `type`，倒计时内点一下任务管理器 | 观察：Windows 会阻止普通程序向管理员窗口注入（UIPI），预期什么都不发生、工具报错 `blocked` 或输出 FAIL。**这是 Windows 的安全机制，不是缺陷**；阶段 3 改为系统服务后解决。记下实际现象即可 |
