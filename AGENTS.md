@@ -31,7 +31,7 @@
 | 异步 | `tokio` |
 | 信令 | `axum` + WebSocket |
 | 协议 | Protobuf：Rust 用 `prost`，TS 用 `ts-proto`；`proto/` 是唯一契约 |
-| 传输 | WebRTC：`webrtc-rs` 或 `str0m`，**阶段 1 结束时二选一**，并写 ADR |
+| 传输 | WebRTC：**`webrtc-rs`**（ADR 0001），只在 `crates/transport` 中直接使用，其他 crate 不得依赖它 |
 | 密码 | 临时密码 `spake2`；长期密码 `opaque-ke`；比较用 `subtle` |
 | 签名 | Ed25519（`ed25519-dalek`） |
 | 错误 | 库 crate 用 `thiserror`；二进制入口可用 `anyhow` |
@@ -77,6 +77,7 @@ rapport-desk/
 - 机密比对一律 `subtle::ConstantTimeEq`。
 - 时间一律 UTC Unix 时间戳（秒或毫秒，字段名带单位后缀，如 `expires_at_s`），只在界面转换时区。
 - 所有来自网络的消息先校验长度和格式，再处理。
+- **Windows 定时器**：被控端和控制端的进程入口必须调用 `timeBeginPeriod(1)`，并用 `SetProcessInformation` 设置 `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`（Windows 11 对无窗口进程会忽略前者；ADR 0001）。
 - Release profile：`lto = true`、`codegen-units = 1`、`strip = true`、`panic = "abort"`。**禁止 UPX 等压缩壳。**
 
 ### TypeScript
@@ -145,7 +146,6 @@ rapport-desk/
 
 | 事项 | 何时定 | 依据 |
 |---|---|---|
-| WebRTC 库（ADR 0001） | 阶段 1 结束 | 技术验证，见 `docs/milestones.md` 1.3 |
 | 控制端解码与显示（ADR 0002） | 阶段 1 结束 | 技术验证（不依赖 WebView 的 WebRTC），见 1.4 |
 | 选路策略、信令与中继放哪里、是否买香港 VPS（ADR 0003） | netprobe 48 小时数据出来后 | `tools/netprobe` |
 | 项目许可证（开源还是闭源） | 首个可发布版本前 | 负责人；在此之前依赖只选**与闭源兼容**的许可证（MIT、Apache-2.0、BSD、ISC、Zlib、MPL-2.0 等），禁止 GPL/AGPL/LGPL 静态链接，两条路都不堵死 |

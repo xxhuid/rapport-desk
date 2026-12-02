@@ -4,6 +4,6 @@
 
 | 编号 | 主题 | 状态 |
 |---|---|---|
-| 0001 | WebRTC 库：`webrtc-rs` 还是 `str0m` | 阶段 1 结束时 |
+| [0001](0001-webrtc-library.md) | WebRTC 库：`webrtc-rs` 还是 `str0m` | 已接受：webrtc-rs |
 | 0002 | 控制端视频解码与显示方案 | 阶段 1 结束时 |
 | 0003 | 选路策略、信令与中继部署位置 | netprobe 数据出来后 |

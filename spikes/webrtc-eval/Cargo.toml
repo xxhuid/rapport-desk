@@ -1,0 +1,28 @@
+[package]
+name = "webrtc-eval"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Stage 1.3 spike: compare webrtc-rs and str0m for Rapport (ADR 0001)"
+
+# Stand-alone workspace: spikes are not part of the product build or CI.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+cpu-time = "1"
+rand = "0.9"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+
+webrtc = "0.21.2"
+rtc = "0.21.2"
+str0m = { version = "0.26.0", default-features = false, features = ["aws-lc-rs"] }
+
+[profile.release]
+debug = 1
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Media", "Win32_System_Threading"] }
