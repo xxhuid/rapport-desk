@@ -1,6 +1,6 @@
 # ADR 0001：WebRTC 库选 webrtc-rs 还是 str0m
 
-- 状态：**提议**（待负责人确认）
+- 状态：**已接受**（负责人 2026-12-02 确认）
 - 日期：2026-12-02
 - 决策人：负责人
 - 相关：`docs/milestones.md` 1.3、`docs/protocol.md` 6.5–6.6、实验代码 [`spikes/webrtc-eval`](../../spikes/webrtc-eval/README.md)
@@ -62,7 +62,7 @@ Rapport 的画面、键鼠、剪贴板、文件都走 WebRTC（视频轨道 + �
 - **str0m 的拥塞控制明显更好**（限速下稳定、爬升快），但在 eu-cn 下延迟波动大。
 - **str0m 的数据有保留**：它的事件循环由我们手写，实验中写出过两个让性能大幅下降的错误（见实验 README 第 4 条），修正后仍有几次没能按时发完全部帧。str0m 的实测结果可能偏差，但更说明了 Sans-I/O 模型的代价。
 
-## 决定（建议）
+## 决定
 
 **选 webrtc-rs**，同时把拥塞控制作为阶段 2 的专项工作：在 webrtc-rs 的 `BandwidthEstimator` 接口后面调优或替换估计器，以 str0m 在 capped-3m 和 eu-cn-peak 下的表现为及格线。
 
