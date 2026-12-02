@@ -49,6 +49,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let d = cap.display().clone();
     println!("capturing #{} {} for {secs} s\n", d.id, d.name);
+    let describe = |list: &[rapport_capture::DisplayInfo]| -> Vec<String> {
+        list.iter()
+            .map(|d| {
+                format!(
+                    "#{} {} {}x{} at ({},{}) scale {}%",
+                    d.id, d.name, d.width, d.height, d.x, d.y, d.scale_percent
+                )
+            })
+            .collect()
+    };
+    let mut known_displays = describe(&cap.displays()?);
     println!(
         "  sec | frames | skipped | process ms p50/max | present->capture ms p50/max | dirty % | cursor moves/shapes | state"
     );
@@ -136,6 +147,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if sec_start.elapsed() >= Duration::from_secs(1) {
+            // Report display topology changes (e.g. a remote-desktop tool
+            // adding a virtual display) as they happen.
+            if let Ok(list) = cap.displays() {
+                let now = describe(&list);
+                if now != known_displays {
+                    println!("  (displays changed: {})", now.join(" | "));
+                    known_displays = now;
+                }
+            }
             sec += 1;
             times.sort_by(|a, b| a.total_cmp(b));
             let p50 = times.get(times.len() / 2).copied().unwrap_or(f64::NAN);

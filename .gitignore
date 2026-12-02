@@ -21,6 +21,8 @@ config.json
 # Tool outputs
 # Screenshots of the user's screen from capture tools must never be committed
 capture-bench*.png
+# Encoded screen recordings from encode-bench
+*.h264
 /*.png
 tools/netprobe/client/results/
 logs/

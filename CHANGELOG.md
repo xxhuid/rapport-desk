@@ -10,11 +10,15 @@
 
 ### 新增
 
+- Windows 视频编码：GPU 上完成颜色转换和缩放（BGRA→NV12，BT.709），Media Foundation 硬件编码（本机 NVIDIA NVENC），低延迟、无 B 帧、一进一出、按需关键帧；本机实测每帧编码 1080p 约 2 ms、1440p 约 7.5 ms、4K 约 10 ms。
+- 软件编码兜底 OpenH264：只加载思科官方 DLL，并校验 SHA-256；硬件编码失败时自动切换，失败原因逐条记录；使用多线程编码（T1-3 单线程时 1080p 视频场景每帧 40–117 ms）。
+- 测试工具 `encode-bench` 与真机测试说明 `docs/tests/T1-2-encode.md`；`capture-bench` 在显示器增减时重新打印显示器列表。
 - Windows 屏幕采集（DXGI Desktop Duplication）：画面留在 GPU 上交给编码器，带变化区域、光标位置与形状（彩色 / 单色 / 掩码三种转换为 RGBA）、分辨率或桌面切换后自动重建；本机 4K 实测每帧处理约 0.05–0.08 ms。
 - 采集测试工具 `capture-bench` 与真机测试说明 `docs/tests/T1-1-capture.md`。
 
 ### 文档
 
+- 确定高分辨率屏幕的编码分辨率策略（自动 / 清晰优先 / 流畅优先，按带宽在 1080p、1440p、原生之间选择），写入 milestones 1.6。
 - 新增 README 和本变更记录；AGENTS.md 要求每个 PR 更新变更记录。
 - ADR 0001（已接受）：WebRTC 库选定 webrtc-rs，拥塞控制列为阶段 2 专项；附对比实验 `spikes/webrtc-eval`（网络模拟器、合成视频、可显示延迟统计）。
 - 实验发现：Windows 11 会忽略无窗口进程的 1 ms 定时器请求，被控端服务必须额外关闭定时器节流，否则延迟约高 10 倍。
