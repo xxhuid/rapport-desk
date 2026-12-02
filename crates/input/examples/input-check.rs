@@ -35,8 +35,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("unicode") => unicode_experiment(),
         Some("app") => app_line(),
         Some("emoji") => emoji_methods(),
+        Some("clipformats") => clip_formats(),
         _ => {
-            eprintln!("usage: input-check cursor | type | unicode | app | emoji");
+            eprintln!("usage: input-check cursor | type | unicode | app | emoji | clipformats");
             Ok(())
         }
     }
@@ -456,4 +457,44 @@ fn focused_window_for_test() -> windows::Win32::Foundation::HWND {
             fg
         }
     }
+}
+
+/// Read-only: lists the formats currently on the clipboard (names only,
+/// never the content).
+#[cfg(windows)]
+fn clip_formats() -> Result<(), Box<dyn std::error::Error>> {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EnumClipboardFormats, GetClipboardFormatNameW, OpenClipboard,
+    };
+    // SAFETY: read-only enumeration; closed below.
+    unsafe {
+        OpenClipboard(None)?;
+        let mut f = 0u32;
+        loop {
+            f = EnumClipboardFormats(f);
+            if f == 0 {
+                break;
+            }
+            let mut buf = [0u16; 128];
+            let n = GetClipboardFormatNameW(f, &mut buf);
+            let name = if n > 0 {
+                String::from_utf16_lossy(&buf[..n as usize])
+            } else {
+                match f {
+                    1 => "CF_TEXT".into(),
+                    2 => "CF_BITMAP".into(),
+                    7 => "CF_OEMTEXT".into(),
+                    8 => "CF_DIB".into(),
+                    13 => "CF_UNICODETEXT".into(),
+                    15 => "CF_HDROP (files)".into(),
+                    16 => "CF_LOCALE".into(),
+                    17 => "CF_DIBV5".into(),
+                    _ => "(standard)".into(),
+                }
+            };
+            println!("{f:>6}  {name}");
+        }
+        let _ = CloseClipboard();
+    }
+    Ok(())
 }

@@ -2,8 +2,9 @@
 //!
 //! Policy (owner decision after T1-5): we only borrow the clipboard when we
 //! can give it back exactly. That means it is empty or holds *plain text
-//! only*. Anything else (images, files, rich text with HTML/RTF) is left
-//! untouched and the caller falls back to another delivery method.
+//! only* (plus content-free bookkeeping formats, see `BOOKKEEPING`).
+//! Anything else (images, files, rich text with HTML/RTF) is left untouched
+//! and the caller falls back to another delivery method.
 //!
 //! What we put on the clipboard is marked so Windows keeps it out of
 //! clipboard history (Win+V) and cloud clipboard sync.
@@ -11,8 +12,8 @@
 use std::time::Duration;
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardFormatNameW, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_LOCALE, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
@@ -60,15 +61,37 @@ pub(crate) fn save_if_plain_text() -> Option<Saved> {
         if format == 0 {
             break;
         }
-        if !plain.contains(&format) {
+        if plain.contains(&format) {
+            has_text = true;
+        } else if !is_bookkeeping(format) {
             return None; // images, files, rich text, private formats
         }
-        has_text = true;
     }
     if !has_text {
         return Some(Saved::Empty);
     }
     read_unicode_text().map(Saved::Text)
+}
+
+/// Registered formats that carry no user content: OLE plumbing that Windows
+/// adds to every OLE copy (seen next to plain text from Notepad, T1-5), and
+/// clipboard-history / cloud markers. Restoring the text without them loses
+/// nothing the user can see or paste.
+const BOOKKEEPING: [&str; 6] = [
+    "DataObject",
+    "Ole Private Data",
+    "CanIncludeInClipboardHistory",
+    "CanUploadToCloudClipboard",
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "Clipboard Viewer Ignore",
+];
+
+fn is_bookkeeping(format: u32) -> bool {
+    let mut buf = [0u16; 64];
+    // SAFETY: buffer of 64 units; returns the name length (0 for standard formats).
+    let n = unsafe { GetClipboardFormatNameW(format, &mut buf) };
+    let n = usize::try_from(n).unwrap_or(0).min(buf.len());
+    n > 0 && BOOKKEEPING.contains(&String::from_utf16_lossy(&buf[..n]).as_str())
 }
 
 /// Reads CF_UNICODETEXT; the clipboard must already be open.
