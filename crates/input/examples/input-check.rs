@@ -34,8 +34,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("type") => typing(),
         Some("unicode") => unicode_experiment(),
         Some("app") => app_line(),
+        Some("emoji") => emoji_methods(),
         _ => {
-            eprintln!("usage: input-check cursor | type | unicode | app");
+            eprintln!("usage: input-check cursor | type | unicode | app | emoji");
             Ok(())
         }
     }
@@ -391,4 +392,68 @@ fn app_line() -> Result<(), Box<dyn std::error::Error>> {
 Expected: Rapport 你好，灵犀！ äöü ñ 日本語 한국어 🙂"
     );
     Ok(())
+}
+
+/// Tries three window messages for a character outside the BMP (emoji),
+/// labelled, WITHOUT pressing Enter. T1-5: WeChat dropped the emoji sent as
+/// a WM_CHAR surrogate pair.
+#[cfg(windows)]
+fn emoji_methods() -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CHAR, WM_IME_CHAR, WM_UNICHAR};
+    println!("Click into a text field of the app to test. Typing (no Enter) starts in 5 s...");
+    for i in (1..=5).rev() {
+        println!("  {i}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let mut inj = rapport_input::create()?;
+    let emoji = '\u{1F642}';
+    let mut buf = [0u16; 2];
+    let units: Vec<u16> = emoji.encode_utf16(&mut buf).to_vec();
+    let hwnd = focused_window_for_test();
+    let post = |msg: u32, w: usize| {
+        // SAFETY: posting a message to the focused window.
+        let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(w), LPARAM(1)) };
+    };
+    inj.text(" A:")?;
+    for u in &units {
+        post(WM_CHAR, usize::from(*u));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    inj.text(" B:")?;
+    post(WM_UNICHAR, emoji as usize);
+    std::thread::sleep(Duration::from_millis(50));
+    inj.text(" C:")?;
+    for u in &units {
+        post(WM_IME_CHAR, usize::from(*u));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    inj.text(" end")?;
+    println!(
+        "\nExpected:  A:🙂 B:🙂 C:🙂 end   (A = WM_CHAR pair, B = WM_UNICHAR, C = WM_IME_CHAR pair)"
+    );
+    println!("Report which of A, B, C show the emoji.");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn focused_window_for_test() -> windows::Win32::Foundation::HWND {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+    };
+    // SAFETY: plain getters; GUITHREADINFO.cbSize set as required.
+    unsafe {
+        let fg = GetForegroundWindow();
+        let tid = GetWindowThreadProcessId(fg, None);
+        let mut gi = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut gi).is_ok() && !gi.hwndFocus.is_invalid() {
+            gi.hwndFocus
+        } else {
+            fg
+        }
+    }
 }
