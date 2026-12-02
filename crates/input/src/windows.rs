@@ -177,11 +177,11 @@ impl InputInjector for SendInputInjector {
     }
 
     fn text(&mut self, text: &str) -> Result<(), InputError> {
-        // One character per SendInput call, with a short pause. The
-        // character travels with the VK_PACKET key event and is only
-        // recovered if the target window processes events promptly; a large
-        // batch (T1-5: 64 events at once) garbled every character after
-        // the first ~20 into U+FFFD. A surrogate pair stays in one call.
+        // One character per SendInput call, with a short pause; a surrogate
+        // pair stays in one call. KNOWN ISSUE (T1-5): with Microsoft Pinyin
+        // active (even in its English mode) characters from U+00F1 onward
+        // arrive in Notepad as U+FFFD, both batched and one at a time. The
+        // IME is the main suspect; tracked as a 1.6 follow-up.
         let mut buf = [0u16; 2];
         for (i, ch) in text.chars().enumerate() {
             if i > 0 {
