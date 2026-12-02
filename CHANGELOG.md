@@ -1,0 +1,33 @@
+# 变更记录
+
+本文件记录每个版本面向使用者和开发者的重要变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
+
+- 每个 PR 在"未发布"下记一笔，按类别归入：**新增**、**变更**、**修复**、**移除**、**安全**、**文档**。
+- 发布时把"未发布"改成版本号和日期，并打 Git 标签 `vX.Y.Z`。
+- 1.0.0 之前，次版本号（0.**Y**.0）的升级可能包含不兼容变更；协议的兼容性另由 `proto/` 的 `protocol_major/minor` 管理（见 `docs/protocol.md` 第 5 节）。
+
+## [未发布]
+
+### 文档
+
+- 新增 README 和本变更记录；AGENTS.md 要求每个 PR 更新变更记录。
+
+## [0.1.0] - 2026-12-02
+
+阶段 0：设计与骨架。尚无可运行的远程桌面功能。
+
+### 新增
+
+- Cargo 工作区与 10 个 crate 骨架：`protocol`、`crypto`、`session`、`transport`、`capture`、`encoder`、`input`、`i18n`、`agent`、`signal-server`。
+- `proto/rapport/v1/`：协议定义（`common`、`signal`、`peer`、`session`），用 protox + prost 生成 Rust 类型，无需安装 `protoc`。
+- 设备 ID：Luhn 校验位与 `123 4567 8903` 显示格式。
+- 多语言骨架：Fluent 资源 `locales/zh-CN`、`locales/en`，按系统语言自动选择，缺失时回退英文；测试保证各语言消息一致。
+- CI：Windows / macOS / Linux 上的 `fmt`、`clippy`、测试、release 构建，以及 `cargo-deny`（安全公告、许可证、来源）。
+
+### 文档
+
+- 项目启动说明、项目约定（AGENTS.md）、协议规范、安全设计、里程碑、ADR 模板。
+- 线路摸底工具 `tools/netprobe`。
+
+[未发布]: https://github.com/xxhuid/rapport-desk/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/xxhuid/rapport-desk/releases/tag/v0.1.0
