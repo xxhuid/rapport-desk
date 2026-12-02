@@ -32,8 +32,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     match std::env::args().nth(1).as_deref() {
         Some("cursor") => cursor(),
         Some("type") => typing(),
+        Some("unicode") => unicode_experiment(),
         _ => {
-            eprintln!("usage: input-check cursor | type");
+            eprintln!("usage: input-check cursor | type | unicode");
             Ok(())
         }
     }
@@ -229,4 +230,178 @@ fn notepad_has_focus() -> bool {
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
     let n = usize::try_from(n).unwrap_or(0).min(buf.len());
     String::from_utf16_lossy(&buf[..n]) == "Notepad"
+}
+
+/// Characters for the Unicode experiment: (label, text).
+#[cfg(windows)]
+const UNICODE_SAMPLES: [(&str, &str); 15] = [
+    ("01 ASCII", "a"),
+    ("02 U+00E4", "ä"),
+    ("03 U+00F1", "ñ"),
+    ("04 U+00E9", "é"),
+    ("05 U+00DF", "ß"),
+    ("06 U+0142", "ł"),
+    ("07 U+03B1", "α"),
+    ("08 U+0416", "Ж"),
+    ("09 U+4F60", "你"),
+    ("10 U+65E5", "日"),
+    ("11 U+FF0C", "，"),
+    ("12 U+3042", "あ"),
+    ("13 U+D55C", "한"),
+    ("14 U+20AC", "€"),
+    ("15 U+1F642", "🙂"),
+];
+
+/// T1-5 follow-up: types the same characters with three methods so the
+/// owner can see which characters break and which method survives the IME.
+#[cfg(windows)]
+fn unicode_experiment() -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+    println!("Click into an empty Notepad window now. Typing starts in 5 s...");
+    println!("(The 'paste' method uses the clipboard; its text content is restored afterwards.)");
+    for i in (1..=5).rev() {
+        println!("  {i}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    if !notepad_has_focus() {
+        println!("\nThe focused window is not Notepad: nothing was typed.");
+        return Ok(());
+    }
+    let mut inj = rapport_input::create()?;
+    let enter =
+        |inj: &mut Box<dyn rapport_input::InputInjector>| -> Result<(), rapport_input::InputError> {
+            inj.key(0x28, true)?;
+            inj.key(0x28, false)
+        };
+    let saved = clipboard_text();
+
+    for method in ["sendinput", "wmchar", "paste"] {
+        // Headers are plain ASCII, which arrived intact in T1-5 under the IME.
+        inj.text(&format!("== {method} =="))?;
+        enter(&mut inj)?;
+        std::thread::sleep(Duration::from_millis(50));
+        for (label, ch) in UNICODE_SAMPLES {
+            let line = format!("{label} {ch}");
+            match method {
+                "sendinput" => inj.text(&line)?,
+                "wmchar" => post_chars(&line),
+                _ => paste(&mut inj, &line)?,
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            enter(&mut inj)?;
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    if let Some(t) = saved {
+        let _ = set_clipboard_text(&t);
+    }
+    println!("\nDone. Expected for each method: 15 lines '01 ASCII a' ... '15 U+1F642 🙂'.");
+    println!("Please copy the whole Notepad content back.");
+    Ok(())
+}
+
+/// The window that has keyboard focus inside the foreground window.
+#[cfg(windows)]
+fn focused_hwnd() -> windows::Win32::Foundation::HWND {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+    };
+    // SAFETY: plain getters; GUITHREADINFO.cbSize set as required.
+    unsafe {
+        let fg = GetForegroundWindow();
+        let tid = GetWindowThreadProcessId(fg, None);
+        let mut gi = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut gi).is_ok() && !gi.hwndFocus.is_invalid() {
+            gi.hwndFocus
+        } else {
+            fg
+        }
+    }
+}
+
+/// Method 2: post WM_CHAR straight to the focused control.
+#[cfg(windows)]
+fn post_chars(text: &str) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CHAR};
+    let hwnd = focused_hwnd();
+    for unit in text.encode_utf16() {
+        // SAFETY: posting a message to a window handle; harmless if invalid.
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(usize::from(unit)), LPARAM(1)) };
+    }
+}
+
+/// Method 3: clipboard + Ctrl+V.
+#[cfg(windows)]
+fn paste(
+    inj: &mut Box<dyn rapport_input::InputInjector>,
+    text: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    set_clipboard_text(text)?;
+    inj.key(0xE0, true)?; // Left Ctrl
+    inj.key(0x19, true)?; // V
+    inj.key(0x19, false)?;
+    inj.key(0xE0, false)?;
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_clipboard_text(text: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: standard clipboard sequence; the allocation is handed to the
+    // clipboard on success (and owned by the system from then on).
+    unsafe {
+        OpenClipboard(None)?;
+        let r = (|| -> windows::core::Result<()> {
+            EmptyClipboard()?;
+            let mem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2)?;
+            let p = GlobalLock(mem) as *mut u16;
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+            let _ = GlobalUnlock(mem);
+            SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(mem.0)))?;
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        r?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    // SAFETY: read-only clipboard access, NUL-terminated UTF-16 text.
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let out = (|| {
+            let h = GetClipboardData(u32::from(CF_UNICODETEXT.0)).ok()?;
+            let g = HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let mut n = 0;
+            while *p.add(n) != 0 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            let _ = GlobalUnlock(g);
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        out
+    }
 }

@@ -18,3 +18,7 @@ windows = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_Input_K
 
 [dev-dependencies]
 rapport-capture = { path = "../capture" }
+
+# Extra Win32 APIs used only by examples/input-check.rs (unicode experiment).
+[target."cfg(windows)".dev-dependencies]
+windows = { version = "0.101", features = ["Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
