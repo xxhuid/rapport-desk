@@ -127,6 +127,8 @@ rapport-desk/
 
 - **不直接推送 `main`**：在功能分支开发（`feat/…`、`fix/…`、`docs/…`），开 PR，CI 全绿后 squash 合并。私有仓库在 GitHub 免费账号下无法设置分支保护，这条靠约定执行，所有参与者（人和 AI）都必须遵守。
 - 提交信息用 Conventional Commits，英文，如 `feat(signal): add device heartbeat`。
+- **每个 PR 都要更新 `CHANGELOG.md`** 的"未发布"部分（中文，写给负责人看：改了什么、对使用有什么影响）；README 中的进度表在阶段完成时更新。
+- 版本号：工作区统一一个版本号（根 `Cargo.toml` 的 `workspace.package.version`），每个阶段完成时升次版本号（阶段 1 结束 → 0.2.0），在 `main` 上打标签 `vX.Y.Z`；打标签须负责人确认。
 - **提交信息和 PR 中不加任何 AI 署名**（不加 `Co-Authored-By: Claude` 等）。
 - 不提交机密：`.env`、私钥、证书、`config.json`（netprobe 等工具的真实配置）。
 
