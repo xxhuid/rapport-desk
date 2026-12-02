@@ -76,9 +76,10 @@ pub enum InputError {
     UnknownKey(u32),
     #[error("no display with id {0}")]
     NoSuchDisplay(u32),
-    #[error(
-        "the system blocked injected input (secure desktop or a higher-integrity window has focus)"
-    )]
+    /// Windows rejected the injection with an error. Note that UIPI (an
+    /// elevated window in the foreground) drops input *without* an error,
+    /// so the absence of `Blocked` does not prove the input arrived.
+    #[error("the system rejected injected input")]
     Blocked,
     #[error("platform error: {0}")]
     Platform(String),

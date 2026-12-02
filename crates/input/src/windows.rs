@@ -11,6 +11,11 @@
 //! * Injection into the secure desktop (UAC, lock screen) or into windows of
 //!   a higher integrity level is blocked by Windows (UIPI) unless running as
 //!   a system service on that desktop — stage 3.
+//! * **UIPI blocking is silent**: `SendInput` still reports success and
+//!   `GetLastError` says nothing (documented by Microsoft, confirmed in
+//!   T1-5 step 5 with an elevated Notepad). [`InputError::Blocked`] only
+//!   covers the cases where Windows does return an error. Detecting an
+//!   elevated foreground window must be done separately (stage 1.6 / 3).
 
 use crate::keymap::{self, special};
 use crate::{DisplayRect, InputError, InputInjector, LockState, MouseButton, MouseEvent};
