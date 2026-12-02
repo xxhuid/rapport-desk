@@ -15,7 +15,9 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
     GetClipboardFormatNameW, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Ole::{CF_LOCALE, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT};
 use windows::core::w;
 
@@ -86,12 +88,49 @@ const BOOKKEEPING: [&str; 6] = [
     "Clipboard Viewer Ignore",
 ];
 
+/// Windows Information Protection tag. Empty on unmanaged PCs (T1-5); on a
+/// managed PC it names the enterprise identity, and dropping it on restore
+/// would sidestep the company's data-protection policy, so a non-empty tag
+/// makes the clipboard non-restorable.
+const WIP_TAG: &str = "EnterpriseDataProtectionId";
+
+/// Must be called while the clipboard is open (during enumeration).
 fn is_bookkeeping(format: u32) -> bool {
     let mut buf = [0u16; 64];
     // SAFETY: buffer of 64 units; returns the name length (0 for standard formats).
     let n = unsafe { GetClipboardFormatNameW(format, &mut buf) };
     let n = usize::try_from(n).unwrap_or(0).min(buf.len());
-    n > 0 && BOOKKEEPING.contains(&String::from_utf16_lossy(&buf[..n]).as_str())
+    if n == 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&buf[..n]);
+    if name == WIP_TAG {
+        return format_is_empty(format);
+    }
+    BOOKKEEPING.contains(&name.as_str())
+}
+
+/// True if the format's data is absent or consists only of zero bytes.
+fn format_is_empty(format: u32) -> bool {
+    // SAFETY: clipboard is open; we only read within GlobalSize bytes and
+    // unlock before returning.
+    unsafe {
+        let Ok(h) = GetClipboardData(format) else {
+            return true;
+        };
+        let g = HGLOBAL(h.0);
+        let size = GlobalSize(g);
+        if size == 0 {
+            return true;
+        }
+        let p = GlobalLock(g) as *const u8;
+        if p.is_null() {
+            return false;
+        }
+        let empty = std::slice::from_raw_parts(p, size).iter().all(|b| *b == 0);
+        let _ = GlobalUnlock(g);
+        empty
+    }
 }
 
 /// Reads CF_UNICODETEXT; the clipboard must already be open.
