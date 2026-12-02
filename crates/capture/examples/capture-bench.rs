@@ -30,10 +30,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let secs: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(30);
     let display: Option<u32> = args.get(2).and_then(|s| s.parse().ok());
-    let png_path = args
-        .get(3)
-        .cloned()
-        .unwrap_or_else(|| "capture-bench.png".into());
+    let png_path = resolve_png_path(args.get(3).map(String::as_str));
 
     let mut cap = DxgiCapturer::new(display)?;
     println!("displays:");
@@ -97,16 +94,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .min(area)
                     };
                     if !saved {
-                        let t0 = Instant::now();
-                        let bgra = f.read_bgra()?;
-                        save_png(&png_path, f.width, f.height, &bgra)?;
-                        println!(
-                            "  (saved first frame {}x{} to {png_path} in {:.0} ms)",
-                            f.width,
-                            f.height,
-                            t0.elapsed().as_secs_f64() * 1000.0
-                        );
+                        // A failed screenshot must not abort the measurement.
                         saved = true;
+                        let t0 = Instant::now();
+                        match f.read_bgra().map_err(|e| e.to_string()).and_then(|bgra| {
+                            save_png(&png_path, f.width, f.height, &bgra).map_err(|e| e.to_string())
+                        }) {
+                            Ok(()) => println!(
+                                "  (saved first frame {}x{} to {} in {:.0} ms)",
+                                f.width,
+                                f.height,
+                                png_path.display(),
+                                t0.elapsed().as_secs_f64() * 1000.0
+                            ),
+                            Err(e) => println!(
+                                "  (warning: could not save screenshot to {}: {e}; continuing)",
+                                png_path.display()
+                            ),
+                        }
                     }
                 }
                 state = "ok".into();
@@ -147,12 +152,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `None` → `capture-bench.png` in the current directory. A directory (or a
+/// path ending in a separator) → `capture-bench.png` inside it. Missing
+/// parent directories are created when saving.
 #[cfg(windows)]
-fn save_png(path: &str, w: u32, h: u32, bgra: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+fn resolve_png_path(arg: Option<&str>) -> std::path::PathBuf {
+    const NAME: &str = "capture-bench.png";
+    let Some(arg) = arg.filter(|a| !a.is_empty()) else {
+        return NAME.into();
+    };
+    let p = std::path::PathBuf::from(arg);
+    if arg.ends_with(['\\', '/']) || p.is_dir() {
+        p.join(NAME)
+    } else {
+        p
+    }
+}
+
+#[cfg(windows)]
+fn save_png(
+    path: &std::path::Path,
+    w: u32,
+    h: u32,
+    bgra: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut rgba = bgra.to_vec();
     for px in rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
         px[3] = 255;
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
     }
     let file = std::io::BufWriter::new(std::fs::File::create(path)?);
     let mut enc = png::Encoder::new(file, w, h);
