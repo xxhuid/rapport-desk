@@ -1,5 +1,6 @@
 # Rust
 /target/
+spikes/**/target/
 **/*.rs.bk
 
 # Node / Tauri
