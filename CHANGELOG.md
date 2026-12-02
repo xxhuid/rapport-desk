@@ -8,6 +8,11 @@
 
 ## [未发布]
 
+### 新增
+
+- Windows 屏幕采集（DXGI Desktop Duplication）：画面留在 GPU 上交给编码器，带变化区域、光标位置与形状（彩色 / 单色 / 掩码三种转换为 RGBA）、分辨率或桌面切换后自动重建；本机 4K 实测每帧处理约 0.05–0.08 ms。
+- 采集测试工具 `capture-bench` 与真机测试说明 `docs/tests/T1-1-capture.md`。
+
 ### 文档
 
 - 新增 README 和本变更记录；AGENTS.md 要求每个 PR 更新变更记录。
