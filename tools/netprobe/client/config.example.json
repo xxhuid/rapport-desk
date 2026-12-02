@@ -1,0 +1,12 @@
+{
+  "label": "eu-controller",
+  "role": "A",
+  "token": "PASTE-TOKEN-FROM-install.sh",
+  "session": "rapport-probe-1",
+  "servers": [
+    { "name": "us-opt", "host": "203.0.113.10", "port": 9000 },
+    { "name": "us-std", "host": "198.51.100.20", "port": 9000 }
+  ],
+  "intervalMinutes": 30,
+  "durationHours": 48
+}

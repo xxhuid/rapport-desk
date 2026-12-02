@@ -1,0 +1,1033 @@
+# 灵犀 Rapport · 协议规范（protocol.md）
+
+> 状态：**草案 v0.1，待负责人确认**。确认后，第 12 节的 Protobuf 草案落地为 `proto/` 下的正式文件，之后 `proto/` 是唯一契约。
+> 安全论证（威胁模型、为什么这样设计）放在 `docs/security.md`；本文只规定"发什么、什么顺序、怎么校验"。
+> 标 **【待定】** 的条目等阶段 1 技术验证或 netprobe 实测后再定。
+
+---
+
+## 1. 范围与分层
+
+```
+┌──────────── 控制端 C ────────────┐                    ┌──────────── 被控端 A ────────────┐
+│ 会话层：control/input/clipboard… │◀══ WebRTC（DTLS/SRTP，P2P 或 TURN）══▶│ 会话层                          │
+│ 对端层：PAKE、密封消息（SDP/ICE）│◀─ ─ ─ 经信令转发，信令看不懂 ─ ─ ─▶│ 对端层                          │
+│ 信令层：上线、心跳、转发、凭证   │◀── wss ──▶ 信令服务 S ◀── wss ──▶│ 信令层                          │
+└──────────────────────────────────┘                    └──────────────────────────────────┘
+```
+
+| 层 | 两端 | 承载 | 信令能看到什么 |
+|---|---|---|---|
+| **信令层** | 设备 ↔ 信令 | WebSocket（`wss://`） | 全部（设备 ID、公钥、IP、会话 ID、消息类型） |
+| **对端层** | C ↔ A，经信令转发 | 信令层的 `PeerEnvelope` | 只看到 PAKE 公开消息和密文；**看不到 SDP、ICE 候选（含双方 IP）、TOTP** |
+| **会话层** | C ↔ A | WebRTC 数据通道 + 视频轨道 | 看不到（走 P2P 或 TURN，TURN 只转发 DTLS 密文） |
+
+角色记号：**C** = 控制端（Controller），**A** = 被控端（Agent），**S** = 信令服务。
+
+## 2. 标识与密钥
+
+### 2.1 设备密钥
+
+- 每台设备首次启动生成 **Ed25519 设备密钥对**，私钥按 `security.md` 的机密存储要求保存（Windows：DPAPI 机器级）。
+- **设备的身份是公钥**。设备 ID 只是方便人记的"门牌号"。
+- 设备密钥由被控端系统服务持有，用于**上线信令**和**作为被控端**的身份（`agent_pk`）。
+- **控制端密钥**单独一把：每个操作系统用户首次使用控制端时生成 Ed25519 密钥对（`controller_pk`），用该用户级的保护存储（Windows：DPAPI 用户级）。理由见 `security.md` 3.3：同一台电脑上的其他用户或普通程序不能借用系统服务的设备密钥冒充"受信任控制端"。
+- 控制端经本机系统服务的信令连接收发消息（IPC，见 `security.md` 5.2），不单独登录信令。
+
+### 2.2 设备 ID
+
+- **格式**：10 位随机数字（首位 1–9）+ 1 位 Luhn 校验码，共 11 位。界面显示为 `3-4-4` 分组，如 `123 4567 8903`；输入时忽略空格和 `-`。
+- **分配**：信令在设备注册时分配：
+  1. 用 CSPRNG 生成 10 位数字，首位不为 0；
+  2. 跳过保留号：全同数字、整体升序或降序（如 `1234567890`）、两位以内的周期重复（如 `1212121212`）；
+  3. 追加 Luhn 校验位，插入数据库，**唯一索引**冲突则重试，最多 8 次，仍失败返回 `ID_EXHAUSTED`（并报警）。
+- **容量**：号码空间 9×10⁹，占用率控制在 1% 以下（约 9000 万台）；超过后新 ID 扩为 11 位随机 + 1 位校验，旧 ID 不变。客户端按"10 位或更多数字 + 校验位"解析，不写死长度。
+- 注销的 ID 不复用。设备可申请换 ID（公钥不变，旧 ID 作废）。
+- 客户端在发出连接请求前先做 Luhn 校验，输错一位直接提示，不打扰服务器。
+
+### 2.3 会话 ID
+
+- 控制端为每次连接生成 **16 字节随机数**作为 `session_id`。
+- 会话 ID 贯穿：连接请求、PAKE 转录、密封消息、TURN 凭证用户名、恢复令牌、审计日志。
+
+### 2.4 公钥固定（TOFU）
+
+- 控制端的地址簿记录"设备 ID → 被控端公钥"。第一次认证成功时记录；之后若信令给出的公钥与记录不同，**停止连接并明确提示**"对方设备身份已变更"，用户确认后才能继续（仍需走密码认证）。
+- 被控端同样记录"受信任控制端"的公钥（见 6.4）。
+
+## 3. 编码与传输约定
+
+### 3.1 信令连接
+
+- 地址：`wss://<信令域名>/v1/ws`，WebSocket 子协议 `rapport.v1`。客户端持有信令地址列表，按顺序尝试，断线后指数退避重连（1s、2s、4s…上限 30s，加 ±20% 随机抖动）。
+- **只用二进制帧**，每帧恰好一条 `SignalMessage`（Protobuf）。收到文本帧立即断开。
+- 单帧上限 **64 KiB**；超过即断开并计入滥用计数。
+- TLS 1.2+（优先 1.3），校验证书；证书公钥固定为可选项。
+- 应用层心跳见 4.3；不依赖 WebSocket ping。
+
+### 3.2 数据通道
+
+- 每个数据通道承载一种消息类型（见第 8 节），一条数据通道消息恰好是一条 Protobuf 消息。
+- 单条消息上限 **64 KiB**（文件块另见 8.6）。
+
+### 3.3 时间与数字
+
+- 所有时间字段为 **UTC Unix 时间**，字段名带单位后缀：`_s`（秒）或 `_ms`（毫秒）。
+- 过期判断容差 ±30 秒。
+- 所有随机数用 CSPRNG（Rust：`rand::rngs::OsRng`）。
+
+### 3.4 Protobuf 演进规则
+
+- 只增字段，不删、不改编号、不改语义；删掉的字段用 `reserved` 占住编号和名字。
+- 每个 `oneof` 都要处理"未知分支"：**忽略并记录日志，不报错断开**（除非该消息在当前状态下必须被理解，见各节）。
+- 枚举第 0 值一律为 `*_UNSPECIFIED`，收到 0 视为缺失。
+- 触摸事件、音频等扩展通过新增 `oneof` 分支实现，已预留编号段（第 12 节）。
+
+### 3.5 多语言
+
+- **协议里不传给用户看的文字。** 凡是要显示给用户的内容，协议只传**代码 + 参数**（`ErrorCode`、`NoticeKind`、`args`），由接收方用自己的界面语言生成文案。这样控制端和被控端可以使用不同语言，服务器也不需要知道文案。
+- 例外：用户自己输入的内容（设备备注名、文件名、剪贴板、`TextInput`）原样传输，一律 UTF-8。
+- `debug` 一类诊断字段固定用英文，只写日志。
+- 国家、语言等用标准代码传输（ISO 3166-1、BCP 47），显示时本地化。
+- 时间只传 UTC 时间戳（3.3），显示时按本地语言和时区格式化。
+
+## 4. 信令层
+
+### 4.1 握手：`ServerHello` → `ClientHello`
+
+连接建立后：
+
+1. **S → 设备**：`ServerHello{server_time_s, nonce(32 字节), min_protocol_major, max_protocol_major, protocol_minor, min_client_version, server_id}`
+2. **设备 → S**：`ClientHello{protocol_major, protocol_minor, client_version, platform, features, locale}`，紧接着发 `Register` 或 `Login`。`locale` 是界面语言（BCP 47，如 `zh-CN`、`en`），服务器只用于将来需要服务器生成文字的场合（公告、邮件），见 3.5。
+3. 版本检查见第 5 节。不通过时 S 回 `Error{UPGRADE_REQUIRED 或 PROTOCOL_UNSUPPORTED}` 后关闭。
+4. 未在 **10 秒**内完成注册或登录的连接直接关闭。
+
+客户端用 `server_time_s` 估算本机时钟偏差，偏差超过 5 分钟时在界面提示"系统时间不准"（会导致 TURN 凭证和令牌校验失败）。
+
+### 4.2 注册与登录
+
+**签名格式**（所有签名都带域分隔前缀，防止一种签名被挪作他用）：
+
+```
+register_sig = Ed25519.sign(device_sk, "rapport/v1/register" ‖ server_nonce ‖ device_pk)
+login_sig    = Ed25519.sign(device_sk, "rapport/v1/login"    ‖ server_nonce ‖ device_id_utf8 ‖ device_pk)
+```
+
+`‖` 表示按字节拼接；变长字段前加 4 字节大端长度（第 7.1 节的 `LP()` 规则，下同）。
+
+**首次注册**（本机还没有设备 ID）
+
+| 方向 | 消息 | 校验 |
+|---|---|---|
+| 设备 → S | `Register{device_pk, register_sig}` | S 验签；同一 IP 每小时最多 5 次注册 |
+| S → 设备 | `Registered{device_id}` | 设备持久化 ID；**之后的连接一律走登录** |
+
+注册成功即视为已上线，不需要再发 `Login`。
+
+**上线（登录）**
+
+| 方向 | 消息 | 校验 |
+|---|---|---|
+| 设备 → S | `Login{device_id, device_pk, login_sig}` | S 查库：ID 存在、公钥一致、未吊销；验签 |
+| S → 设备 | `LoggedIn{device_id, heartbeat_interval_s, session_ttl_s}` | |
+
+- 同一设备 ID 重复登录：**踢掉旧连接**（给旧连接发 `Error{REPLACED_BY_NEW_LOGIN}` 后关闭）。
+- 连接关闭时只删除"本连接"的在线记录（用连接自身的随机 `conn_id` 比对），避免误删重连后的新记录。
+- 设备被吊销：回 `Error{DEVICE_REVOKED}` 并关闭；客户端提示用户，不再自动重连。
+
+### 4.3 心跳与在线状态
+
+- 设备每 `heartbeat_interval_s`（默认 30）发 `Heartbeat{}`，S 回 `HeartbeatAck{server_time_s}`。
+- S 在 `session_ttl_s`（默认 90）内没收到任何消息即判离线并关闭连接。
+- 客户端 2 个周期没收到 `HeartbeatAck` 即认为信令断开，开始重连。
+- 这套心跳**只管在线状态**，与会话心跳（8.2）无关，不得混用。
+
+### 4.4 上线通知订阅
+
+用于"被控端重启后控制端自动重连"（第 9.3 节）。
+
+- C → S：`WatchPresence{device_id}`；S 立即回一次 `Presence{device_id, online}`，之后对方每次上线/下线都推送。
+- **限制**：只允许订阅"过去 24 小时内与自己发生过已接受连接的设备"，每个设备最多同时订阅 20 个；订阅随信令连接断开自动取消。目的是不让人用它探测任意 ID 是否在线。
+- 取消：`UnwatchPresence{device_id}`。
+
+### 4.5 对端消息转发
+
+C 和 A 之间的所有消息都包在 `PeerEnvelope` 里经信令转发：
+
+```
+PeerEnvelope{ session_id, from_device_id, to_device_id, body(oneof) }
+```
+
+- **发送方**填写 `session_id`、`to_device_id`、`body`；`from_device_id` 由 **S 覆盖填写**（发送方填了也会被覆盖）。
+- S 只转发"已存在的会话"中、发给会话另一方的消息；会话由 `ConnectRequest` 创建、由 `Hangup` 或超时（建立阶段 60 秒无进展、`Hangup` 后 10 秒）销毁。
+- S 只读 `body` 的**分支类型**（用于状态跟踪和限流），不解释内容；`Sealed` 分支对它来说就是密文。
+- 目标离线：回 `Error{PEER_OFFLINE, session_id}`。
+
+## 5. 版本协商
+
+### 5.1 三个版本号
+
+| 名称 | 例子 | 含义 |
+|---|---|---|
+| `protocol_major` | `1` | 不兼容变更才加 1。双方 major 不同 → 不能互通 |
+| `protocol_minor` | `0` | 兼容新增（新字段、新消息），可以互通 |
+| `client_version` | `0.3.2` | 客户端软件版本（SemVer），用于"最低版本"紧急停用 |
+
+另外每端声明一组**特性标记**（`features`，字符串），例如 `video.h264`、`video.av1`、`input.text`、`clipboard.text`、`file.v1`、`auth.opaque`、`auth.spake2`、`auth.device`。特性名的格式为 `类别.名称`，只增不改。
+
+### 5.2 与信令协商
+
+- S 支持一个 major 区间 `[min_major, max_major]`。客户端 major 不在区间 → `PROTOCOL_UNSUPPORTED`。
+- `client_version < min_client_version` → `UPGRADE_REQUIRED`（应急停用，见 PROJECT_BRIEF 7.7），`Error.args` 带 `download_url`。
+
+### 5.3 两端之间协商
+
+- `ConnectRequest` 和 `ConnectAccept` 各自带上 `protocol_major/minor`、`client_version`、`features`。
+- major 不同 → A 回 `ConnectReject{PROTOCOL_UNSUPPORTED}`，C 提示"对方版本过旧/过新，请升级"并说明是哪一方。
+- 会话使用的能力 = **双方 features 的交集**；编码格式取交集中优先级最高的（AV1 > H.265 > H.264，H.264 必须支持）。
+- **防降级**：`ConnectRequest`、`ConnectAccept` 的完整字节进入 PAKE 转录哈希（7.1），信令篡改任何一方的版本或特性都会导致密钥确认失败。
+- **安全策略不参与协商**：要不要密码、要不要 TOTP、是否允许受信任设备，全由 A 本地配置决定，与对方声明的特性无关。
+
+## 6. 建立连接
+
+### 6.1 总体时序（长期密码 + OPAQUE，无人值守的主流程）
+
+```
+ C                         S                          A
+ │ ConnectRequest ───────▶ │ ─── ConnectRequest ────▶ │ A 检查：白名单、限流、是否需要用户确认
+ │                         │ ◀── ConnectAccept ────── │ 选定认证方式 method
+ │ ◀─ ConnectAccept ────── │                          │
+ │ ◀─ TurnCredentials ──── │ ─── TurnCredentials ───▶ │ 双方开始收集 ICE 候选（与 PAKE 并行）
+ │ OpaqueKe1 ────────────▶ │ ───────────────────────▶ │
+ │ ◀───────────────────────│ ◀────────── OpaqueKe2 ── │
+ │ 得到会话密钥            │                          │
+ │ OpaqueKe3 + Sealed{Offer, [Totp]} ───────────────▶ │ 验 KE3 → 得到会话密钥；解密；验 TOTP
+ │ ◀───────────────────────────────── Sealed{Answer}─ │
+ │ ◀────── Sealed{IceCandidate}（双向，Trickle）────▶ │
+ │ ════════════ ICE 连通，DTLS 握手，校验指纹（6.6） ═══════════ │
+ │ ── control: SessionHello ───────────────────────▶ │ 开始推流
+```
+
+**性能目标**：点击"连接"到出画面 2–4 秒。约 2.5 个信令往返 + ICE + DTLS。
+
+### 6.2 发起与接受
+
+**`ConnectRequest`**（C → A，经 S）
+
+| 字段 | 说明 |
+|---|---|
+| `target_device_id` | 目标设备 ID |
+| `session_id` | 2.3 |
+| `controller_pk` | C 的控制端公钥（2.1）。S 无法也不需要验证它；A 通过 DEVICE 签名，或密码认证后的持有证明（6.3.4），确认对方确实持有对应私钥 |
+| `protocol_major/minor`、`client_version`、`features` | 第 5 节 |
+| `preferred_auth` | C 想用的认证方式（可多个，按偏好排序） |
+| `resume` | 可选：断线恢复时带上旧会话 ID（9.2） |
+
+S 转发给 A 时附加 `PeerContext{controller_device_id, controller_ip, controller_country}`（供 A 的审计、陌生人提示和限流）。
+
+**A 的检查顺序**
+
+1. 版本：major 不同 → `ConnectReject{PROTOCOL_UNSUPPORTED}`。
+2. **访问白名单**（若开启）：`controller_pk` 不在白名单 → `ConnectReject{NOT_ALLOWED}`。
+3. 限流与锁定（6.7）：命中 → `ConnectReject{RATE_LIMITED, retry_after_s}`。
+4. 选认证方式（6.3）。若本地设置为"需要用户确认"，先弹窗，超时 30 秒 → `ConnectReject{USER_DECLINED}`。
+5. 回 **`ConnectAccept`**：`session_id`、`agent_pk`、版本与特性、`auth_method`（选定的一种）。
+
+**C 收到 `ConnectAccept`**：核对 `agent_pk` 与地址簿记录（2.4）。
+
+**TURN 凭证**：S 在转发 `ConnectAccept` 的同时，给双方各发一份 `TurnCredentials`（6.5）。
+
+### 6.3 认证方式
+
+| `auth_method` | 适用 | 机制 | A 端需要的配置 |
+|---|---|---|---|
+| `OPAQUE` | **无人值守**（主流程） | `opaque-ke`，长期密码 | 已设置长期密码 |
+| `SPAKE2` | 有人在场的临时协助 | `spake2`，临时密码 | 界面上显示的临时密码（仅内存，每次会话后刷新） |
+| `DEVICE` | 受信任的控制端、断线恢复 | 双方设备密钥签名 + 临时 X25519 | 该控制端已被加入"受信任设备"，或持有有效恢复令牌 |
+
+A 的选择规则：
+
+1. 请求带 `resume` 且 A 持有对应恢复令牌 → `DEVICE`（恢复）。
+2. `controller_pk` 在受信任设备列表中、且 C 的 `preferred_auth` 含 `DEVICE` → `DEVICE`。
+3. 已设置长期密码 → `OPAQUE`。
+4. 否则 → `SPAKE2`（若 A 端没有人能看到临时密码，C 会一直等到超时，所以无人值守设备必须设置长期密码）。
+
+**TOTP**：A 开启 TOTP 后，`OPAQUE` 和 `SPAKE2` 都要求 C 在第一条密封消息中带上 6 位验证码；`DEVICE` 方式不要求（受信任设备本身就是第二因素）。
+
+#### 6.3.1 OPAQUE（长期密码）
+
+- 密码套件：OPRF = ristretto255，KE = TripleDH（ristretto255 + SHA-512），KSF = **Argon2id**（参数在 `security.md` 定，初值 m=64 MiB、t=3、p=1）。
+- **注册在 A 本机完成**：用户在 A 的界面设置密码时，A 在本地同时扮演 OPAQUE 的客户端和服务端，只保存服务端的注册记录（`ServerRegistration`）和 OPAQUE 服务端密钥。密码本身不落盘，也不出本机。
+- 登录：C 是 OPAQUE 客户端，A 是 OPAQUE 服务端。
+  - `client_identifier` = `"rapport-controller"`（固定值，因为注册不针对某个控制端）；`server_identifier` = A 的 `agent_pk`。
+  - **`context` = `TH0`**（7.1 的初始转录哈希），把会话 ID、双方公钥、版本、特性绑进认证。
+- 消息：`OpaqueKe1`（C→A）、`OpaqueKe2`（A→C）、`OpaqueKe3`（C→A）。
+- C 处理 KE2 失败（密码错误）→ 提示密码错误，发 `Hangup{AUTH_FAILED}`。
+- A 验证 KE3 失败 → 记一次失败（6.7），发 `Hangup{AUTH_FAILED}`。
+- 双方得到的 `session_key`（64 字节）作为 7.2 的输入 `K`。
+
+#### 6.3.2 SPAKE2（临时密码）
+
+- 群：Ed25519；C 为 A 侧角色（`start_a`），A 为 B 侧角色（`start_b`）；`idA` = `controller_pk`，`idB` = `agent_pk`。
+- 密码输入 = 临时密码的 UTF-8 字节（临时密码 8 位，字母数字混合、去掉易混字符，熵约 40 位；配合限流，见 `security.md`）。
+- 消息：`Spake2Msg`（C→A，`msgA`）、`Spake2Msg`（A→C，`msgB` + `a_confirm`）、`Spake2Confirm`（C→A，`c_confirm`，同一条消息里附第一条密封消息）。
+- `spake2` 库不自带密钥确认，按 7.2 用 `confirm` 密钥计算 MAC 补上。任何一方确认失败 → 记失败、`Hangup{AUTH_FAILED}`。
+
+#### 6.3.3 DEVICE（受信任设备 / 断线恢复）
+
+基于 SIGMA-I 的签名 + 临时 Diffie-Hellman：
+
+```
+C → A: DeviceAuth1{ eC }                                   eC = C 的临时 X25519 公钥
+A → C: DeviceAuth2{ eA, sigA, macA }                       sigA = Sign(agent_sk, "rapport/v1/device-auth/A" ‖ TH)
+C → A: DeviceAuth3{ sigC, macC } + Sealed{Offer, [ResumeProof]}
+                                                           sigC = Sign(controller_sk, "rapport/v1/device-auth/C" ‖ TH)
+```
+
+- `K` = X25519(eC, eA)；`TH` 为当时的转录哈希（7.1）。`macA`/`macC` 用 7.2 的确认密钥。
+- A 验证 `sigC` 时用的是**本地保存的受信任设备公钥**，不是信令给的；C 验证 `sigA` 用地址簿里固定的 `agent_pk`。
+- 断线恢复时，第一条密封消息带 `ResumeProof{token}`，A 按 9.2 校验恢复令牌。
+
+#### 6.3.4 控制端密钥持有证明
+
+PAKE 只证明"对方知道密码"，不证明对方持有 `controller_pk` 的私钥。而恢复令牌（9.2）和受信任设备（6.4）都绑定在 `controller_pk` 上，所以 `OPAQUE` 和 `SPAKE2` 方式下，C 的**第一条密封消息**必须带：
+
+```
+ControllerProof{ signature = Sign(controller_sk, "rapport/v1/controller-pop" ‖ TH) }
+```
+
+A 验签失败 → `Hangup{AUTH_FAILED}`。`DEVICE` 方式中 `sigC` 已起到同样作用，不需要再带。
+
+### 6.4 受信任设备
+
+- 只能在一次**已通过密码认证**的会话中，由 A 端（或 C 请求、A 端确认）把当前控制端加入受信任列表；无人值守时，A 的设置里可以开启"允许控制端自助加入受信任设备"，默认**关闭**。
+- 受信任列表在 A 本地保存（控制端公钥、名称、加入时间、权限），并用设备私钥签名防篡改（`security.md` 5.3）；90 天未使用自动移除。A 的界面和 C 的界面都能移除；移除立即生效，进行中的会话不受影响。
+- 信令不知道谁信任谁。
+
+### 6.5 TURN 凭证
+
+- coturn `use-auth-secret` 模式（REST API 凭证）：
+  - `username = "<expires_at_s>:<session_id 的 base64url>:<C 或 A>"`
+  - `password = base64(HMAC-SHA1(turn_secret, username))`（coturn 规定的算法）
+  - 有效期 **10 分钟**；只用于分配中继，已建立的中继在会话期间不会因凭证过期而断开。
+- `TurnCredentials{username, password, expires_at_s, servers[]}`；`servers` 列出 2–3 个推荐节点，每个含地域、`turn:`/`turns:` URL（UDP 3478、TCP 3478、TLS 443）。
+- 节点推荐算法在信令内部实现，协议不规定。**【待定】**：权重等 netprobe 结果。
+- 会话需要 ICE 重启而凭证已过期时，C 发 `TurnRefresh{session_id}`，S 重新签发给双方（每会话每分钟最多 2 次）。
+
+### 6.6 SDP、ICE 与 DTLS 指纹
+
+- 认证成功后，C 和 A 之间经信令传的 SDP 和 ICE 候选**全部在 `Sealed` 里**（7.3）：信令看不到双方 IP，也无法篡改。
+- `Offer{sdp, dtls_fingerprint}`（C→A）、`Answer{sdp, dtls_fingerprint}`（A→C）、`IceCandidate{candidate, sdp_mid, sdp_mline_index}`、`IceEndOfCandidates{}`。
+- `dtls_fingerprint` 显式给出（`sha-256` + 32 字节），**与 SDP 里的 `a=fingerprint` 必须一致**，否则断开。
+- **DTLS 握手完成后，双方必须在代码中显式取出对方证书，计算 SHA-256，并与密封消息中的 `dtls_fingerprint` 常量时间比较**；不一致立即断开（`FINGERPRINT_MISMATCH`），并写安全日志。不能只依赖 WebRTC 库内部的校验。
+- 由于 SDP 已被密封，这一步等价于 PROJECT_BRIEF 5.1 要求的"DTLS 指纹用共享密钥签名"，且更强。
+- ICE 候选在收到 `TurnCredentials` 后即开始收集（host、srflx 不需要凭证，可以更早），在密钥就绪前**缓存在本地**，就绪后再密封发送。
+
+**ICE 选路** **【待定】**：
+
+- 候选类型：局域网直连、IPv6 直连、IPv4 打洞、TURN UDP、TURN TCP、TURN TLS 443。
+- 默认策略写在 ADR 里，等 netprobe 数据；主场景（欧洲 ↔ 大陆）下可能是"直连和香港中继并行建立，按实测 RTT 和丢包择优，会话中可切换"，而不是 ICE 默认的"直连优先"。
+- 协议层预留：`SessionHello.path_policy`（C 告诉 A 本次采用的策略）和 `PathReport`（会话中周期上报各路径质量，见 8.2）。
+- 界面显示当前路径："直连 · IPv6""直连 · IPv4""中继 · 香港"。
+
+### 6.7 拒绝、限流与锁定
+
+A 本地执行，与信令的限流是两道独立的防线。
+
+| 维度 | 规则（初值，`security.md` 定稿） |
+|---|---|
+| 同一控制端公钥 | 连续 5 次认证失败 → 锁 15 分钟；每次锁定时间翻倍，上限 24 小时 |
+| 同一来源 IP | 每分钟最多 10 次连接请求 |
+| 全局（本设备） | 每分钟最多 30 次认证失败，超过后 10 分钟内只接受受信任设备 |
+| 通知 | 每次锁定都写审计日志，并在 A 的托盘和 C 端（若是主人自己的其他设备）提示 |
+
+信令对每个来源 IP、每个目标 ID 也做连接请求频率限制（防扫描、防骚扰），超限回 `RATE_LIMITED`。
+
+### 6.8 结束
+
+- 主动结束：在 `control` 通道发 `Hangup{reason}`（经 DTLS，对方可信），同时经信令发 `PeerEnvelope.hangup` 通知 S 清理会话。
+- 只经信令收到的 `Hangup` **只表示"信令认为会话结束"**，不能据此作废恢复令牌（防信令伪造）；作废令牌只认 `control` 通道里的 `Hangup`。
+- A 写审计日志：会话 ID、控制端公钥与 ID、来源 IP、开始/结束时间、认证方式、路径类型、使用过的权限、传输的文件名与哈希。
+
+## 7. 密钥派生与密封消息
+
+### 7.1 转录哈希
+
+```
+LP(x)  = u32_be(len(x)) ‖ x
+TH0    = SHA-256("rapport/v1/transcript" ‖ LP(session_id) ‖ LP(ConnectRequest 的序列化字节) ‖ LP(ConnectAccept 的序列化字节))
+TH_n   = SHA-256(TH_{n-1} ‖ LP(第 n 条认证消息的序列化字节))
+```
+
+- "序列化字节"指**发送方发出的原始字节**，接收方用收到的原始字节计算，不能重新序列化（Protobuf 序列化不保证唯一）。因此 `PeerEnvelope.body` 中的认证消息以 `bytes` 形式嵌套（见第 12 节）。
+- 进入转录的只有**密钥交换的公开值**，不含 MAC 和签名（否则会循环依赖）：
+  - OPAQUE：`opaque_ke1`、`opaque_ke2` 的完整字节（KE3 本身就是确认 MAC，不进入）；
+  - SPAKE2：`Spake2Msg.message`（C 的 msgA、A 的 msgB）；
+  - DEVICE：`DeviceAuth1.ephemeral_pk`、`DeviceAuth2.ephemeral_pk`。
+- `TH` = 上述公开值全部进入后的转录哈希。签名、确认 MAC、密钥派生都基于这个 `TH`。各方式的测试向量在实现时固定。
+
+### 7.2 密钥派生
+
+```
+PRK      = HKDF-Extract(salt = TH, IKM = K)
+k_c2a    = HKDF-Expand(PRK, "rapport/v1/seal c2a", 32)
+k_a2c    = HKDF-Expand(PRK, "rapport/v1/seal a2c", 32)
+k_conf_c = HKDF-Expand(PRK, "rapport/v1/confirm c", 32)
+k_conf_a = HKDF-Expand(PRK, "rapport/v1/confirm a", 32)
+k_export = HKDF-Expand(PRK, "rapport/v1/exporter", 32)   # 恢复令牌绑定等后续用途
+```
+
+- HKDF 用 SHA-256。`K` 为 6.3 中各方式的输出。
+- 确认 MAC：`HMAC-SHA256(k_conf_x, "rapport/v1/confirm" ‖ TH)`，常量时间比较。
+- 会话密钥只在内存中，会话结束清零。
+
+### 7.3 密封消息 `Sealed`
+
+```
+Sealed{ seq(u64), ciphertext }
+nonce      = 4 字节 0 ‖ u64_be(seq)
+aad        = "rapport/v1/sealed" ‖ session_id ‖ 方向字节(0x01=C→A, 0x02=A→C) ‖ u64_be(seq)
+ciphertext = ChaCha20-Poly1305(k_dir, nonce, aad, SealedPayload 的序列化字节)
+```
+
+- 每个方向 `seq` 从 0 开始**严格递增**；收到 `seq` 不大于已处理的最大值 → 丢弃（防重放、防乱序注入）。信令转发保持顺序，正常情况下不会乱序。
+- 解密失败 → 立即断开（`SEALED_DECRYPT_FAILED`）。
+- `SealedPayload` 是一个 `oneof`：`Offer`、`Answer`、`IceCandidate`、`IceEndOfCandidates`、`TotpProof`、`ResumeProof`、`IceRestart`、`ControllerProof`。一个 `Sealed` 只装一条；C 的"第一条密封消息"实际是连续几条（`ControllerProof`、可选 `TotpProof`、`Offer`），A 全部验过才处理 `Offer`。
+- 密封消息在整个会话期间可用（ICE 重启、断线后重新协商都走它）。
+
+## 8. 会话层
+
+### 8.1 通道
+
+| 通道标签 | 消息类型 | 可靠性 | 说明 |
+|---|---|---|---|
+| 视频轨道 | RTP（H.264 起步） | SRTP，允许丢包 | **【待定】**：控制端若在 Rust 侧解码，阶段 1 评估是否改为数据通道承载 |
+| `control` | `ControlMessage` | 可靠、有序 | 心跳、能力、显示器、画质、权限、令牌、重启 |
+| `input` | `InputMessage` | 可靠、有序 | 键盘、鼠标 |
+| `cursor` | `CursorMessage` | 不可靠（`maxRetransmits=0`）、无序 | 光标位置；形状走 `control` |
+| `clipboard` | `ClipboardMessage` | 可靠、有序 | |
+| `file` | `FileMessage` | 可靠、有序 | 限速，见 8.6 |
+
+- 通道由 C 创建（A 收到未知标签的通道直接关闭）。
+- A 在收到 C 的 `SessionHello` 之前不发送画面、不处理输入。
+
+### 8.2 `control` 通道
+
+**会话开始**
+
+1. C → A：`SessionHello{features, path_policy, requested_permissions, display_preference}`
+2. A → C：`SessionHelloAck{features, granted_permissions, displays[], active_display_id, restore_token}`
+
+**会话心跳**：双方每 1 秒发 `Ping{seq, sent_at_ms}`，对方立即回 `Pong{seq, echo_sent_at_ms}`。3 秒没收到任何 `control` 消息即判定会话异常，进入第 9 节的恢复流程。
+
+**其他消息**
+
+| 消息 | 方向 | 用途 |
+|---|---|---|
+| `DisplayList{displays[]}` | A→C | 显示器变化时推送（插拔、分辨率、DPI） |
+| `SelectDisplay{display_id}` | C→A | 切换显示器（`0` = 所有显示器合成，后期） |
+| `QualitySettings{mode, max_fps, max_bitrate_kbps}` | C→A | `mode`：自动 / 清晰优先 / 流畅优先 |
+| `CursorShape{shape_id, width, height, hotspot_x, hotspot_y, rgba}` | A→C | 光标形状，按 `shape_id` 缓存，上限 256×256 |
+| `PermissionsUpdate{granted}` | A→C | A 端用户随时收回或授予权限 |
+| `RestoreTokenIssue{token, expires_after_disconnect_s}` | A→C | 发放或轮换恢复令牌（9.2） |
+| `RebootRequest{}` / `RebootAck{accepted}` | C→A / A→C | 需要 `REBOOT` 权限 |
+| `SendSas{}` | C→A | 发送 Ctrl+Alt+Del（Windows） |
+| `PathReport{path, rtt_ms, loss_permille, bitrate_kbps}` | 双向 | 每 5 秒，供界面显示和选路 |
+| `Notice{level, kind, args}` | A→C | 提示（如"对方用户已锁屏"）；C 按 `kind` 显示本地语言文案 |
+| `Hangup{reason}` | 双向 | 主动结束（6.8） |
+
+**权限**：`VIEW`、`INPUT`、`CLIPBOARD`、`FILE`、`REBOOT`，各自独立；A 收到无权限的消息 → 丢弃并回 `Notice{kind = PERMISSION_DENIED_NOTICE}`，不断开。
+
+### 8.3 `input` 通道
+
+**键盘**：默认传**物理键位**，用 **USB HID 用法码**（Usage Page 0x07）表示，各平台在两端各自换算（Windows 扫描码、macOS keycode、X11 keycode）。选 HID 而不是 Windows 扫描码，是为了 Mac/Linux 互控时不需要两两换算。
+
+```
+KeyEvent{ hid_usage(u32), down(bool), lock_state(caps/num/scroll) }
+TextInput{ text }                         # 文本输入模式（中文等），A 端用 Unicode 注入
+```
+
+- `Cmd ↔ Ctrl` 映射在 **C 端**按用户设置完成，A 端只按收到的键位注入。
+- `lock_state` 用于纠正两端大写锁定状态不一致。
+
+**鼠标**
+
+```
+MouseMove{ display_id, x, y }              # 归一化坐标 0–65535，相对显示器左上角，与 DPI 无关
+MouseMoveRelative{ dx, dy }                # 游戏/3D 场景，后期
+MouseButton{ button, down }                # LEFT/RIGHT/MIDDLE/BACK/FORWARD
+MouseWheel{ delta_x, delta_y }             # 单位 1/120 格（Windows WHEEL_DELTA），支持高精度触控板
+```
+
+**释放所有键**：`ReleaseAll{}`。C 在窗口失焦时发送；A 在**会话心跳中断、通道关闭、权限收回**时自动执行，不等 C 发送（防止 Ctrl/Shift 卡住）。
+
+**扩展**：`TouchEvent`、`PenEvent` 预留 `oneof` 编号 20–29。
+
+### 8.4 `cursor` 通道
+
+`CursorPosition{display_id, x, y, shape_id, visible}`，归一化坐标同 8.3。只保留最新，丢了不重传。
+
+### 8.5 `clipboard` 通道
+
+- `ClipboardUpdate{formats[]}`：起步只支持 `TEXT`（UTF-8，上限 1 MiB）；图片、文件列表后期加。
+- 方向由双方设置控制（双向 / 只 C→A / 只 A→C / 关闭）；需要 `CLIPBOARD` 权限。
+- 超过 60 KiB 的内容分块：`ClipboardChunk{update_id, index, total, data}`。
+
+### 8.6 `file` 通道
+
+```
+FileOffer{ transfer_id, name, size, sha256, direction }
+FileAccept{ transfer_id, resume_offset }      # 断点续传：从已有部分之后开始
+FileReject{ transfer_id, reason }
+FileChunk{ transfer_id, offset, data }        # 每块 ≤ 16 KiB
+FileComplete{ transfer_id }                   # 接收方校验 SHA-256 后回 FileVerified 或 FileReject
+FileVerified{ transfer_id }
+FileCancel{ transfer_id, reason }
+```
+
+- 需要 `FILE` 权限；文件名只取基本名，过滤路径分隔符和保留名（防路径穿越）。
+- 发送方按数据通道 `bufferedAmount` 控制节奏，并限制为当前视频码率之外剩余带宽的 70%（具体算法在实现中定），保证画面优先。
+- 断点续传：接收方保存 `.rapport-part` 临时文件和已接收偏移；`resume_offset` 之前的部分在完成时一并参与哈希校验。
+
+## 9. 断线恢复
+
+| 等级 | 场景 | 协议动作 |
+|---|---|---|
+| 1 | 抖动 | WebRTC 自身（重传、拥塞控制、降码率） |
+| 2 | 网络切换、IP 变化 | **ICE 重启**（9.1），沿用会话和会话密钥 |
+| 3 | 彻底断开、程序崩溃 | **恢复令牌**重建（9.2） |
+| 4 | 被控端重启 | 恢复令牌 + 上线通知（9.3） |
+
+### 9.1 ICE 重启
+
+- 会话心跳中断后，C 查对方在信令上的状态：
+  - 对方在线 → C 发 `Sealed{IceRestart{sdp, dtls_fingerprint}}`，A 回 `Sealed{Answer}`，交换新候选；DTLS 证书不变时指纹不变。
+  - 对方离线 → 等 `Presence{online}` 后走 9.2。
+  - 自己连不上信令 → 本机断网，界面提示，信令恢复后再判断。
+- 重启期间 A 保持会话状态（显示器、画质、权限），**已执行 `ReleaseAll`**。
+- ICE 重启 30 秒内未成功 → 转 9.2。
+
+### 9.2 恢复令牌
+
+- **发放**：`SessionHelloAck.restore_token` 和 `RestoreTokenIssue` 发放 32 字节随机令牌。A 只保存 `SHA-256(token)`、绑定的 `controller_pk`、`session_id`、过期策略、会话设置；**加密落盘**，重启后仍有效。
+- **有效期**：断线后 10 分钟内可用；会话进行中每 10 分钟轮换一次（发新令牌、旧令牌作废）。
+- **一次性**：每次成功恢复后立即作废并发放新令牌。
+- **作废**：任一方经 `control` 通道发 `Hangup`；A 端用户点"断开"；A 端移除该控制端的权限。
+- **使用**：C 发 `ConnectRequest{resume = 旧 session_id}`（**新的** `session_id`），A 选 `DEVICE` 认证（6.3.3），C 在第一条密封消息中带 `ResumeProof{token}`。A 检查：`controller_pk` 与令牌绑定一致、未过期、`SHA-256(token)` 常量时间比较一致。任一不符 → `Hangup{RESUME_REJECTED}`，C 回退到密码认证。
+- 恢复后还原：显示器选择、画质、权限。A 照常显示"正在被远程控制"提示。
+
+### 9.3 被控端重启
+
+1. C 发 `RebootRequest`，A 落盘恢复令牌后回 `RebootAck{accepted=true}`，然后重启。
+2. C 显示"等待对方重启…"，发 `WatchPresence{A 的 ID}`。
+3. A 的系统服务在用户登录前上线；S 推送 `Presence{online=true}`。
+4. C 立即按 9.2 恢复，看到登录界面；必要时发 `SendSas`。
+5. 等待超过 10 分钟（令牌过期）→ 提示用户手动连接。
+
+## 10. 错误码
+
+`ErrorCode` 是一个枚举，`Error{code, args, retry_after_s, session_id, debug}`。客户端按 `code` 选本地语言文案，`args` 填入文案中的参数（如 `download_url`、`peer`）；`debug` 是英文诊断信息，**只写日志，不显示给用户**（3.5）。
+
+| 范围 | 码 | 名称 | 含义 / 客户端处理 |
+|---|---|---|---|
+| 通用 | 1 | `INTERNAL` | 服务器内部错误，稍后重试 |
+| | 2 | `MALFORMED_MESSAGE` | 消息格式或长度不合法，连接被关闭 |
+| | 3 | `RATE_LIMITED` | 按 `retry_after_s` 等待 |
+| | 4 | `UNEXPECTED_MESSAGE` | 当前状态不该收到这条消息 |
+| 版本 | 10 | `PROTOCOL_UNSUPPORTED` | major 不兼容，提示升级（说明哪一方） |
+| | 11 | `UPGRADE_REQUIRED` | 低于最低版本，提示升级，`args.download_url` 带下载地址 |
+| 设备 | 20 | `INVALID_SIGNATURE` | 注册/登录签名错误 |
+| | 21 | `DEVICE_UNKNOWN` | 设备 ID 不存在（本地 ID 失效，需重新注册） |
+| | 22 | `DEVICE_KEY_MISMATCH` | ID 与公钥不匹配 |
+| | 23 | `DEVICE_REVOKED` | 设备已吊销，不再自动重连 |
+| | 24 | `REPLACED_BY_NEW_LOGIN` | 同一 ID 在别处登录 |
+| | 25 | `ID_EXHAUSTED` | 分配 ID 失败 |
+| | 26 | `REGISTRATION_TIMEOUT` | 握手未在 10 秒内完成 |
+| 连接 | 30 | `PEER_OFFLINE` | 目标不在线 |
+| | 31 | `PEER_NOT_FOUND` | 目标 ID 不存在（与 30 区分会泄露"该 ID 存在"，**信令对外统一返回 30**，31 只在内部使用） |
+| | 32 | `NOT_ALLOWED` | 不在对方白名单 |
+| | 33 | `USER_DECLINED` | 对方用户拒绝或超时未确认 |
+| | 34 | `PEER_BUSY` | 对方已达最大并发会话数 |
+| | 35 | `SESSION_UNKNOWN` | 会话不存在或已过期 |
+| | 36 | `CONNECT_TIMEOUT` | 建立阶段超时 |
+| 认证 | 40 | `AUTH_FAILED` | 密码错误（不区分"密码错"和"没有设置密码"） |
+| | 41 | `AUTH_LOCKED` | 已锁定，带 `retry_after_s` |
+| | 42 | `TOTP_REQUIRED` | 需要二次验证码 |
+| | 43 | `TOTP_INVALID` | 验证码错误（计入失败次数） |
+| | 44 | `AUTH_METHOD_UNAVAILABLE` | C 不支持 A 选定的方式 |
+| | 45 | `IDENTITY_CHANGED` | 对方公钥与地址簿不一致（C 本地产生） |
+| | 46 | `RESUME_REJECTED` | 恢复令牌无效，回退到密码认证 |
+| 传输 | 50 | `SEALED_DECRYPT_FAILED` | 密封消息解密或顺序校验失败 |
+| | 51 | `FINGERPRINT_MISMATCH` | DTLS 指纹不一致（**安全事件**） |
+| | 52 | `ICE_FAILED` | 所有路径都失败 |
+| | 53 | `TURN_CREDENTIALS_EXPIRED` | 需要 `TurnRefresh` |
+| 会话 | 60 | `PERMISSION_DENIED` | 无权限，消息被丢弃 |
+| | 61 | `SESSION_TIMEOUT` | 会话心跳超时 |
+| | 62 | `ENDED_BY_PEER` | 对方主动断开 |
+| | 63 | `ENDED_BY_LOCAL_USER` | A 端用户点了断开 |
+
+新增错误码只能追加；客户端遇到不认识的码显示本地语言的"未知错误（代码 N）"，并把 `debug` 写入日志。
+
+## 11. 限制汇总
+
+| 项目 | 值 |
+|---|---|
+| 信令单帧 | 64 KiB |
+| 数据通道单条消息 | 64 KiB（文件块 16 KiB） |
+| 握手完成时限 | 10 秒 |
+| 建立阶段无进展 | 60 秒销毁会话 |
+| 设备 ↔ 信令心跳 / TTL | 30 秒 / 90 秒 |
+| 会话心跳 / 超时 | 1 秒 / 3 秒 |
+| TURN 凭证有效期 | 10 分钟 |
+| 恢复令牌 | 断线后 10 分钟，进行中每 10 分钟轮换 |
+| 用户确认弹窗 | 30 秒 |
+| 剪贴板文本 | 1 MiB |
+| 光标形状 | 256×256 |
+| 上线订阅 | 每设备 20 个，仅限 24 小时内连过的设备 |
+
+## 12. Protobuf 草案
+
+确认后拆成 `proto/rapport/v1/` 下的 `common.proto`、`signal.proto`、`peer.proto`、`session.proto`。包名 `rapport.v1`。编号约定：每个 `oneof` 中 1–99 为当前使用，**100–199 预留给扩展**（触摸、音频等），各消息自身字段编号同样只增不改。
+
+```protobuf
+syntax = "proto3";
+package rapport.v1;
+
+// ───────────── common.proto ─────────────
+
+enum Platform {
+  PLATFORM_UNSPECIFIED = 0;
+  PLATFORM_WINDOWS = 1;
+  PLATFORM_MACOS = 2;
+  PLATFORM_LINUX = 3;
+}
+
+message VersionInfo {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+  string client_version = 3;      // SemVer
+  Platform platform = 4;
+  repeated string features = 5;   // "video.h264", "auth.opaque", ...
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  INTERNAL = 1;
+  MALFORMED_MESSAGE = 2;
+  RATE_LIMITED = 3;
+  UNEXPECTED_MESSAGE = 4;
+  PROTOCOL_UNSUPPORTED = 10;
+  UPGRADE_REQUIRED = 11;
+  INVALID_SIGNATURE = 20;
+  DEVICE_UNKNOWN = 21;
+  DEVICE_KEY_MISMATCH = 22;
+  DEVICE_REVOKED = 23;
+  REPLACED_BY_NEW_LOGIN = 24;
+  ID_EXHAUSTED = 25;
+  REGISTRATION_TIMEOUT = 26;
+  PEER_OFFLINE = 30;
+  PEER_NOT_FOUND = 31;
+  NOT_ALLOWED = 32;
+  USER_DECLINED = 33;
+  PEER_BUSY = 34;
+  SESSION_UNKNOWN = 35;
+  CONNECT_TIMEOUT = 36;
+  AUTH_FAILED = 40;
+  AUTH_LOCKED = 41;
+  TOTP_REQUIRED = 42;
+  TOTP_INVALID = 43;
+  AUTH_METHOD_UNAVAILABLE = 44;
+  IDENTITY_CHANGED = 45;
+  RESUME_REJECTED = 46;
+  SEALED_DECRYPT_FAILED = 50;
+  FINGERPRINT_MISMATCH = 51;
+  ICE_FAILED = 52;
+  TURN_CREDENTIALS_EXPIRED = 53;
+  PERMISSION_DENIED = 60;
+  SESSION_TIMEOUT = 61;
+  ENDED_BY_PEER = 62;
+  ENDED_BY_LOCAL_USER = 63;
+}
+
+message Error {
+  ErrorCode code = 1;
+  reserved 2;                     // 原 detail，改为 args + debug
+  map<string, string> args = 5;   // 文案参数，键名在 locales 中定义
+  string debug = 6;               // 英文诊断信息，只进日志
+  uint32 retry_after_s = 3;
+  bytes session_id = 4;           // 与会话相关时填写
+}
+
+// ───────────── signal.proto ─────────────
+
+message SignalMessage {
+  oneof body {
+    ServerHello server_hello = 1;
+    ClientHello client_hello = 2;
+    Register register = 3;
+    Registered registered = 4;
+    Login login = 5;
+    LoggedIn logged_in = 6;
+    Heartbeat heartbeat = 7;
+    HeartbeatAck heartbeat_ack = 8;
+    WatchPresence watch_presence = 9;
+    UnwatchPresence unwatch_presence = 10;
+    Presence presence = 11;
+    PeerEnvelope peer = 12;
+    TurnCredentials turn_credentials = 13;
+    TurnRefresh turn_refresh = 14;
+    Error error = 15;
+  }
+}
+
+message ServerHello {
+  uint64 server_time_s = 1;
+  bytes nonce = 2;                // 32 字节
+  uint32 min_protocol_major = 3;
+  uint32 max_protocol_major = 4;
+  uint32 protocol_minor = 5;
+  string min_client_version = 6;
+  string server_id = 7;
+}
+
+message ClientHello {
+  VersionInfo version = 1;
+  string locale = 2;              // BCP 47，如 "zh-CN"
+}
+
+message Register {
+  bytes device_pk = 1;            // Ed25519，32 字节
+  bytes signature = 2;            // register_sig
+}
+message Registered { string device_id = 1; }
+
+message Login {
+  string device_id = 1;
+  bytes device_pk = 2;
+  bytes signature = 3;            // login_sig
+}
+message LoggedIn {
+  string device_id = 1;
+  uint32 heartbeat_interval_s = 2;
+  uint32 session_ttl_s = 3;
+}
+
+message Heartbeat {}
+message HeartbeatAck { uint64 server_time_s = 1; }
+
+message WatchPresence { string device_id = 1; }
+message UnwatchPresence { string device_id = 1; }
+message Presence { string device_id = 1; bool online = 2; }
+
+message TurnServer {
+  string region = 1;              // "hk", "fra", "usw"
+  repeated string urls = 2;       // turn:/turns: URL
+}
+message TurnCredentials {
+  bytes session_id = 1;
+  string username = 2;
+  string password = 3;
+  uint64 expires_at_s = 4;
+  repeated TurnServer servers = 5;
+}
+message TurnRefresh { bytes session_id = 1; }
+
+// ───────────── peer.proto ─────────────
+
+message PeerEnvelope {
+  bytes session_id = 1;           // 16 字节
+  string from_device_id = 2;      // 由信令覆盖填写
+  string to_device_id = 3;
+  oneof body {
+    ConnectRequest connect_request = 10;
+    ConnectAccept connect_accept = 12;
+    ConnectReject connect_reject = 13;
+    // 认证消息：以发送方原始字节嵌套，便于计算转录哈希（7.1）
+    bytes opaque_ke1 = 20;
+    bytes opaque_ke2 = 21;
+    bytes opaque_ke3 = 22;
+    bytes spake2_msg = 23;          // Spake2Msg
+    bytes spake2_confirm = 24;      // Spake2Confirm
+    bytes device_auth1 = 25;        // DeviceAuth1
+    bytes device_auth2 = 26;        // DeviceAuth2
+    bytes device_auth3 = 27;        // DeviceAuth3
+    Sealed sealed = 30;
+    Hangup hangup = 31;
+  }
+  // 认证消息的最后一条可以与随后的几条密封消息同包发送（按 seq 顺序）
+  repeated Sealed piggyback_sealed = 40;
+  // 仅 S→A，随 connect_request 一起；客户端发送时填写会被信令丢弃
+  PeerContext peer_context = 41;
+}
+
+enum AuthMethod {
+  AUTH_METHOD_UNSPECIFIED = 0;
+  AUTH_OPAQUE = 1;
+  AUTH_SPAKE2 = 2;
+  AUTH_DEVICE = 3;
+}
+
+message ConnectRequest {
+  string target_device_id = 1;
+  bytes controller_pk = 2;
+  VersionInfo version = 3;
+  repeated AuthMethod preferred_auth = 4;
+  bytes resume_session_id = 5;    // 断线恢复时填写
+}
+
+message PeerContext {
+  string controller_device_id = 1;
+  string controller_ip = 2;
+  string controller_country = 3;  // ISO 3166-1 alpha-2，可能为空
+}
+
+message ConnectAccept {
+  bytes agent_pk = 1;
+  VersionInfo version = 2;
+  AuthMethod auth_method = 3;
+}
+
+message ConnectReject {
+  ErrorCode code = 1;
+  uint32 retry_after_s = 2;
+}
+
+message Spake2Msg {
+  bytes message = 1;
+  bytes confirm_mac = 2;          // 仅 A→C 时填写
+}
+message Spake2Confirm { bytes confirm_mac = 1; }
+
+message DeviceAuth1 { bytes ephemeral_pk = 1; }          // X25519
+message DeviceAuth2 { bytes ephemeral_pk = 1; bytes signature = 2; bytes confirm_mac = 3; }
+message DeviceAuth3 { bytes signature = 1; bytes confirm_mac = 2; }
+
+message Sealed {
+  uint64 seq = 1;
+  bytes ciphertext = 2;
+}
+
+// 解密后的内容
+message SealedPayload {
+  oneof body {
+    SessionDescription offer = 1;
+    SessionDescription answer = 2;
+    IceCandidate ice_candidate = 3;
+    IceEndOfCandidates ice_end = 4;
+    TotpProof totp = 5;
+    ResumeProof resume = 6;
+    SessionDescription ice_restart = 7;
+    ControllerProof controller_proof = 8;
+  }
+}
+
+message ControllerProof { bytes signature = 1; }   // 6.3.4
+
+message SessionDescription {
+  string sdp = 1;
+  bytes dtls_fingerprint_sha256 = 2;  // 32 字节
+}
+message IceCandidate {
+  string candidate = 1;
+  string sdp_mid = 2;
+  uint32 sdp_mline_index = 3;
+}
+message IceEndOfCandidates {}
+message TotpProof { string code = 1; }
+message ResumeProof { bytes token = 1; }  // 32 字节
+
+message Hangup { ErrorCode reason = 1; }
+
+// ───────────── session.proto ─────────────
+
+enum Permission {
+  PERMISSION_UNSPECIFIED = 0;
+  PERMISSION_VIEW = 1;
+  PERMISSION_INPUT = 2;
+  PERMISSION_CLIPBOARD = 3;
+  PERMISSION_FILE = 4;
+  PERMISSION_REBOOT = 5;
+}
+
+message DisplayInfo {
+  uint32 display_id = 1;
+  string name = 2;
+  int32 x = 3;                    // 虚拟桌面中的位置（物理像素）
+  int32 y = 4;
+  uint32 width = 5;               // 物理像素
+  uint32 height = 6;
+  uint32 scale_percent = 7;       // 100 / 125 / 150 ...
+  bool primary = 8;
+}
+
+enum QualityMode {
+  QUALITY_MODE_UNSPECIFIED = 0;
+  QUALITY_AUTO = 1;
+  QUALITY_CLARITY = 2;
+  QUALITY_SMOOTH = 3;
+}
+
+enum PathPolicy {
+  PATH_POLICY_UNSPECIFIED = 0;
+  PATH_DIRECT_FIRST = 1;          // ICE 默认
+  PATH_BEST_MEASURED = 2;         // 并行建立、按实测择优【待定】
+}
+
+enum PathType {
+  PATH_TYPE_UNSPECIFIED = 0;
+  PATH_LAN = 1;
+  PATH_DIRECT_V6 = 2;
+  PATH_DIRECT_V4 = 3;
+  PATH_RELAY_UDP = 4;
+  PATH_RELAY_TCP = 5;
+  PATH_RELAY_TLS = 6;
+}
+
+message ControlMessage {
+  oneof body {
+    SessionHello session_hello = 1;
+    SessionHelloAck session_hello_ack = 2;
+    Ping ping = 3;
+    Pong pong = 4;
+    DisplayList display_list = 5;
+    SelectDisplay select_display = 6;
+    QualitySettings quality = 7;
+    CursorShape cursor_shape = 8;
+    PermissionsUpdate permissions = 9;
+    RestoreTokenIssue restore_token = 10;
+    RebootRequest reboot_request = 11;
+    RebootAck reboot_ack = 12;
+    SendSas send_sas = 13;
+    PathReport path_report = 14;
+    Notice notice = 15;
+    Hangup hangup = 16;
+  }
+}
+
+message SessionHello {
+  repeated string features = 1;
+  PathPolicy path_policy = 2;
+  repeated Permission requested_permissions = 3;
+  uint32 preferred_display_id = 4;
+}
+message SessionHelloAck {
+  repeated string features = 1;
+  repeated Permission granted_permissions = 2;
+  repeated DisplayInfo displays = 3;
+  uint32 active_display_id = 4;
+  bytes restore_token = 5;
+  uint32 restore_token_ttl_after_disconnect_s = 6;
+}
+message Ping { uint64 seq = 1; uint64 sent_at_ms = 2; }
+message Pong { uint64 seq = 1; uint64 echo_sent_at_ms = 2; }
+message DisplayList { repeated DisplayInfo displays = 1; uint32 active_display_id = 2; }
+message SelectDisplay { uint32 display_id = 1; }
+message QualitySettings { QualityMode mode = 1; uint32 max_fps = 2; uint32 max_bitrate_kbps = 3; }
+message CursorShape {
+  uint32 shape_id = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 hotspot_x = 4;
+  uint32 hotspot_y = 5;
+  bytes rgba = 6;                 // width*height*4
+}
+message PermissionsUpdate { repeated Permission granted = 1; }
+message RestoreTokenIssue { bytes token = 1; uint32 ttl_after_disconnect_s = 2; }
+message RebootRequest {}
+message RebootAck { bool accepted = 1; }
+message SendSas {}
+message PathReport {
+  PathType path = 1;
+  string relay_region = 2;
+  uint32 rtt_ms = 3;
+  uint32 loss_permille = 4;
+  uint32 bitrate_kbps = 5;
+}
+enum NoticeLevel { NOTICE_LEVEL_UNSPECIFIED = 0; NOTICE_INFO = 1; NOTICE_WARNING = 2; }
+enum NoticeKind {
+  NOTICE_KIND_UNSPECIFIED = 0;
+  PERMISSION_DENIED_NOTICE = 1;   // 无权限，消息被丢弃
+  PEER_SCREEN_LOCKED = 2;         // 对方已锁屏
+  PEER_SECURE_DESKTOP = 3;        // 对方处于登录界面 / UAC
+  PEER_USER_CHANGED_PERMISSIONS = 4;
+  PEER_DISPLAY_CHANGED = 5;
+}
+message Notice { NoticeLevel level = 1; NoticeKind kind = 2; map<string, string> args = 3; }
+
+message InputMessage {
+  oneof body {
+    KeyEvent key = 1;
+    TextInput text = 2;
+    MouseMove mouse_move = 3;
+    MouseMoveRelative mouse_move_relative = 4;
+    MouseButtonEvent mouse_button = 5;
+    MouseWheel mouse_wheel = 6;
+    ReleaseAll release_all = 7;
+    // 100–199 预留：TouchEvent、PenEvent ...
+  }
+}
+message LockState { bool caps = 1; bool num = 2; bool scroll = 3; }
+message KeyEvent { uint32 hid_usage = 1; bool down = 2; LockState lock_state = 3; }
+message TextInput { string text = 1; }
+message MouseMove { uint32 display_id = 1; uint32 x = 2; uint32 y = 3; }   // 0–65535
+message MouseMoveRelative { int32 dx = 1; int32 dy = 2; }
+enum MouseButton {
+  MOUSE_BUTTON_UNSPECIFIED = 0;
+  MOUSE_LEFT = 1;
+  MOUSE_RIGHT = 2;
+  MOUSE_MIDDLE = 3;
+  MOUSE_BACK = 4;
+  MOUSE_FORWARD = 5;
+}
+message MouseButtonEvent { MouseButton button = 1; bool down = 2; }
+message MouseWheel { int32 delta_x = 1; int32 delta_y = 2; }              // 1/120 格
+message ReleaseAll {}
+
+message CursorMessage {
+  oneof body { CursorPosition position = 1; }
+}
+message CursorPosition { uint32 display_id = 1; uint32 x = 2; uint32 y = 3; uint32 shape_id = 4; bool visible = 5; }
+
+message ClipboardMessage {
+  oneof body {
+    ClipboardUpdate update = 1;
+    ClipboardChunk chunk = 2;
+  }
+}
+message ClipboardUpdate { uint64 update_id = 1; string text = 2; uint32 total_chunks = 3; }  // total_chunks > 0 表示后续分块
+message ClipboardChunk { uint64 update_id = 1; uint32 index = 2; bytes data = 3; }
+
+message FileMessage {
+  oneof body {
+    FileOffer offer = 1;
+    FileAccept accept = 2;
+    FileReject reject = 3;
+    FileChunk chunk = 4;
+    FileComplete complete = 5;
+    FileVerified verified = 6;
+    FileCancel cancel = 7;
+  }
+}
+enum FileDirection { FILE_DIRECTION_UNSPECIFIED = 0; FILE_C_TO_A = 1; FILE_A_TO_C = 2; }
+message FileOffer { uint64 transfer_id = 1; string name = 2; uint64 size = 3; bytes sha256 = 4; FileDirection direction = 5; }
+message FileAccept { uint64 transfer_id = 1; uint64 resume_offset = 2; }
+message FileReject { uint64 transfer_id = 1; ErrorCode reason = 2; }
+message FileChunk { uint64 transfer_id = 1; uint64 offset = 2; bytes data = 3; }
+message FileComplete { uint64 transfer_id = 1; }
+message FileVerified { uint64 transfer_id = 1; }
+message FileCancel { uint64 transfer_id = 1; ErrorCode reason = 2; }
+```
+
+## 13. 决策记录与待定
+
+第 1–4、7 条负责人已于 2026-12-01 确认；第 5、6 条仍待定。
+
+| # | 问题 | 结论 / 建议 |
+|---|---|---|
+| 1 | 是否引入 `DEVICE` 认证（受信任设备免密码） | 引入。无人值守下每次都输长期密码很烦，而受信任设备的前提是"控制端私钥没泄露"，信令被攻破也拿不到私钥。默认需要 A 端手动加入 |
+| 2 | 键盘用 USB HID 用法码而不是 Windows 扫描码 | 采用 HID，Mac/Linux 互控不必两两换算 |
+| 3 | SDP 和 ICE 候选整体加密（而不只是给指纹签名） | 采用。额外好处是信令看不到双方真实 IP |
+| 4 | TURN 凭证在 `ConnectAccept` 时就签发（认证完成之前） | 采用，换取 ICE 与 PAKE 并行；代价是凭证可能被拿去滥用 10 分钟，靠 coturn 单用户限速和信令限流兜底 |
+| 5 | 选路策略 `PATH_BEST_MEASURED` | 等 netprobe 数据后写 ADR |
+| 6 | 视频走 RTP 轨道还是数据通道 | 阶段 1 与"控制端解码位置"一起定 |
+| 7 | 临时密码 8 位字母数字 | 够用（配合限流），`security.md` 里给计算 |

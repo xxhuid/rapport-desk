@@ -1,0 +1,31 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Node / Tauri
+node_modules/
+dist/
+apps/client/src-tauri/target/
+
+# Local configs and secrets (never commit)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+config.json
+!**/config.example.json
+
+# Tool outputs
+tools/netprobe/client/results/
+logs/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Claude local settings
+.claude/settings.local.json

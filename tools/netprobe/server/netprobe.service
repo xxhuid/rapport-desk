@@ -1,0 +1,19 @@
+[Unit]
+Description=Rapport netprobe UDP measurement server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/netprobe.env
+ExecStart=/usr/bin/python3 /opt/netprobe/netprobe_server.py --port __PORT__
+DynamicUser=yes
+StateDirectory=netprobe
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
