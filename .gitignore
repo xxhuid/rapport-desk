@@ -19,6 +19,9 @@ config.json
 !**/config.example.json
 
 # Tool outputs
+# Screenshots of the user's screen from capture tools must never be committed
+capture-bench*.png
+/*.png
 tools/netprobe/client/results/
 logs/
 
