@@ -1,0 +1,553 @@
+//! The peer connection: negotiation, data channels, the video track and the
+//! sender-side bandwidth estimate.
+
+use crate::keyframe::KeyframeForwarder;
+use crate::{Channel, Event, IceCandidate, Role, TransportConfig, TransportError, sdp_fingerprint};
+use bytes::{Bytes, BytesMut};
+use rtc::data_channel::RTCDataChannelInit;
+use rtc::interceptor::{BandwidthEstimator, EstimatorStats, Gcc, PacketReport, Registry, Slot};
+use rtc::media::Sample;
+use rtc::media::io::sample_builder::SampleBuilder;
+use rtc::media_stream::MediaStreamTrack;
+use rtc::peer_connection::configuration::RTCConfigurationBuilder;
+use rtc::peer_connection::configuration::interceptor_registry::{
+    CongestionFeedback, configure_congestion_control, register_default_interceptors,
+};
+use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MediaEngine};
+use rtc::peer_connection::sdp::RTCSessionDescription;
+use rtc::peer_connection::transport::{RTCIceCandidateInit, RTCIceServer};
+use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use rtc::rtp::codec::h264::H264Packet;
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+};
+use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
+use tokio::sync::{Notify, mpsc};
+use webrtc::data_channel::{DataChannel, DataChannelEvent};
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::peer_connection::{
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
+    RTCPeerConnectionIceEvent, RTCPeerConnectionState,
+};
+use webrtc::rtp_transceiver::RtpSender;
+
+const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640034";
+/// Pace at 2.5x the estimate so frame bursts drain quickly (ADR 0001).
+const PACING_FACTOR: f64 = 2.5;
+/// Minimum time between keyframe requests from the controller.
+const PLI_INTERVAL: Duration = Duration::from_millis(300);
+/// Events queued for the application before the oldest are dropped.
+const EVENT_QUEUE: usize = 1024;
+
+type ChannelMap = Arc<Mutex<HashMap<Channel, Arc<dyn DataChannel>>>>;
+
+/// Wraps GCC and publishes its estimate; reports a pacing rate above it.
+struct ReportingEstimator {
+    inner: Gcc,
+    target: Arc<AtomicU64>,
+}
+
+impl ReportingEstimator {
+    fn publish(&self) {
+        self.target
+            .store(self.inner.target_bitrate() as u64, Ordering::Relaxed);
+    }
+}
+
+impl BandwidthEstimator for ReportingEstimator {
+    fn on_reports(&mut self, now: Instant, reports: &[PacketReport]) {
+        self.inner.on_reports(now, reports);
+        self.publish();
+    }
+    fn target_bitrate(&self) -> f64 {
+        // The pacer paces at whatever this returns.
+        self.inner.target_bitrate() * PACING_FACTOR
+    }
+    fn handle_timeout(&mut self, now: Instant) {
+        self.inner.handle_timeout(now);
+        self.publish();
+    }
+    fn poll_timeout(&self) -> Option<Instant> {
+        self.inner.poll_timeout()
+    }
+    fn stats(&self) -> EstimatorStats {
+        self.inner.stats()
+    }
+}
+
+#[derive(Clone)]
+struct Handler {
+    events: mpsc::Sender<Event>,
+    channels: ChannelMap,
+    gathered: Arc<Notify>,
+}
+
+fn emit(tx: &mpsc::Sender<Event>, e: Event) {
+    // Never block the WebRTC driver on a slow application.
+    let _ = tx.try_send(e);
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for Handler {
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        if let Ok(init) = event.candidate.to_json() {
+            emit(
+                &self.events,
+                Event::LocalCandidate(IceCandidate {
+                    candidate: init.candidate,
+                    sdp_mid: init.sdp_mid,
+                    sdp_mline_index: init.sdp_mline_index,
+                }),
+            );
+        }
+    }
+
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state == RTCIceGatheringState::Complete {
+            self.gathered.notify_waiters();
+            emit(&self.events, Event::GatheringComplete);
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        let e = match state {
+            RTCPeerConnectionState::Connected => Event::Connected,
+            RTCPeerConnectionState::Disconnected => Event::Disconnected,
+            RTCPeerConnectionState::Failed => Event::Failed,
+            RTCPeerConnectionState::Closed => Event::Closed,
+            _ => return,
+        };
+        emit(&self.events, e);
+    }
+
+    async fn on_data_channel(&self, dc: Arc<dyn DataChannel>) {
+        // Agent side: channels created by the controller. Unknown labels are
+        // closed (`docs/protocol.md` §8.1).
+        let label = dc.label().await.unwrap_or_default();
+        let Some(ch) = Channel::from_label(&label) else {
+            let _ = dc.close().await;
+            return;
+        };
+        watch_channel(ch, dc, self.channels.clone(), self.events.clone());
+    }
+
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        // Controller side: the agent's video.
+        tokio::spawn(receive_video(track, self.events.clone()));
+    }
+}
+
+/// Forwards a data channel's events and registers it once open.
+fn watch_channel(
+    ch: Channel,
+    dc: Arc<dyn DataChannel>,
+    map: ChannelMap,
+    events: mpsc::Sender<Event>,
+) {
+    tokio::spawn(async move {
+        while let Some(ev) = dc.poll().await {
+            match ev {
+                DataChannelEvent::OnOpen => {
+                    map.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(ch, dc.clone());
+                    emit(&events, Event::ChannelOpen(ch));
+                }
+                DataChannelEvent::OnMessage(m) => {
+                    emit(
+                        &events,
+                        Event::Data {
+                            channel: ch,
+                            data: m.data.to_vec(),
+                        },
+                    );
+                }
+                DataChannelEvent::OnClose => {
+                    map.lock().unwrap_or_else(|e| e.into_inner()).remove(&ch);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+/// Reassembles H.264 access units from RTP; on loss, asks for a keyframe.
+async fn receive_video(track: Arc<dyn TrackRemote>, events: mpsc::Sender<Event>) {
+    let ssrc = track.ssrcs().await.first().copied().unwrap_or(0);
+    // max_late in packets: how far reordering may reach before a gap is loss.
+    let mut builder = SampleBuilder::new(64, H264Packet::default(), 90_000);
+    let mut last_seq: Option<u16> = None;
+    let mut last_pli = Instant::now() - PLI_INTERVAL;
+    while let Some(ev) = track.poll().await {
+        let TrackRemoteEvent::OnRtpPacket(p) = ev else {
+            continue;
+        };
+        let seq = p.header.sequence_number;
+        let gap = last_seq.is_some_and(|l| seq.wrapping_sub(l) > 1 && seq.wrapping_sub(l) < 0x8000);
+        if last_seq.is_none_or(|l| seq.wrapping_sub(l) < 0x8000) {
+            last_seq = Some(seq);
+        }
+        let now = Instant::now();
+        builder.push(now, p);
+        while let Some((sample, ts)) = builder.pop_with_timestamp(now) {
+            emit(
+                &events,
+                Event::VideoFrame {
+                    data: sample.data.to_vec(),
+                    rtp_timestamp: ts,
+                },
+            );
+        }
+        if gap && last_pli.elapsed() >= PLI_INTERVAL {
+            last_pli = Instant::now();
+            let pli = PictureLossIndication {
+                sender_ssrc: 0,
+                media_ssrc: ssrc,
+            };
+            let _ = track.write_rtcp(vec![Box::new(pli)]).await;
+            emit(&events, Event::VideoLoss);
+        }
+    }
+}
+
+struct VideoOut {
+    track: Arc<TrackLocalStaticSample>,
+    ssrc: u32,
+    sender: Option<Arc<dyn RtpSender>>,
+    pt: Option<u8>,
+}
+
+pub struct Peer {
+    role: Role,
+    pc: Arc<dyn PeerConnection>,
+    channels: ChannelMap,
+    gathered: Arc<Notify>,
+    events: mpsc::Sender<Event>,
+    estimate: Arc<AtomicU64>,
+    video: tokio::sync::Mutex<Option<VideoOut>>,
+}
+
+impl Peer {
+    /// Creates a peer; events arrive on the returned receiver.
+    pub async fn new(
+        cfg: TransportConfig,
+    ) -> Result<(Peer, mpsc::Receiver<Event>), TransportError> {
+        let (tx, rx) = mpsc::channel(EVENT_QUEUE);
+        let mut me = MediaEngine::default();
+        me.register_default_codecs()?;
+        let estimate = Arc::new(AtomicU64::new(cfg.initial_bitrate_bps));
+        let registry = match cfg.role {
+            Role::Agent => {
+                let est = ReportingEstimator {
+                    inner: Gcc::new(
+                        cfg.initial_bitrate_bps as f64,
+                        cfg.min_bitrate_bps as f64,
+                        cfg.max_bitrate_bps as f64,
+                    ),
+                    target: estimate.clone(),
+                };
+                let r = configure_congestion_control(
+                    Registry::new(),
+                    est,
+                    CongestionFeedback::Twcc,
+                    &mut me,
+                )?;
+                register_default_interceptors(r, &mut me)?
+                    .with(Slot::from(14_000), KeyframeForwarder::default())
+            }
+            Role::Controller => register_default_interceptors(Registry::new(), &mut me)?,
+        };
+        let ice_servers = cfg
+            .ice_servers
+            .iter()
+            .map(|s| RTCIceServer {
+                urls: s.urls.clone(),
+                username: s.username.clone(),
+                credential: s.credential.clone(),
+            })
+            .collect();
+        let config = RTCConfigurationBuilder::new()
+            .with_ice_servers(ice_servers)
+            .build();
+        let channels: ChannelMap = Default::default();
+        let gathered = Arc::new(Notify::new());
+        let handler = Handler {
+            events: tx.clone(),
+            channels: channels.clone(),
+            gathered: gathered.clone(),
+        };
+        let pc: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_configuration(config)
+                .with_media_engine(me)
+                .with_interceptor_registry(registry)
+                .with_handler(Arc::new(handler))
+                .with_udp_addrs(cfg.udp_addrs.clone())
+                .build()
+                .await?,
+        );
+        Ok((
+            Peer {
+                role: cfg.role,
+                pc,
+                channels,
+                gathered,
+                events: tx,
+                estimate,
+                video: tokio::sync::Mutex::new(None),
+            },
+            rx,
+        ))
+    }
+
+    fn require(&self, role: Role) -> Result<(), TransportError> {
+        if self.role == role {
+            Ok(())
+        } else {
+            Err(TransportError::WrongRole(role))
+        }
+    }
+
+    /// Controller: adds a receive-only video transceiver and the five data
+    /// channels, and returns the offer SDP. Candidates follow as events.
+    pub async fn create_offer(&self) -> Result<String, TransportError> {
+        self.require(Role::Controller)?;
+        self.pc
+            .add_transceiver_from_kind(
+                RtpCodecKind::Video,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        for ch in Channel::ALL {
+            let init = if ch.reliable() {
+                None
+            } else {
+                Some(RTCDataChannelInit {
+                    ordered: false,
+                    max_retransmits: Some(0),
+                    ..Default::default()
+                })
+            };
+            let dc = self.pc.create_data_channel(ch.label(), init).await?;
+            watch_channel(ch, dc, self.channels.clone(), self.events.clone());
+        }
+        let offer = self.pc.create_offer(None).await?;
+        let sdp = offer.sdp.clone();
+        self.pc.set_local_description(offer).await?;
+        Ok(sdp)
+    }
+
+    /// Agent: applies the offer, attaches the video track, returns the answer.
+    pub async fn accept_offer(&self, offer_sdp: &str) -> Result<String, TransportError> {
+        self.require(Role::Agent)?;
+        self.pc
+            .set_remote_description(RTCSessionDescription::offer(offer_sdp.to_owned())?)
+            .await?;
+        let ssrc: u32 = rand_u32();
+        let codec = RTCRtpCodec {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: H264_FMTP.to_owned(),
+            rtcp_feedback: vec![],
+        };
+        let track = Arc::new(TrackLocalStaticSample::new(
+            Instant::now(),
+            MediaStreamTrack::new(
+                "rapport".into(),
+                "screen".into(),
+                "screen".into(),
+                RtpCodecKind::Video,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters {
+                        ssrc: Some(ssrc),
+                        ..Default::default()
+                    },
+                    codec,
+                    ..Default::default()
+                }],
+            ),
+        )?);
+        let sender = self
+            .pc
+            .add_track(track.clone() as Arc<dyn TrackLocal>)
+            .await?;
+        // Keyframe requests from the controller (via KeyframeForwarder).
+        {
+            let track = track.clone();
+            let events = self.events.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = track.poll().await {
+                    if let TrackLocalEvent::OnRtcpPacket(_) = ev {
+                        emit(&events, Event::KeyframeRequested);
+                    }
+                }
+            });
+        }
+        *self.video.lock().await = Some(VideoOut {
+            track,
+            ssrc,
+            sender: Some(sender),
+            pt: None,
+        });
+        let answer = self.pc.create_answer(None).await?;
+        let sdp = answer.sdp.clone();
+        self.pc.set_local_description(answer).await?;
+        Ok(sdp)
+    }
+
+    /// Controller: applies the agent's answer.
+    pub async fn accept_answer(&self, answer_sdp: &str) -> Result<(), TransportError> {
+        self.require(Role::Controller)?;
+        self.pc
+            .set_remote_description(RTCSessionDescription::answer(answer_sdp.to_owned())?)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn add_remote_candidate(&self, c: IceCandidate) -> Result<(), TransportError> {
+        self.pc
+            .add_ice_candidate(RTCIceCandidateInit {
+                candidate: c.candidate,
+                sdp_mid: c.sdp_mid,
+                sdp_mline_index: c.sdp_mline_index,
+                username_fragment: None,
+                url: None,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Waits for candidate gathering to finish (non-trickle use, e.g. the
+    /// LAN development mode), then returns the full local SDP.
+    pub async fn local_sdp_after_gathering(
+        &self,
+        timeout: Duration,
+    ) -> Result<String, TransportError> {
+        let _ = tokio::time::timeout(timeout, self.gathered.notified()).await;
+        self.pc
+            .local_description()
+            .await
+            .map(|d| d.sdp)
+            .ok_or_else(|| TransportError::WebRtc("no local description".into()))
+    }
+
+    /// Our DTLS certificate fingerprint, to be sealed into the signaling
+    /// message (`docs/protocol.md` §6.6).
+    pub async fn local_fingerprint(&self) -> Result<[u8; 32], TransportError> {
+        let d = self
+            .pc
+            .local_description()
+            .await
+            .ok_or(TransportError::NoFingerprint)?;
+        sdp_fingerprint(&d.sdp)
+    }
+
+    /// After DTLS is up: the peer's certificate must hash to `expected`
+    /// (taken from the sealed message, not from the SDP the server saw).
+    pub async fn verify_remote_fingerprint(
+        &self,
+        expected: &[u8; 32],
+    ) -> Result<(), TransportError> {
+        let sctp = self
+            .pc
+            .sctp()
+            .await
+            .ok_or(TransportError::FingerprintMismatch)?;
+        let certs = sctp.transport().get_remote_certificates().await?;
+        let leaf = certs.first().ok_or(TransportError::FingerprintMismatch)?;
+        let actual: [u8; 32] = Sha256::digest(leaf).into();
+        if bool::from(actual.ct_eq(expected)) {
+            Ok(())
+        } else {
+            Err(TransportError::FingerprintMismatch)
+        }
+    }
+
+    /// Sends one message on a data channel.
+    pub async fn send(&self, ch: Channel, data: &[u8]) -> Result<(), TransportError> {
+        let dc = self
+            .channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ch)
+            .cloned()
+            .ok_or(TransportError::ChannelNotOpen(ch))?;
+        dc.send(BytesMut::from(data)).await?;
+        Ok(())
+    }
+
+    /// Agent: sends one H.264 access unit (Annex-B).
+    pub async fn send_video(&self, frame: &[u8], duration: Duration) -> Result<(), TransportError> {
+        self.require(Role::Agent)?;
+        let mut guard = self.video.lock().await;
+        let v = guard
+            .as_mut()
+            .ok_or(TransportError::WrongRole(Role::Agent))?;
+        if v.pt.is_none()
+            && let Some(sender) = &v.sender
+        {
+            v.pt = sender
+                .get_parameters()
+                .await?
+                .rtp_parameters
+                .codecs
+                .first()
+                .map(|c| c.payload_type);
+        }
+        let pt =
+            v.pt.ok_or_else(|| TransportError::WebRtc("no negotiated video codec".into()))?;
+        v.track
+            .sample_writer(v.ssrc, pt)
+            .write_sample(&Sample {
+                data: Bytes::copy_from_slice(frame),
+                duration,
+                ..Sample::new(Instant::now())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Agent: current bandwidth estimate in bit/s (the encoder targets ~85 %).
+    pub fn bandwidth_estimate_bps(&self) -> u64 {
+        self.estimate.load(Ordering::Relaxed)
+    }
+
+    /// Controller: starts an ICE restart and returns the new offer SDP
+    /// (`docs/protocol.md` §9.1).
+    pub async fn ice_restart_offer(&self) -> Result<String, TransportError> {
+        self.require(Role::Controller)?;
+        self.pc.restart_ice().await?;
+        let offer = self.pc.create_offer(None).await?;
+        let sdp = offer.sdp.clone();
+        self.pc.set_local_description(offer).await?;
+        Ok(sdp)
+    }
+
+    pub async fn close(&self) -> Result<(), TransportError> {
+        self.pc.close().await?;
+        Ok(())
+    }
+}
+
+/// SSRCs only need to be unique per session; derive one from the clock and
+/// the process id without adding an RNG dependency here.
+fn rand_u32() -> u32 {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mixed = t ^ (u128::from(std::process::id()) << 64);
+    (mixed as u32) ^ ((mixed >> 32) as u32) ^ ((mixed >> 64) as u32)
+}
