@@ -9,6 +9,8 @@ pub mod keymap;
 
 #[cfg(windows)]
 pub mod windows;
+#[cfg(windows)]
+mod windows_clipboard;
 
 use thiserror::Error;
 
@@ -110,6 +112,42 @@ pub fn create() -> Result<Box<dyn InputInjector>, InputError> {
     }
 }
 
+/// A run of text that is either entirely inside the Basic Multilingual
+/// Plane (one UTF-16 unit per character) or entirely outside it (emoji,
+/// rare CJK; two units each). Injectors deliver the two kinds differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextSegment<'a> {
+    Bmp(&'a str),
+    Supplementary(&'a str),
+}
+
+/// Splits text into maximal BMP / supplementary runs, preserving order.
+pub fn split_supplementary(text: &str) -> Vec<TextSegment<'_>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut current: Option<bool> = None;
+    for (i, ch) in text.char_indices() {
+        let supp = u32::from(ch) > 0xFFFF;
+        if current.is_some_and(|c| c != supp) {
+            out.push(segment(&text[start..i], current == Some(true)));
+            start = i;
+        }
+        current = Some(supp);
+    }
+    if start < text.len() {
+        out.push(segment(&text[start..], current == Some(true)));
+    }
+    out
+}
+
+fn segment(s: &str, supp: bool) -> TextSegment<'_> {
+    if supp {
+        TextSegment::Supplementary(s)
+    } else {
+        TextSegment::Bmp(s)
+    }
+}
+
 /// Maps a normalized coordinate to a pixel offset within `extent` pixels.
 pub fn denormalize(coord: u32, extent: u32) -> u32 {
     if extent == 0 {
@@ -158,6 +196,33 @@ mod tests {
     #[test]
     fn stub_reports_unsupported() {
         assert!(matches!(create(), Err(InputError::Unsupported)));
+    }
+
+    #[test]
+    fn splits_bmp_and_supplementary_runs() {
+        use TextSegment::{Bmp, Supplementary as Supp};
+        assert_eq!(split_supplementary(""), vec![]);
+        assert_eq!(split_supplementary("你好 abc"), vec![Bmp("你好 abc")]);
+        assert_eq!(split_supplementary("🙂"), vec![Supp("🙂")]);
+        assert_eq!(
+            split_supplementary("hi 🙂🙂 你好 𠀀!"),
+            vec![
+                Bmp("hi "),
+                Supp("🙂🙂"),
+                Bmp(" 你好 "),
+                Supp("𠀀"),
+                Bmp("!")
+            ]
+        );
+        // Order and content are preserved exactly.
+        let t = "a🙂b😀c";
+        let joined: String = split_supplementary(t)
+            .iter()
+            .map(|s| match s {
+                Bmp(x) | Supp(x) => *x,
+            })
+            .collect();
+        assert_eq!(joined, t);
     }
 
     #[test]

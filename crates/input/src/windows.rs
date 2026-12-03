@@ -3,7 +3,8 @@
 //! * Keys are injected as **scancodes** (`KEYEVENTF_SCANCODE`), i.e. physical
 //!   positions: the active keyboard layout on this machine decides which
 //!   character results, exactly like a local keyboard.
-//! * Text mode uses `KEYEVENTF_UNICODE`, bypassing layout and IME.
+//! * Text mode posts `WM_CHAR` to the focused control, bypassing layout and
+//!   IME (Unicode key events were garbled by Microsoft Pinyin; see `text`).
 //! * Absolute moves target the virtual desktop (`MOUSEEVENTF_VIRTUALDESK`),
 //!   so every monitor is reachable. The process must be Per-Monitor DPI
 //!   Aware V2 (see `rapport_capture::windows::init_process`) so that display
@@ -21,22 +22,27 @@ use crate::keymap::{self, special};
 use crate::{DisplayRect, InputError, InputInjector, LockState, MouseButton, MouseEvent};
 use std::collections::HashSet;
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
-    MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_NUMLOCK,
-    VK_PAUSE, VK_SCROLL,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_NUMLOCK, VK_PAUSE,
+    VK_SCROLL,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW,
+    WM_CHAR,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     XBUTTON1, XBUTTON2,
 };
 
-/// Pause between characters in Unicode text mode (see `text`).
-const TEXT_CHAR_GAP: std::time::Duration = std::time::Duration::from_millis(1);
+/// Pause after posting text so following key events do not overtake it.
+const TEXT_SETTLE: std::time::Duration = std::time::Duration::from_millis(15);
 
 /// HID usages of the lock keys.
 const HID_CAPS: u32 = 0x39;
@@ -144,6 +150,68 @@ impl SendInputInjector {
     }
 }
 
+/// Posts each UTF-16 unit of `s` as WM_CHAR.
+fn post_chars(hwnd: HWND, s: &str) -> Result<(), InputError> {
+    for unit in s.encode_utf16() {
+        // SAFETY: posting a message to a window handle; a stale handle
+        // makes the call fail, which we report.
+        unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(usize::from(unit)), LPARAM(1)) }
+            .map_err(|e| InputError::Platform(format!("PostMessageW(WM_CHAR): {e}")))?;
+    }
+    Ok(())
+}
+
+/// How long the target gets to read the clipboard after Ctrl+V before we
+/// put the user's content back.
+const PASTE_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+
+impl SendInputInjector {
+    /// Pastes `s` and restores the clipboard. Returns false (and touches
+    /// nothing) if the clipboard holds anything we could not restore.
+    fn paste_restoring(&mut self, s: &str) -> bool {
+        let Some(saved) = crate::windows_clipboard::save_if_plain_text() else {
+            return false;
+        };
+        if !crate::windows_clipboard::set_text(s) {
+            crate::windows_clipboard::restore(&saved);
+            return false;
+        }
+        // Ctrl+V with physical keys; not recorded in keys_down because both
+        // are released immediately.
+        const CTRL: u32 = 0xE0;
+        const V: u32 = 0x19;
+        let seq = [(CTRL, true), (V, true), (V, false), (CTRL, false)];
+        let inputs: Result<Vec<INPUT>, InputError> =
+            seq.iter().map(|&(k, d)| Self::key_input(k, d)).collect();
+        let sent = inputs.and_then(|v| Self::send(&v)).is_ok();
+        std::thread::sleep(PASTE_SETTLE);
+        crate::windows_clipboard::restore(&saved);
+        sent
+    }
+}
+
+/// The control with keyboard focus inside the foreground window (falls
+/// back to the foreground window itself).
+fn focused_window() -> Option<HWND> {
+    // SAFETY: plain getters; GUITHREADINFO.cbSize is set as required.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return None;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        let mut gi = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut gi).is_ok() && !gi.hwndFocus.is_invalid() {
+            Some(gi.hwndFocus)
+        } else {
+            Some(fg)
+        }
+    }
+}
+
 /// Converts a virtual-desktop pixel to SendInput's 0..65535 absolute units.
 ///
 /// Windows maps an absolute value `n` back to pixel `floor(n * size / 65536)`
@@ -177,40 +245,35 @@ impl InputInjector for SendInputInjector {
     }
 
     fn text(&mut self, text: &str) -> Result<(), InputError> {
-        // One character per SendInput call, with a short pause; a surrogate
-        // pair stays in one call. KNOWN ISSUE (T1-5): with Microsoft Pinyin
-        // active (even in its English mode) characters from U+00F1 onward
-        // arrive in Notepad as U+FFFD, both batched and one at a time. The
-        // IME is the main suspect; tracked as a 1.6 follow-up.
-        let mut buf = [0u16; 2];
-        for (i, ch) in text.chars().enumerate() {
-            if i > 0 {
-                std::thread::sleep(TEXT_CHAR_GAP);
-            }
-            let mut inputs = Vec::with_capacity(4);
-            for &unit in ch.encode_utf16(&mut buf).iter() {
-                for up in [false, true] {
-                    let flags = if up {
-                        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
-                    } else {
-                        KEYEVENTF_UNICODE
-                    };
-                    inputs.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: unit,
-                                dwFlags: flags,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    });
+        // Post WM_CHAR to the control that has keyboard focus instead of
+        // injecting VK_PACKET key events. T1-5 follow-up experiment: with
+        // Microsoft Pinyin active (Chinese or English mode), VK_PACKET
+        // injection garbled roughly half of 15 test lines, at random
+        // positions and even ASCII digits; WM_CHAR (and clipboard paste)
+        // delivered all 15 lines intact in both modes, including CJK and
+        // emoji. WM_CHAR bypasses the keyboard queue and the IME, and does
+        // not touch the user's clipboard.
+        //
+        // Exception: characters outside the BMP (emoji, rare CJK) arrive as
+        // two WM_CHAR halves, which WeChat dropped and cmd garbled (T1-5).
+        // Those segments are pasted via the clipboard when it can be
+        // restored exactly (see `windows_clipboard`); otherwise they are
+        // still posted as WM_CHAR, best effort.
+        let hwnd = focused_window().ok_or(InputError::Blocked)?;
+        for seg in crate::split_supplementary(text) {
+            match seg {
+                crate::TextSegment::Bmp(s) => post_chars(hwnd, s)?,
+                crate::TextSegment::Supplementary(s) => {
+                    if !self.paste_restoring(s) {
+                        post_chars(hwnd, s)?;
+                    }
                 }
             }
-            Self::send(&inputs)?;
         }
+        // Posted messages and SendInput key events travel through different
+        // queues; give the target a moment so a following key (e.g. Enter)
+        // does not overtake the text.
+        std::thread::sleep(TEXT_SETTLE);
         Ok(())
     }
 
@@ -303,6 +366,12 @@ impl Drop for SendInputInjector {
     fn drop(&mut self) {
         let _ = self.release_all();
     }
+}
+
+/// Diagnostics: whether text mode would currently paste emoji via the
+/// clipboard (true) or fall back to WM_CHAR (false). Read-only.
+pub fn emoji_paste_possible() -> bool {
+    crate::windows_clipboard::save_if_plain_text().is_some()
 }
 
 #[cfg(test)]
