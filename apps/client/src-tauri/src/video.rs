@@ -327,14 +327,27 @@ fn handle_key(kb: &KBDLLHOOKSTRUCT, msg: u32) -> Option<bool> {
     // Synthetic input (on-screen keyboard, automation) keeps its normal
     // path and reaches the window as WM_KEYDOWN.
     if kb.flags.0 & LLKHF_INJECTED.0 != 0 {
+        tracing::debug!("hook: injected event passed on");
         return None;
     }
     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     let release = HOOK.with(|h| {
-        let mut guard = h.try_borrow_mut().ok()?;
-        let hook = guard.as_mut()?;
+        let Ok(mut guard) = h.try_borrow_mut() else {
+            tracing::debug!("hook: state busy, event passed on");
+            return None;
+        };
+        let Some(hook) = guard.as_mut() else {
+            tracing::debug!("hook: called while not installed");
+            return None;
+        };
         // SAFETY: GetFocus reads this thread's focus window.
-        if unsafe { GetFocus() } != hook.video {
+        let focus = unsafe { GetFocus() };
+        if focus != hook.video {
+            tracing::debug!(
+                "hook: focus {:?} is not the video {:?}, event passed on",
+                focus.0,
+                hook.video.0
+            );
             return None;
         }
         let vk = kb.vkCode as u16;
@@ -343,7 +356,18 @@ fn handle_key(kb: &KBDLLHOOKSTRUCT, msg: u32) -> Option<bool> {
             kb.flags.0 & LLKHF_EXTENDED.0 != 0,
             vk,
         );
-        match classify(&mut hook.pressed, hid, vk, down) {
+        let action = classify(&mut hook.pressed, hid, vk, down);
+        // Never log which key (session content, AGENTS.md section 6).
+        tracing::debug!(
+            "hook: {}",
+            match action {
+                HookAction::Pass => "unmapped, passed on",
+                HookAction::Drop => "repeat dropped",
+                HookAction::Send(..) => "sent to remote",
+                HookAction::Release => "release shortcut",
+            }
+        );
+        match action {
             HookAction::Pass => Some((false, None)),
             HookAction::Drop => Some((true, None)),
             HookAction::Send(hid, down) => {
