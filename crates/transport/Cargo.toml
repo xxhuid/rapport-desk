@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 async-trait = "0.1.92"
 bytes = "1.12.2"
+rapport-protocol = { version = "0.1.0", path = "../protocol" }
 rtc = "0.21.2"
 sha2 = "0.10"
 subtle = "2.6.1"
