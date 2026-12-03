@@ -11,3 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+prost = "0.14.6"
+rapport-input = { version = "0.1.0", path = "../input" }
+rapport-protocol = { version = "0.1.0", path = "../protocol" }
+thiserror = "2.0.21"

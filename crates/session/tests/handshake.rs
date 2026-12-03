@@ -1,0 +1,306 @@
+//! Controller and agent sessions wired back-to-back in memory.
+
+use rapport_input::{MouseButton, MouseEvent};
+use rapport_protocol::Channel;
+use rapport_protocol::v1::{DisplayInfo, NoticeKind, Permission};
+use rapport_session::agent::InputCommand;
+use rapport_session::{
+    AgentAction, AgentSession, ControllerEvent, ControllerSession, HEARTBEAT_TIMEOUT, Outgoing,
+    SessionError,
+};
+use std::time::{Duration, Instant};
+
+fn display(id: u32) -> DisplayInfo {
+    DisplayInfo {
+        display_id: id,
+        name: format!("D{id}"),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        scale_percent: 100,
+        primary: id == 1,
+    }
+}
+
+fn agent(now: Instant, granted: Vec<Permission>) -> AgentSession {
+    AgentSession::new(now, vec![display(1), display(2)], 1, granted)
+}
+
+/// Delivers an agent's outgoing control message to the controller.
+fn to_controller(
+    c: &mut ControllerSession,
+    now: Instant,
+    actions: &[AgentAction],
+) -> Vec<ControllerEvent> {
+    let mut ev = Vec::new();
+    for a in actions {
+        if let AgentAction::Send(Outgoing { channel, data }) = a {
+            match channel {
+                Channel::Control => {
+                    ev.extend(c.on_control(now, data).expect("valid control message"))
+                }
+                Channel::Cursor => ev.extend(c.on_cursor(data).expect("valid cursor message")),
+                _ => panic!("unexpected channel {channel:?}"),
+            }
+        }
+    }
+    ev
+}
+
+fn handshake(
+    now: Instant,
+    granted: Vec<Permission>,
+) -> (ControllerSession, AgentSession, Vec<ControllerEvent>) {
+    let mut c = ControllerSession::new(now, vec![Permission::View, Permission::Input], 2);
+    let mut a = agent(now, granted);
+    let hello = c.hello(now);
+    assert_eq!(hello.channel, Channel::Control);
+    let acts = a.on_control(now, &hello.data).expect("hello accepted");
+    assert!(
+        acts.contains(&AgentAction::Started { display_id: 2 }),
+        "preferred display honoured: {acts:?}"
+    );
+    let ev = to_controller(&mut c, now, &acts);
+    (c, a, ev)
+}
+
+#[test]
+fn handshake_reports_displays_and_permissions() {
+    let t0 = Instant::now();
+    let (_, a, ev) = handshake(t0, vec![Permission::View, Permission::Input]);
+    assert!(a.is_started());
+    let ControllerEvent::Ready {
+        displays,
+        active_display,
+        granted,
+    } = &ev[0]
+    else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(displays.len(), 2);
+    assert_eq!(*active_display, 2);
+    assert_eq!(granted, &vec![Permission::View, Permission::Input]);
+}
+
+#[test]
+fn input_is_rejected_before_the_handshake() {
+    let t0 = Instant::now();
+    let c = ControllerSession::new(t0, vec![], 1);
+    let mut a = agent(t0, vec![Permission::Input]);
+    let key = c.key(0x04, true, None);
+    assert_eq!(a.on_input(t0, &key.data), Err(SessionError::NotStarted));
+}
+
+#[test]
+fn input_becomes_injection_commands() {
+    let t0 = Instant::now();
+    let (c, mut a, _) = handshake(t0, vec![Permission::View, Permission::Input]);
+    let cases = [
+        (
+            c.key(0x04, true, None),
+            InputCommand::Key {
+                hid_usage: 0x04,
+                down: true,
+            },
+        ),
+        (
+            c.mouse_move(1, 100, 200),
+            InputCommand::Mouse(MouseEvent::MoveAbsolute {
+                display_id: 1,
+                x: 100,
+                y: 200,
+            }),
+        ),
+        (
+            c.mouse_button(MouseButton::Back, true),
+            InputCommand::Mouse(MouseEvent::Button {
+                button: MouseButton::Back,
+                down: true,
+            }),
+        ),
+        (
+            c.wheel(0, -120),
+            InputCommand::Mouse(MouseEvent::Wheel {
+                delta_x: 0,
+                delta_y: -120,
+            }),
+        ),
+    ];
+    for (msg, want) in cases {
+        assert_eq!(msg.channel, Channel::Input);
+        assert_eq!(
+            a.on_input(t0, &msg.data).unwrap(),
+            vec![AgentAction::Inject(want)]
+        );
+    }
+    let text = c.text("你好 🙂");
+    assert_eq!(
+        a.on_input(t0, &text[0].data).unwrap(),
+        vec![AgentAction::Inject(InputCommand::Text("你好 🙂".into()))]
+    );
+    assert_eq!(
+        a.on_input(t0, &c.release_all().data).unwrap(),
+        vec![AgentAction::ReleaseAll]
+    );
+    // Lock state travels with the key and is applied first.
+    let locked = c.key(
+        0x04,
+        true,
+        Some(rapport_input::LockState {
+            caps: true,
+            num: false,
+            scroll: false,
+        }),
+    );
+    let acts = a.on_input(t0, &locked.data).unwrap();
+    assert!(matches!(acts[0], AgentAction::Inject(InputCommand::SyncLocks(l)) if l.caps));
+}
+
+#[test]
+fn input_without_permission_is_dropped_with_a_rate_limited_notice() {
+    let t0 = Instant::now();
+    let (mut c, mut a, _) = handshake(t0, vec![Permission::View]);
+    let key = c.key(0x04, true, None);
+    let first = a.on_input(t0, &key.data).unwrap();
+    let ev = to_controller(&mut c, t0, &first);
+    assert_eq!(
+        ev,
+        vec![ControllerEvent::Notice {
+            kind: NoticeKind::PermissionDeniedNotice as i32
+        }]
+    );
+    // A burst of denied input produces only one notice per second.
+    assert!(
+        a.on_input(t0 + Duration::from_millis(100), &key.data)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        a.on_input(t0 + Duration::from_millis(1100), &key.data)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn heartbeat_timeout_releases_keys_once() {
+    let t0 = Instant::now();
+    let (_, mut a, _) = handshake(t0, vec![Permission::Input]);
+    assert!(
+        a.tick(t0 + Duration::from_millis(500))
+            .iter()
+            .all(|x| matches!(x, AgentAction::Send(_)))
+    );
+    let dead = a.tick(t0 + HEARTBEAT_TIMEOUT);
+    assert!(dead.contains(&AgentAction::ReleaseAll) && dead.contains(&AgentAction::SessionLost));
+    assert!(
+        a.tick(t0 + HEARTBEAT_TIMEOUT * 2).is_empty(),
+        "reported only once"
+    );
+}
+
+#[test]
+fn ping_pong_keeps_both_sides_alive_and_measures_rtt() {
+    let t0 = Instant::now();
+    let (mut c, mut a, _) = handshake(t0, vec![Permission::Input]);
+    let mut now = t0;
+    for _ in 0..10 {
+        now += Duration::from_millis(500);
+        // controller -> agent
+        for e in c.tick(now) {
+            if let ControllerEvent::Send(o) = e {
+                let back = a
+                    .on_control(now + Duration::from_millis(10), &o.data)
+                    .unwrap();
+                to_controller(&mut c, now + Duration::from_millis(20), &back);
+            }
+        }
+        // agent -> controller
+        let acts = a.tick(now);
+        assert!(!acts.contains(&AgentAction::SessionLost));
+        for e in to_controller(&mut c, now + Duration::from_millis(5), &acts) {
+            if let ControllerEvent::Send(o) = e {
+                a.on_control(now + Duration::from_millis(10), &o.data)
+                    .unwrap();
+            }
+        }
+    }
+    assert_eq!(c.rtt(), Some(Duration::from_millis(20)));
+    assert!(a.rtt().is_some());
+}
+
+#[test]
+fn revoking_input_releases_keys_and_informs_the_controller() {
+    let t0 = Instant::now();
+    let (mut c, mut a, _) = handshake(t0, vec![Permission::View, Permission::Input]);
+    let acts = a.set_permissions(vec![Permission::View]);
+    assert_eq!(acts[0], AgentAction::ReleaseAll);
+    assert_eq!(
+        to_controller(&mut c, t0, &acts),
+        vec![ControllerEvent::PermissionsChanged(vec![Permission::View])]
+    );
+}
+
+#[test]
+fn hangup_from_controller_releases_keys() {
+    let t0 = Instant::now();
+    let (c, mut a, _) = handshake(t0, vec![Permission::Input]);
+    let acts = a.on_control(t0, &c.hangup(62).data).unwrap();
+    assert_eq!(
+        acts,
+        vec![AgentAction::ReleaseAll, AgentAction::Hangup { reason: 62 }]
+    );
+}
+
+#[test]
+fn cursor_shapes_are_sent_once_and_cached() {
+    let t0 = Instant::now();
+    let (mut c, mut a, _) = handshake(t0, vec![Permission::View]);
+    let px = vec![9u8; 8 * 8 * 4];
+    let shape = a
+        .cursor_shape(8, 8, (1, 1), px.clone())
+        .expect("first time");
+    assert!(
+        a.cursor_shape(8, 8, (1, 1), px).is_none(),
+        "duplicate suppressed"
+    );
+    to_controller(&mut c, t0, &[AgentAction::Send(shape)]);
+    let pos = a.cursor_position(1, 10, 20, true);
+    let ev = to_controller(&mut c, t0, &[AgentAction::Send(pos)]);
+    let ControllerEvent::Cursor { shape_id, x, y, .. } = ev[0] else {
+        panic!("{ev:?}")
+    };
+    assert_eq!((x, y), (10, 20));
+    assert_eq!(c.cursor_shape(shape_id).map(|s| s.width), Some(8));
+}
+
+#[test]
+fn select_display_only_accepts_known_displays() {
+    let t0 = Instant::now();
+    let (c, mut a, _) = handshake(t0, vec![Permission::View]);
+    assert_eq!(
+        a.on_control(t0, &c.select_display(1).data).unwrap(),
+        vec![AgentAction::SelectDisplay(1)]
+    );
+    assert!(
+        a.on_control(t0, &c.select_display(9).data)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn long_text_is_split_below_the_size_limit() {
+    let t0 = Instant::now();
+    let c = ControllerSession::new(t0, vec![], 1);
+    let text: String = std::iter::repeat_n('汉', 10_000).collect();
+    let parts = c.text(&text);
+    assert_eq!(parts.len(), 3);
+    assert!(
+        parts
+            .iter()
+            .all(|p| p.data.len() < rapport_protocol::MAX_MESSAGE_BYTES)
+    );
+}

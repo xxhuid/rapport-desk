@@ -1533,6 +1533,12 @@ dependencies = [
 [[package]]
 name = "rapport-session"
 version = "0.1.0"
+dependencies = [
+ "prost",
+ "rapport-input",
+ "rapport-protocol",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "rapport-signal-server"
@@ -1548,6 +1554,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "rapport-protocol",
  "rtc",
  "sha2",
  "subtle",

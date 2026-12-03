@@ -1,0 +1,256 @@
+//! Controller session state machine: handshake, heartbeat, received cursor
+//! and notices, and encoding of the user's keyboard and mouse input.
+
+use crate::cursor::ShapeCache;
+use crate::{HeartbeatMonitor, Outgoing, Pinger, SessionError, decode};
+use rapport_protocol::Channel;
+use rapport_protocol::v1::{
+    ControlMessage, CursorMessage, CursorShape, DisplayInfo, Hangup, InputMessage, KeyEvent,
+    LockState, MouseButton as PButton, MouseButtonEvent, MouseMove, MouseWheel, Permission, Pong,
+    ReleaseAll, SelectDisplay, SessionHello, TextInput, control_message, cursor_message,
+    input_message,
+};
+use std::time::{Duration, Instant};
+
+/// Something the controller application must react to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ControllerEvent {
+    Send(Outgoing),
+    /// The agent accepted the session.
+    Ready {
+        displays: Vec<DisplayInfo>,
+        active_display: u32,
+        granted: Vec<Permission>,
+    },
+    DisplaysChanged {
+        displays: Vec<DisplayInfo>,
+        active_display: u32,
+    },
+    PermissionsChanged(Vec<Permission>),
+    /// The cursor moved or changed; draw it locally (lower latency than
+    /// waiting for it in the video).
+    Cursor {
+        display_id: u32,
+        x: u32,
+        y: u32,
+        visible: bool,
+        shape_id: u32,
+    },
+    /// `NoticeKind` value; the UI shows the localized text (§3.5).
+    Notice {
+        kind: i32,
+    },
+    SessionLost,
+    Hangup {
+        reason: i32,
+    },
+}
+
+pub struct ControllerSession {
+    requested: Vec<Permission>,
+    preferred_display: u32,
+    started: bool,
+    lost: bool,
+    heartbeat: HeartbeatMonitor,
+    pinger: Pinger,
+    shapes: ShapeCache,
+}
+
+/// Text input is split so every message stays well under the size limit.
+const TEXT_CHUNK_CHARS: usize = 4096;
+
+impl ControllerSession {
+    pub fn new(now: Instant, requested: Vec<Permission>, preferred_display: u32) -> Self {
+        Self {
+            requested,
+            preferred_display,
+            started: false,
+            lost: false,
+            heartbeat: HeartbeatMonitor::new(now),
+            pinger: Pinger::new(now),
+            shapes: ShapeCache::default(),
+        }
+    }
+
+    /// The first message once the `control` channel is open.
+    pub fn hello(&mut self, now: Instant) -> Outgoing {
+        self.heartbeat.on_message(now);
+        let hello = SessionHello {
+            features: Vec::new(),
+            path_policy: 0,
+            requested_permissions: self.requested.iter().map(|p| *p as i32).collect(),
+            preferred_display_id: self.preferred_display,
+        };
+        control(control_message::Body::SessionHello(hello))
+    }
+
+    pub fn rtt(&self) -> Option<Duration> {
+        self.pinger.rtt
+    }
+
+    pub fn cursor_shape(&self, id: u32) -> Option<&CursorShape> {
+        self.shapes.get(id)
+    }
+
+    pub fn on_control(
+        &mut self,
+        now: Instant,
+        bytes: &[u8],
+    ) -> Result<Vec<ControllerEvent>, SessionError> {
+        let msg: ControlMessage = decode(bytes)?;
+        self.heartbeat.on_message(now);
+        use control_message::Body;
+        let mut out = Vec::new();
+        match msg.body {
+            Some(Body::SessionHelloAck(a)) if !self.started => {
+                self.started = true;
+                out.push(ControllerEvent::Ready {
+                    displays: a.displays,
+                    active_display: a.active_display_id,
+                    granted: permissions(&a.granted_permissions),
+                });
+            }
+            Some(Body::Ping(p)) => out.push(ControllerEvent::Send(control(Body::Pong(Pong {
+                seq: p.seq,
+                echo_sent_at_ms: p.sent_at_ms,
+            })))),
+            Some(Body::Pong(p)) => self.pinger.on_pong(now, &p),
+            Some(Body::DisplayList(d)) => out.push(ControllerEvent::DisplaysChanged {
+                displays: d.displays,
+                active_display: d.active_display_id,
+            }),
+            Some(Body::CursorShape(s)) => {
+                self.shapes.insert(s);
+            }
+            Some(Body::Permissions(p)) => {
+                out.push(ControllerEvent::PermissionsChanged(permissions(&p.granted)))
+            }
+            Some(Body::Notice(n)) => out.push(ControllerEvent::Notice { kind: n.kind }),
+            Some(Body::Hangup(h)) => out.push(ControllerEvent::Hangup { reason: h.reason }),
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    pub fn on_cursor(&mut self, bytes: &[u8]) -> Result<Option<ControllerEvent>, SessionError> {
+        let msg: CursorMessage = decode(bytes)?;
+        Ok(msg.body.map(
+            |cursor_message::Body::Position(p)| ControllerEvent::Cursor {
+                display_id: p.display_id,
+                x: p.x,
+                y: p.y,
+                visible: p.visible,
+                shape_id: p.shape_id,
+            },
+        ))
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Vec<ControllerEvent> {
+        let mut out = Vec::new();
+        if !self.started || self.lost {
+            return out;
+        }
+        if let Some(p) = self.pinger.due(now) {
+            out.push(ControllerEvent::Send(control(control_message::Body::Ping(
+                p,
+            ))));
+        }
+        if !self.heartbeat.is_alive(now) {
+            self.lost = true;
+            out.push(ControllerEvent::SessionLost);
+        }
+        out
+    }
+
+    pub fn select_display(&self, display_id: u32) -> Outgoing {
+        control(control_message::Body::SelectDisplay(SelectDisplay {
+            display_id,
+        }))
+    }
+
+    pub fn hangup(&self, reason: i32) -> Outgoing {
+        control(control_message::Body::Hangup(Hangup { reason }))
+    }
+
+    // ---- input (`input` channel) ----
+
+    pub fn key(
+        &self,
+        hid_usage: u32,
+        down: bool,
+        locks: Option<rapport_input::LockState>,
+    ) -> Outgoing {
+        input(input_message::Body::Key(KeyEvent {
+            hid_usage,
+            down,
+            lock_state: locks.map(|l| LockState {
+                caps: l.caps,
+                num: l.num,
+                scroll: l.scroll,
+            }),
+        }))
+    }
+
+    /// Text input mode; long text is split into several messages.
+    pub fn text(&self, text: &str) -> Vec<Outgoing> {
+        let chars: Vec<char> = text.chars().collect();
+        chars
+            .chunks(TEXT_CHUNK_CHARS)
+            .map(|c| {
+                input(input_message::Body::Text(TextInput {
+                    text: c.iter().collect(),
+                }))
+            })
+            .collect()
+    }
+
+    pub fn mouse_move(&self, display_id: u32, x: u32, y: u32) -> Outgoing {
+        input(input_message::Body::MouseMove(MouseMove {
+            display_id,
+            x,
+            y,
+        }))
+    }
+
+    pub fn mouse_button(&self, button: rapport_input::MouseButton, down: bool) -> Outgoing {
+        use rapport_input::MouseButton as B;
+        let b = match button {
+            B::Left => PButton::MouseLeft,
+            B::Right => PButton::MouseRight,
+            B::Middle => PButton::MouseMiddle,
+            B::Back => PButton::MouseBack,
+            B::Forward => PButton::MouseForward,
+        };
+        input(input_message::Body::MouseButton(MouseButtonEvent {
+            button: b as i32,
+            down,
+        }))
+    }
+
+    pub fn wheel(&self, delta_x: i32, delta_y: i32) -> Outgoing {
+        input(input_message::Body::MouseWheel(MouseWheel {
+            delta_x,
+            delta_y,
+        }))
+    }
+
+    /// Send when the controller window loses focus (§8.3).
+    pub fn release_all(&self) -> Outgoing {
+        input(input_message::Body::ReleaseAll(ReleaseAll {}))
+    }
+}
+
+fn control(body: control_message::Body) -> Outgoing {
+    Outgoing::new(Channel::Control, &ControlMessage { body: Some(body) })
+}
+
+fn input(body: input_message::Body) -> Outgoing {
+    Outgoing::new(Channel::Input, &InputMessage { body: Some(body) })
+}
+
+fn permissions(v: &[i32]) -> Vec<Permission> {
+    v.iter()
+        .filter_map(|p| Permission::try_from(*p).ok())
+        .filter(|p| *p != Permission::Unspecified)
+        .collect()
+}

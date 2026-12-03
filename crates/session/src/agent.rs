@@ -1,0 +1,319 @@
+//! Agent (controlled side) session state machine.
+//!
+//! Rules from `docs/protocol.md`:
+//! * §8.1 nothing is streamed and no input is processed before the
+//!   controller's `SessionHello`;
+//! * §8.2 permissions are checked per message; denied input is dropped with
+//!   a `Notice`, the session stays up;
+//! * §8.3 every key and button is released when the heartbeat stops, the
+//!   peer hangs up, or input permission is revoked.
+
+use crate::cursor::ShapeSender;
+use crate::{HeartbeatMonitor, Outgoing, Pinger, SessionError, decode};
+use rapport_input::{LockState, MouseButton, MouseEvent};
+use rapport_protocol::Channel;
+use rapport_protocol::v1::{
+    ControlMessage, CursorMessage, CursorPosition, DisplayInfo, Hangup, InputMessage, Notice,
+    NoticeKind, NoticeLevel, Permission, PermissionsUpdate, Pong, QualitySettings, SessionHelloAck,
+    control_message, cursor_message, input_message,
+};
+use std::time::{Duration, Instant};
+
+/// Something the agent application must do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentAction {
+    Send(Outgoing),
+    Inject(InputCommand),
+    /// Release every key and button injected so far.
+    ReleaseAll,
+    /// Handshake done: start capturing and streaming this display.
+    Started {
+        display_id: u32,
+    },
+    SelectDisplay(u32),
+    Quality(QualitySettings),
+    /// No control message for `HEARTBEAT_TIMEOUT`: the path is broken.
+    SessionLost,
+    /// The controller ended the session (authoritative: it came over DTLS).
+    Hangup {
+        reason: i32,
+    },
+}
+
+/// One input operation, already validated and permission-checked.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputCommand {
+    Key { hid_usage: u32, down: bool },
+    Text(String),
+    Mouse(MouseEvent),
+    SyncLocks(LockState),
+}
+
+const NOTICE_INTERVAL: Duration = Duration::from_secs(1);
+
+pub struct AgentSession {
+    displays: Vec<DisplayInfo>,
+    active_display: u32,
+    granted: Vec<Permission>,
+    started: bool,
+    lost: bool,
+    heartbeat: HeartbeatMonitor,
+    pinger: Pinger,
+    shapes: ShapeSender,
+    last_notice: Option<Instant>,
+}
+
+impl AgentSession {
+    /// `granted` is decided by the agent's local policy, never by the
+    /// controller (`docs/protocol.md` §5.3).
+    pub fn new(
+        now: Instant,
+        displays: Vec<DisplayInfo>,
+        active_display: u32,
+        granted: Vec<Permission>,
+    ) -> Self {
+        Self {
+            displays,
+            active_display,
+            granted,
+            started: false,
+            lost: false,
+            heartbeat: HeartbeatMonitor::new(now),
+            pinger: Pinger::new(now),
+            shapes: ShapeSender::default(),
+            last_notice: None,
+        }
+    }
+
+    pub fn is_started(&self) -> bool {
+        self.started
+    }
+
+    pub fn has(&self, p: Permission) -> bool {
+        self.granted.contains(&p)
+    }
+
+    pub fn rtt(&self) -> Option<Duration> {
+        self.pinger.rtt
+    }
+
+    /// Handles a message from the `control` channel.
+    pub fn on_control(
+        &mut self,
+        now: Instant,
+        bytes: &[u8],
+    ) -> Result<Vec<AgentAction>, SessionError> {
+        let msg: ControlMessage = decode(bytes)?;
+        self.heartbeat.on_message(now);
+        let mut out = Vec::new();
+        use control_message::Body;
+        match msg.body {
+            Some(Body::SessionHello(hello)) if !self.started => {
+                self.started = true;
+                let preferred = hello.preferred_display_id;
+                if self.displays.iter().any(|d| d.display_id == preferred) {
+                    self.active_display = preferred;
+                }
+                let ack = SessionHelloAck {
+                    features: Vec::new(),
+                    granted_permissions: self.granted.iter().map(|p| *p as i32).collect(),
+                    displays: self.displays.clone(),
+                    active_display_id: self.active_display,
+                    restore_token: Vec::new(),
+                    restore_token_ttl_after_disconnect_s: 0,
+                };
+                out.push(control(Body::SessionHelloAck(ack)));
+                out.push(AgentAction::Started {
+                    display_id: self.active_display,
+                });
+            }
+            Some(Body::Ping(p)) => out.push(control(Body::Pong(Pong {
+                seq: p.seq,
+                echo_sent_at_ms: p.sent_at_ms,
+            }))),
+            Some(Body::Pong(p)) => self.pinger.on_pong(now, &p),
+            Some(Body::SelectDisplay(s)) if self.started => {
+                if self.displays.iter().any(|d| d.display_id == s.display_id) {
+                    self.active_display = s.display_id;
+                    out.push(AgentAction::SelectDisplay(s.display_id));
+                }
+            }
+            Some(Body::Quality(q)) if self.started => out.push(AgentAction::Quality(q)),
+            Some(Body::Hangup(h)) => {
+                out.push(AgentAction::ReleaseAll);
+                out.push(AgentAction::Hangup { reason: h.reason });
+            }
+            // Unknown or not-yet-allowed messages are ignored (§3.4).
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    /// Handles a message from the `input` channel.
+    pub fn on_input(
+        &mut self,
+        now: Instant,
+        bytes: &[u8],
+    ) -> Result<Vec<AgentAction>, SessionError> {
+        if !self.started {
+            return Err(SessionError::NotStarted);
+        }
+        let msg: InputMessage = decode(bytes)?;
+        if !self.has(Permission::Input) {
+            return Ok(self.deny(now).into_iter().collect());
+        }
+        use input_message::Body;
+        let cmd = match msg.body {
+            Some(Body::Key(k)) => {
+                let mut v = Vec::new();
+                if let Some(l) = k.lock_state {
+                    v.push(AgentAction::Inject(InputCommand::SyncLocks(LockState {
+                        caps: l.caps,
+                        num: l.num,
+                        scroll: l.scroll,
+                    })));
+                }
+                v.push(AgentAction::Inject(InputCommand::Key {
+                    hid_usage: k.hid_usage,
+                    down: k.down,
+                }));
+                return Ok(v);
+            }
+            Some(Body::Text(t)) => InputCommand::Text(t.text),
+            Some(Body::MouseMove(m)) => InputCommand::Mouse(MouseEvent::MoveAbsolute {
+                display_id: m.display_id,
+                x: m.x,
+                y: m.y,
+            }),
+            Some(Body::MouseMoveRelative(m)) => {
+                InputCommand::Mouse(MouseEvent::MoveRelative { dx: m.dx, dy: m.dy })
+            }
+            Some(Body::MouseButton(b)) => {
+                let Some(button) = button(b.button) else {
+                    return Ok(Vec::new());
+                };
+                InputCommand::Mouse(MouseEvent::Button {
+                    button,
+                    down: b.down,
+                })
+            }
+            Some(Body::MouseWheel(w)) => InputCommand::Mouse(MouseEvent::Wheel {
+                delta_x: w.delta_x,
+                delta_y: w.delta_y,
+            }),
+            Some(Body::ReleaseAll(_)) => return Ok(vec![AgentAction::ReleaseAll]),
+            None => return Ok(Vec::new()),
+        };
+        Ok(vec![AgentAction::Inject(cmd)])
+    }
+
+    /// Call periodically (e.g. every 100 ms).
+    pub fn tick(&mut self, now: Instant) -> Vec<AgentAction> {
+        let mut out = Vec::new();
+        if !self.started || self.lost {
+            return out;
+        }
+        if let Some(p) = self.pinger.due(now) {
+            out.push(control(control_message::Body::Ping(p)));
+        }
+        if !self.heartbeat.is_alive(now) {
+            self.lost = true;
+            out.push(AgentAction::ReleaseAll);
+            out.push(AgentAction::SessionLost);
+        }
+        out
+    }
+
+    /// The local user changed what the controller may do.
+    pub fn set_permissions(&mut self, granted: Vec<Permission>) -> Vec<AgentAction> {
+        let had_input = self.has(Permission::Input);
+        self.granted = granted;
+        let mut out = Vec::new();
+        if had_input && !self.has(Permission::Input) {
+            out.push(AgentAction::ReleaseAll);
+        }
+        out.push(control(control_message::Body::Permissions(
+            PermissionsUpdate {
+                granted: self.granted.iter().map(|p| *p as i32).collect(),
+            },
+        )));
+        out
+    }
+
+    /// The local side ends the session.
+    pub fn hangup(&mut self, reason: i32) -> Vec<AgentAction> {
+        vec![
+            AgentAction::ReleaseAll,
+            control(control_message::Body::Hangup(Hangup { reason })),
+        ]
+    }
+
+    /// The cursor shape changed; returns a message only for new shapes.
+    pub fn cursor_shape(
+        &mut self,
+        width: u32,
+        height: u32,
+        hotspot: (u32, u32),
+        rgba: Vec<u8>,
+    ) -> Option<Outgoing> {
+        self.shapes.update(width, height, hotspot, rgba).map(|s| {
+            Outgoing::new(
+                Channel::Control,
+                &ControlMessage {
+                    body: Some(control_message::Body::CursorShape(s)),
+                },
+            )
+        })
+    }
+
+    /// Cursor moved: `x`, `y` normalized 0..=65535 on `display_id`.
+    pub fn cursor_position(&self, display_id: u32, x: u32, y: u32, visible: bool) -> Outgoing {
+        let pos = CursorPosition {
+            display_id,
+            x,
+            y,
+            shape_id: self.shapes.current(),
+            visible,
+        };
+        Outgoing::new(
+            Channel::Cursor,
+            &CursorMessage {
+                body: Some(cursor_message::Body::Position(pos)),
+            },
+        )
+    }
+
+    fn deny(&mut self, now: Instant) -> Option<AgentAction> {
+        if self
+            .last_notice
+            .is_some_and(|t| now.saturating_duration_since(t) < NOTICE_INTERVAL)
+        {
+            return None;
+        }
+        self.last_notice = Some(now);
+        Some(control(control_message::Body::Notice(Notice {
+            level: NoticeLevel::NoticeWarning as i32,
+            kind: NoticeKind::PermissionDeniedNotice as i32,
+            args: Default::default(),
+        })))
+    }
+}
+
+fn control(body: control_message::Body) -> AgentAction {
+    AgentAction::Send(Outgoing::new(
+        Channel::Control,
+        &ControlMessage { body: Some(body) },
+    ))
+}
+
+fn button(v: i32) -> Option<MouseButton> {
+    use rapport_protocol::v1::MouseButton as P;
+    Some(match P::try_from(v).ok()? {
+        P::MouseLeft => MouseButton::Left,
+        P::MouseRight => MouseButton::Right,
+        P::MouseMiddle => MouseButton::Middle,
+        P::MouseBack => MouseButton::Back,
+        P::MouseForward => MouseButton::Forward,
+        P::Unspecified => return None,
+    })
+}

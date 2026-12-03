@@ -2,7 +2,10 @@
 //! defined in `docs/protocol.md` (device IDs, version constants).
 #![forbid(unsafe_code)]
 
+pub mod channel;
 pub mod device_id;
+
+pub use channel::Channel;
 
 /// Generated Protobuf types, package `rapport.v1`.
 #[allow(clippy::all, clippy::pedantic, missing_docs)]
