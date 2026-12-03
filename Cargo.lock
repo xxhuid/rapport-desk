@@ -1482,6 +1482,16 @@ name = "rapport-crypto"
 version = "0.1.0"
 
 [[package]]
+name = "rapport-decoder"
+version = "0.1.0"
+dependencies = [
+ "rapport-capture",
+ "rapport-encoder",
+ "thiserror 2.0.21",
+ "windows",
+]
+
+[[package]]
 name = "rapport-encoder"
 version = "0.1.0"
 dependencies = [
