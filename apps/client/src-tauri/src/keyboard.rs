@@ -11,7 +11,7 @@
 use crate::session::ToNet;
 use rapport_input::keymap::{pc_to_hid, special};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, mpsc as std_mpsc};
 use std::thread::JoinHandle;
 use tokio::sync::mpsc;
@@ -25,6 +25,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Posted to the video window when the release shortcut was pressed; the
 /// window then gives focus back to the Tauri window (UI thread work).
 pub const WM_RELEASE_KEYBOARD: u32 = WM_APP + 1;
+
+/// Posted to the hook thread: reinstall the hook so it runs first.
+const WM_REHOOK: u32 = WM_APP + 2;
+
+/// While capturing, the hook is reinstalled this often. Windows calls the
+/// most recently installed low-level hook first, and other software (remote
+/// desktop tools, vendor utilities) may install theirs later and end the
+/// chain without calling ours; seen on a real machine (2026-12-03).
+const REHOOK_INTERVAL_MS: u32 = 1000;
 
 /// HID usages used here (keyboard page 0x07).
 mod hid {
@@ -49,6 +58,8 @@ struct Shared {
 /// True while the video window has keyboard focus. Set by the UI thread.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
+/// Thread id of the running hook thread, 0 when none.
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 
 /// The running hook thread; dropping it removes the hook.
 pub struct KeyboardHook {
@@ -76,9 +87,12 @@ impl KeyboardHook {
             .spawn(move || hook_thread(&tx))
             .ok()?;
         match rx.recv() {
-            Ok(Some(thread_id)) => Some(Self {
-                thread_id,
-                thread: Some(thread),
+            Ok(Some(thread_id)) => Some({
+                HOOK_THREAD.store(thread_id, Ordering::SeqCst);
+                Self {
+                    thread_id,
+                    thread: Some(thread),
+                }
             }),
             _ => {
                 let _ = thread.join();
@@ -91,6 +105,7 @@ impl KeyboardHook {
 impl Drop for KeyboardHook {
     fn drop(&mut self) {
         ACTIVE.store(false, Ordering::SeqCst);
+        HOOK_THREAD.store(0, Ordering::SeqCst);
         // SAFETY: asking our own hook thread to leave its message loop.
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
@@ -108,6 +123,13 @@ impl Drop for KeyboardHook {
 pub fn set_active(active: bool) {
     tracing::debug!("keyboard capture {}", if active { "on" } else { "off" });
     ACTIVE.store(active, Ordering::SeqCst);
+    let thread = HOOK_THREAD.load(Ordering::SeqCst);
+    if active && thread != 0 {
+        // SAFETY: posting to our own hook thread.
+        unsafe {
+            let _ = PostThreadMessageW(thread, WM_REHOOK, WPARAM(0), LPARAM(0));
+        }
+    }
     if !active
         && let Ok(mut s) = SHARED.lock()
         && let Some(s) = s.as_mut()
@@ -128,18 +150,42 @@ fn hook_thread(ready: &std_mpsc::Sender<Option<u32>>) {
             let _ = ready.send(None);
             return;
         };
-        let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(inst.into()), 0) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::warn!("keyboard hook not installed: {e}");
-                let _ = ready.send(None);
-                return;
-            }
-        };
+        let mut hook =
+            match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(inst.into()), 0) {
+                Ok(h) => h,
+                Err(e) => {
+                    tracing::warn!("keyboard hook not installed: {e}");
+                    let _ = ready.send(None);
+                    return;
+                }
+            };
         tracing::debug!("keyboard hook installed");
         let _ = ready.send(Some(GetCurrentThreadId()));
+        // Thread timer (no window): arrives as WM_TIMER with a null hwnd.
+        let _ = SetTimer(None, 0, REHOOK_INTERVAL_MS, None);
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            DispatchMessageW(&msg);
+            let rehook = match msg.message {
+                WM_REHOOK => true,
+                WM_TIMER if msg.hwnd.0.is_null() => ACTIVE.load(Ordering::SeqCst),
+                _ => {
+                    DispatchMessageW(&msg);
+                    false
+                }
+            };
+            if rehook {
+                // Install the new hook before removing the old one, so no
+                // key slips through in between.
+                match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(inst.into()), 0) {
+                    Ok(h) => {
+                        let _ = UnhookWindowsHookEx(hook);
+                        hook = h;
+                        if msg.message == WM_REHOOK {
+                            tracing::debug!("keyboard hook moved to the front");
+                        }
+                    }
+                    Err(e) => tracing::warn!("keyboard hook not reinstalled: {e}"),
+                }
+            }
         }
         let _ = UnhookWindowsHookEx(hook);
         tracing::debug!("keyboard hook removed");
