@@ -3,20 +3,18 @@
 //! The web toolbar stays visible because its rectangle is cut out of this
 //! window's region (ADR 0002, milestones 1.7).
 //!
-//! While the video window has keyboard focus (and the session may send
-//! input), a low-level keyboard hook takes every key before Windows does, so
-//! Win, Alt+Tab, Ctrl+Esc and similar shortcuts reach the remote computer
-//! instead of acting locally. Ctrl+Alt+Home gives the keyboard back.
+//! While the window has keyboard focus, `keyboard` captures system
+//! shortcuts for the remote computer.
 //!
 //! Everything except `render_loop` runs on the main (UI) thread.
 
 use crate::commands::Rect;
+use crate::keyboard::{self, KeyboardHook, WM_RELEASE_KEYBOARD};
 use crate::session::{Stats, ToNet, ToRender, VideoSize};
 use rapport_decoder::windows::{MfDecoder, Presenter, create_device};
 use rapport_input::MouseButton;
-use rapport_input::keymap::{pc_to_hid, special};
-use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
@@ -26,9 +24,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, DIB_RGB_COLORS, DeleteObject, HGDIOBJ, RGN_DIFF, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_HOME, VK_NUMLOCK, VK_PAUSE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
@@ -50,36 +46,12 @@ struct VideoWindow {
     cursor: Option<HCURSOR>,
     cursor_hidden: bool,
     buttons_down: u32,
-}
-
-/// State used by the keyboard hook. Kept apart from `VIDEO` so the hook,
-/// which Windows may call while the UI thread is inside another call, never
-/// needs that borrow.
-struct Hook {
-    handle: HHOOK,
-    video: HWND,
-    parent: HWND,
-    net: mpsc::UnboundedSender<ToNet>,
-    /// HID usages currently held down (to drop local auto-repeat and to
-    /// detect the release shortcut).
-    pressed: HashSet<u32>,
+    /// None in view-only mode: keys then stay with this computer.
+    keyboard: Option<KeyboardHook>,
 }
 
 thread_local! {
     static VIDEO: RefCell<Option<VideoWindow>> = const { RefCell::new(None) };
-    static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
-    /// Set while the hook is giving focus away, so WM_SETFOCUS on the way
-    /// does not reinstall it.
-    static RELEASING: Cell<bool> = const { Cell::new(false) };
-}
-
-/// HID usages of the modifier keys (keyboard page 0x07).
-mod hid {
-    pub const LEFT_CTRL: u32 = 0xE0;
-    pub const LEFT_ALT: u32 = 0xE2;
-    pub const RIGHT_CTRL: u32 = 0xE4;
-    pub const RIGHT_ALT: u32 = 0xE6;
-    pub const NUM_LOCK: u32 = 0x53;
 }
 
 fn with_video<R>(f: impl FnOnce(&mut VideoWindow) -> R) -> Option<R> {
@@ -106,6 +78,7 @@ pub fn create(
     size: VideoSize,
 ) -> windows::core::Result<isize> {
     destroy();
+    let net_for_hook = net.clone();
     let parent = hwnd_from(parent);
     // SAFETY: plain Win32 window creation on the UI thread; the class is
     // registered once (a second registration fails harmlessly).
@@ -150,6 +123,11 @@ pub fn create(
             cursor: None,
             cursor_hidden: false,
             buttons_down: 0,
+            keyboard: if view_only {
+                None
+            } else {
+                KeyboardHook::start(hwnd, net_for_hook)
+            },
         })
     });
     focus();
@@ -157,8 +135,10 @@ pub fn create(
 }
 
 pub fn destroy() {
-    uninstall_hook();
     if let Some(v) = VIDEO.with(|v| v.borrow_mut().take()) {
+        // Remove the keyboard hook (and join its thread) before the window
+        // it posts to goes away.
+        drop(v.keyboard);
         // SAFETY: destroying our own window and cursors on the UI thread.
         unsafe {
             let _ = DestroyWindow(v.hwnd);
@@ -217,183 +197,6 @@ pub fn focus() {
             let _ = SetFocus(Some(hwnd));
         }
     }
-}
-
-fn install_hook() {
-    if RELEASING.with(Cell::get) || HOOK.with(|h| h.borrow().is_some()) {
-        return;
-    }
-    let Some((video, net, view_only)) = with_video(|v| (v.hwnd, v.net.clone(), v.view_only)) else {
-        return;
-    };
-    if view_only {
-        return; // keys stay local when nothing is sent
-    }
-    // SAFETY: installs a low-level hook implemented in this module; it runs
-    // on this (UI) thread, which pumps messages. Removed in uninstall_hook.
-    unsafe {
-        let Ok(parent) = GetParent(video) else { return };
-        let Ok(inst) = GetModuleHandleW(None) else {
-            return;
-        };
-        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(inst.into()), 0) {
-            Ok(handle) => {
-                HOOK.with(|h| {
-                    *h.borrow_mut() = Some(Hook {
-                        handle,
-                        video,
-                        parent,
-                        net,
-                        pressed: HashSet::new(),
-                    })
-                });
-                tracing::debug!("keyboard hook installed");
-            }
-            Err(e) => tracing::warn!("keyboard hook not installed: {e}"),
-        }
-    }
-}
-
-fn uninstall_hook() {
-    if let Some(h) = HOOK.with(|h| h.borrow_mut().take()) {
-        // SAFETY: removing the hook we installed.
-        unsafe {
-            let _ = UnhookWindowsHookEx(h.handle);
-        }
-        tracing::debug!("keyboard hook removed");
-    }
-}
-
-/// Maps a scancode (+ extended flag) and virtual key to a HID usage.
-fn key_to_hid(scan: u8, extended: bool, vk: u16) -> Option<u32> {
-    if vk == VK_PAUSE.0 {
-        Some(special::PAUSE)
-    } else if vk == VK_NUMLOCK.0 {
-        Some(hid::NUM_LOCK)
-    } else {
-        pc_to_hid(scan, extended)
-    }
-}
-
-/// What the hook does with one key event.
-#[derive(Debug, PartialEq, Eq)]
-enum HookAction {
-    /// Not ours: let Windows handle it locally.
-    Pass,
-    /// Swallow and send to the remote computer.
-    Send(u32, bool),
-    /// Swallow without sending (local auto-repeat).
-    Drop,
-    /// The release shortcut: give the keyboard back to this computer.
-    Release,
-}
-
-fn classify(pressed: &mut HashSet<u32>, hid: Option<u32>, vk: u16, down: bool) -> HookAction {
-    let Some(hid) = hid else {
-        return HookAction::Pass; // e.g. media keys without a mapping
-    };
-    if down {
-        let ctrl = pressed.contains(&hid::LEFT_CTRL) || pressed.contains(&hid::RIGHT_CTRL);
-        let alt = pressed.contains(&hid::LEFT_ALT) || pressed.contains(&hid::RIGHT_ALT);
-        if vk == VK_HOME.0 && ctrl && alt {
-            return HookAction::Release;
-        }
-        if !pressed.insert(hid) {
-            return HookAction::Drop; // the remote OS does its own repeat
-        }
-    } else {
-        // A key-up for a key pressed before we took over is forwarded too,
-        // so the remote side never keeps a key down.
-        pressed.remove(&hid);
-    }
-    HookAction::Send(hid, down)
-}
-
-extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        // SAFETY: for WH_KEYBOARD_LL with HC_ACTION, lParam points to a
-        // valid KBDLLHOOKSTRUCT for the duration of the call.
-        let kb = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
-        if handle_key(kb, wp.0 as u32) == Some(true) {
-            return LRESULT(1);
-        }
-    }
-    // SAFETY: passing the event on to the next hook.
-    unsafe { CallNextHookEx(None, code, wp, lp) }
-}
-
-/// Returns `Some(true)` to swallow the event, `None`/`Some(false)` to pass it.
-fn handle_key(kb: &KBDLLHOOKSTRUCT, msg: u32) -> Option<bool> {
-    // Synthetic input (on-screen keyboard, automation) keeps its normal
-    // path and reaches the window as WM_KEYDOWN.
-    if kb.flags.0 & LLKHF_INJECTED.0 != 0 {
-        tracing::debug!("hook: injected event passed on");
-        return None;
-    }
-    let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-    let release = HOOK.with(|h| {
-        let Ok(mut guard) = h.try_borrow_mut() else {
-            tracing::debug!("hook: state busy, event passed on");
-            return None;
-        };
-        let Some(hook) = guard.as_mut() else {
-            tracing::debug!("hook: called while not installed");
-            return None;
-        };
-        // SAFETY: GetFocus reads this thread's focus window.
-        let focus = unsafe { GetFocus() };
-        if focus != hook.video {
-            tracing::debug!(
-                "hook: focus {:?} is not the video {:?}, event passed on",
-                focus.0,
-                hook.video.0
-            );
-            return None;
-        }
-        let vk = kb.vkCode as u16;
-        let hid = key_to_hid(
-            (kb.scanCode & 0xFF) as u8,
-            kb.flags.0 & LLKHF_EXTENDED.0 != 0,
-            vk,
-        );
-        let action = classify(&mut hook.pressed, hid, vk, down);
-        // Never log which key (session content, AGENTS.md section 6).
-        tracing::debug!(
-            "hook: {}",
-            match action {
-                HookAction::Pass => "unmapped, passed on",
-                HookAction::Drop => "repeat dropped",
-                HookAction::Send(..) => "sent to remote",
-                HookAction::Release => "release shortcut",
-            }
-        );
-        match action {
-            HookAction::Pass => Some((false, None)),
-            HookAction::Drop => Some((true, None)),
-            HookAction::Send(hid, down) => {
-                let _ = hook.net.send(ToNet::Key { hid, down });
-                Some((true, None))
-            }
-            HookAction::Release => {
-                hook.pressed.clear();
-                let _ = hook.net.send(ToNet::ReleaseAll);
-                Some((true, Some(hook.parent)))
-            }
-        }
-    })?;
-    if let (_, Some(parent)) = release {
-        // Outside the HOOK borrow: moving focus sends messages.
-        uninstall_hook();
-        RELEASING.with(|r| r.set(true));
-        // SAFETY: focusing the parent (Tauri) window; it hands focus to
-        // the WebView, so keys act locally until the video is clicked.
-        unsafe {
-            let _ = SetFocus(Some(parent));
-        }
-        RELEASING.with(|r| r.set(false));
-        tracing::info!("keyboard released to this computer (Ctrl+Alt+Home)");
-    }
-    Some(release.0)
 }
 
 pub fn add_cursor(shape: &CursorShape) {
@@ -550,7 +353,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let scan = ((l >> 16) & 0xFF) as u8;
             let extended = (l >> 24) & 1 == 1;
             let vk = (wp.0 & 0xFFFF) as u16;
-            if let Some(hid) = key_to_hid(scan, extended, vk) {
+            if let Some(hid) = keyboard::key_to_hid(scan, extended, vk) {
                 send(ToNet::Key { hid, down });
             }
             // Swallowed so Alt/F10 do not open a local menu and Alt+F4 does
@@ -633,11 +436,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_SETFOCUS => {
-            install_hook();
+            keyboard::set_active(true);
+            LRESULT(0)
+        }
+        WM_RELEASE_KEYBOARD => {
+            // Ctrl+Alt+Home: hand focus to the Tauri window (and so the
+            // WebView); keys act locally until the video is clicked again.
+            // SAFETY: querying and focusing windows of this thread.
+            unsafe {
+                if let Ok(parent) = GetParent(hwnd) {
+                    let _ = SetFocus(Some(parent));
+                }
+            }
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            uninstall_hook();
+            keyboard::set_active(false);
             // Keys held while focus moves away would stay down remotely.
             send(ToNet::ReleaseAll);
             with_video(|v| v.buttons_down = 0);
@@ -719,81 +533,5 @@ fn make_cursor(width: u32, height: u32, hotspot: (u32, u32), rgba: &[u8]) -> Opt
         let _ = DeleteObject(HGDIOBJ(color.0));
         let _ = DeleteObject(HGDIOBJ(mask.0));
         icon.map(|i| HCURSOR(i.0))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const A: u32 = 0x04;
-    const HOME: u32 = 0x4A;
-    const LWIN: u32 = 0xE3;
-
-    #[test]
-    fn keys_are_sent_and_auto_repeat_is_dropped() {
-        let mut p = HashSet::new();
-        assert_eq!(
-            classify(&mut p, Some(A), 0x41, true),
-            HookAction::Send(A, true)
-        );
-        assert_eq!(classify(&mut p, Some(A), 0x41, true), HookAction::Drop);
-        assert_eq!(
-            classify(&mut p, Some(A), 0x41, false),
-            HookAction::Send(A, false)
-        );
-        assert!(p.is_empty());
-    }
-
-    #[test]
-    fn windows_key_goes_to_the_remote_side() {
-        let mut p = HashSet::new();
-        assert_eq!(
-            classify(&mut p, Some(LWIN), 0x5B, true),
-            HookAction::Send(LWIN, true)
-        );
-        assert_eq!(
-            classify(&mut p, Some(LWIN), 0x5B, false),
-            HookAction::Send(LWIN, false)
-        );
-    }
-
-    #[test]
-    fn ctrl_alt_home_releases_the_keyboard() {
-        let mut p = HashSet::new();
-        classify(&mut p, Some(hid::LEFT_CTRL), 0x11, true);
-        classify(&mut p, Some(hid::RIGHT_ALT), 0x12, true);
-        assert_eq!(
-            classify(&mut p, Some(HOME), VK_HOME.0, true),
-            HookAction::Release
-        );
-        // Home alone is an ordinary key.
-        let mut q = HashSet::new();
-        assert_eq!(
-            classify(&mut q, Some(HOME), VK_HOME.0, true),
-            HookAction::Send(HOME, true)
-        );
-    }
-
-    #[test]
-    fn unmapped_keys_stay_local() {
-        let mut p = HashSet::new();
-        assert_eq!(classify(&mut p, None, 0xAF, true), HookAction::Pass);
-    }
-
-    #[test]
-    fn stray_key_up_is_still_forwarded() {
-        let mut p = HashSet::new();
-        assert_eq!(
-            classify(&mut p, Some(A), 0x41, false),
-            HookAction::Send(A, false)
-        );
-    }
-
-    #[test]
-    fn pause_and_num_lock_use_their_virtual_keys() {
-        assert_eq!(key_to_hid(0x45, false, VK_PAUSE.0), Some(special::PAUSE));
-        assert_eq!(key_to_hid(0x45, true, VK_NUMLOCK.0), Some(hid::NUM_LOCK));
-        assert_eq!(key_to_hid(0x1E, false, 0x41), Some(A));
     }
 }

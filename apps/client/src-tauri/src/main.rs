@@ -7,6 +7,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+#[cfg(all(windows, feature = "dev-lan"))]
+mod keyboard;
 mod process;
 #[cfg(all(windows, feature = "dev-lan"))]
 mod session;
