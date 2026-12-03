@@ -13,13 +13,13 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_VERSION,
-    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFSTARTUP_FULL, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
+    MF_SA_D3D11_AWARE, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_FULL, MFStartup,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::core::Interface;
@@ -62,6 +62,30 @@ impl MfDecoder {
     pub fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self, DecoderError> {
         startup()?;
         Self::create(device, width, height).map_err(DecoderError::NoDecoder)
+    }
+
+    /// The picture size without alignment padding (the H.264 crop window),
+    /// once the decoder has seen the stream. Pass this to the presenter.
+    pub fn video_size(&self) -> Option<(u32, u32)> {
+        // SAFETY: reads attributes of the current output type into locals.
+        unsafe {
+            let t = self.mft.GetOutputCurrentType(0).ok()?;
+            // MFVideoArea: OffsetX, OffsetY (4 bytes each), then SIZE cx, cy.
+            let mut area = [0u8; 16];
+            let mut len = 0u32;
+            if t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, Some(&mut len))
+                .is_ok()
+                && len == 16
+            {
+                let cx = i32::from_le_bytes([area[8], area[9], area[10], area[11]]);
+                let cy = i32::from_le_bytes([area[12], area[13], area[14], area[15]]);
+                if cx > 0 && cy > 0 {
+                    return Some((cx as u32, cy as u32));
+                }
+            }
+            let packed = t.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+            Some(((packed >> 32) as u32, packed as u32))
+        }
     }
 
     /// True if the decoder accepted our D3D11 device (DXVA hardware decode).

@@ -10,8 +10,17 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Stage 1 only: pair a controller and an agent on a LAN by IP + one-time
+# code, without signaling or PAKE. Never enabled in release builds; removed
+# in stage 2 (docs/milestones.md §3.2).
+dev-lan = ["dep:getrandom", "dep:subtle"]
+
 [dependencies]
+getrandom = { version = "0.3", optional = true }
 prost = "0.14.6"
 rapport-input = { version = "0.1.0", path = "../input" }
 rapport-protocol = { version = "0.1.0", path = "../protocol" }
+subtle = { version = "2.6.1", optional = true }
 thiserror = "2.0.21"
+

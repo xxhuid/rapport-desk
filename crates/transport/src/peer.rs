@@ -48,6 +48,7 @@ const PLI_INTERVAL: Duration = Duration::from_millis(300);
 const EVENT_QUEUE: usize = 1024;
 
 type ChannelMap = Arc<Mutex<HashMap<Channel, Arc<dyn DataChannel>>>>;
+type RemoteVideo = Arc<Mutex<Option<Arc<dyn TrackRemote>>>>;
 
 /// Wraps GCC and publishes its estimate; reports a pacing rate above it.
 struct ReportingEstimator {
@@ -88,6 +89,7 @@ struct Handler {
     events: mpsc::Sender<Event>,
     channels: ChannelMap,
     gathered: Arc<Notify>,
+    remote_video: RemoteVideo,
 }
 
 fn emit(tx: &mpsc::Sender<Event>, e: Event) {
@@ -141,6 +143,7 @@ impl PeerConnectionEventHandler for Handler {
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
         // Controller side: the agent's video.
+        *self.remote_video.lock().unwrap_or_else(|e| e.into_inner()) = Some(track.clone());
         tokio::spawn(receive_video(track, self.events.clone()));
     }
 }
@@ -234,6 +237,7 @@ pub struct Peer {
     events: mpsc::Sender<Event>,
     estimate: Arc<AtomicU64>,
     video: tokio::sync::Mutex<Option<VideoOut>>,
+    remote_video: RemoteVideo,
 }
 
 impl Peer {
@@ -280,10 +284,12 @@ impl Peer {
             .build();
         let channels: ChannelMap = Default::default();
         let gathered = Arc::new(Notify::new());
+        let remote_video: RemoteVideo = Default::default();
         let handler = Handler {
             events: tx.clone(),
             channels: channels.clone(),
             gathered: gathered.clone(),
+            remote_video: remote_video.clone(),
         };
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
@@ -304,6 +310,7 @@ impl Peer {
                 events: tx,
                 estimate,
                 video: tokio::sync::Mutex::new(None),
+                remote_video,
             },
             rx,
         ))
@@ -523,6 +530,26 @@ impl Peer {
     /// Agent: current bandwidth estimate in bit/s (the encoder targets ~85 %).
     pub fn bandwidth_estimate_bps(&self) -> u64 {
         self.estimate.load(Ordering::Relaxed)
+    }
+
+    /// Controller: asks the agent for a keyframe (PLI), e.g. after a decode
+    /// error. Does nothing before the video track exists.
+    pub async fn request_keyframe(&self) -> Result<(), TransportError> {
+        self.require(Role::Controller)?;
+        let track = self
+            .remote_video
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(track) = track {
+            let ssrc = track.ssrcs().await.first().copied().unwrap_or(0);
+            let pli = PictureLossIndication {
+                sender_ssrc: 0,
+                media_ssrc: ssrc,
+            };
+            track.write_rtcp(vec![Box::new(pli)]).await?;
+        }
+        Ok(())
     }
 
     /// Controller: starts an ICE restart and returns the new offer SDP
