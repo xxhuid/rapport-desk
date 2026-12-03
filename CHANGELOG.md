@@ -22,7 +22,7 @@
 
 ### 文档
 
-- ADR 0002（提议）：控制端视频建议由 Rust 解码 + 原生显示（Windows：Media Foundation 硬件解码 + D3D11），Tauri 只做界面外壳；附对比实验 `spikes/decode-eval`（两方案延迟都只有几毫秒，WebView 方案 CPU 约为 4 倍，Linux 上 WebCodecs 不保证可用）。
+- ADR 0002（已接受）：控制端视频由 Rust 解码 + 原生显示（Windows：Media Foundation 硬件解码 + D3D11），Tauri 只做界面外壳；附对比实验 `spikes/decode-eval`（两方案延迟都只有几毫秒，WebView 方案 CPU 约为 4 倍，Linux 上 WebCodecs 不保证可用）。
 - 确定高分辨率屏幕的编码分辨率策略（自动 / 清晰优先 / 流畅优先，按带宽在 1080p、1440p、原生之间选择），写入 milestones 1.6。
 - 新增 README 和本变更记录；AGENTS.md 要求每个 PR 更新变更记录。
 - ADR 0001（已接受）：WebRTC 库选定 webrtc-rs，拥塞控制列为阶段 2 专项；附对比实验 `spikes/webrtc-eval`（网络模拟器、合成视频、可显示延迟统计）。

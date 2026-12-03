@@ -1,6 +1,6 @@
 # ADR 0002：控制端视频解码与显示方案
 
-- 状态：**提议**（待负责人确认）
+- 状态：**已接受**（负责人 2026-12-02 确认）
 - 日期：2026-12-02
 - 决策人：负责人
 - 相关：`docs/milestones.md` 1.4、ADR 0001、实验 [`spikes/decode-eval`](../../spikes/decode-eval/README.md)
@@ -40,7 +40,7 @@
 | 帧经过的边界 | 不离开 Rust 进程 | 每帧经 Tauri IPC 进入 WebView |
 | 与协议/安全设计 | 解码在可控的 Rust 代码中 | 依赖 WebView 的 WebCodecs 行为（各平台实现不同） |
 
-## 决定（建议）
+## 决定
 
 **选 A：Rust 侧解码 + 原生显示**，Tauri WebView 只做界面外壳（连接页、工具条、设置、对话框）。
 
