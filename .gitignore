@@ -8,6 +8,7 @@ spikes/**/gen/
 node_modules/
 dist/
 apps/client/src-tauri/target/
+apps/client/src-tauri/gen/
 
 # Local configs and secrets (never commit)
 .env

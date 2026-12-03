@@ -23,9 +23,19 @@ pub const RESOURCES: &[(&str, &str, &str)] = &[
         include_str!("../../../locales/en/common.ftl"),
     ),
     (
+        "en",
+        "client.ftl",
+        include_str!("../../../locales/en/client.ftl"),
+    ),
+    (
         "zh-CN",
         "common.ftl",
         include_str!("../../../locales/zh-CN/common.ftl"),
+    ),
+    (
+        "zh-CN",
+        "client.ftl",
+        include_str!("../../../locales/zh-CN/client.ftl"),
     ),
 ];
 
