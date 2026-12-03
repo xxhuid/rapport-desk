@@ -34,13 +34,48 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Tauri system libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/client/package-lock.json
+      # The client embeds the built web UI (apps/client/dist) at compile time.
+      - name: Build web UI
+        working-directory: apps/client
+        run: |
+          npm ci
+          npm run build
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       # Stage 1 LAN development mode lives behind a feature; lint it too.
-      - run: cargo clippy -p rapport-agent -p rapport-viewer --all-targets --locked --features rapport-agent/dev-lan,rapport-viewer/dev-lan -- -D warnings
+      - run: cargo clippy -p rapport-agent -p rapport-viewer -p rapport-client --all-targets --locked --features rapport-agent/dev-lan,rapport-viewer/dev-lan,rapport-client/dev-lan -- -D warnings
       - name: Release build of binaries
         run: cargo build --workspace --release --locked --bins
+
+  web:
+    name: web UI (tsc, eslint, prettier, npm audit)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/client/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm run build
+      - run: npm audit --audit-level=low
 
   deny:
     name: cargo-deny (advisories, licenses, bans, sources)
