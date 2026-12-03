@@ -368,6 +368,12 @@ impl Drop for SendInputInjector {
     }
 }
 
+/// Diagnostics: whether text mode would currently paste emoji via the
+/// clipboard (true) or fall back to WM_CHAR (false). Read-only.
+pub fn emoji_paste_possible() -> bool {
+    crate::windows_clipboard::save_if_plain_text().is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,10 +423,4 @@ mod tests {
             Err(InputError::UnknownKey(0x9999))
         ));
     }
-}
-
-/// Diagnostics: whether text mode would currently paste emoji via the
-/// clipboard (true) or fall back to WM_CHAR (false). Read-only.
-pub fn emoji_paste_possible() -> bool {
-    crate::windows_clipboard::save_if_plain_text().is_some()
 }
