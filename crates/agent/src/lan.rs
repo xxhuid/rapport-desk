@@ -1,0 +1,465 @@
+//! LAN development mode (stage 1): one session, then exit.
+//!
+//! Threads:
+//! * async runtime: transport events, session state machine, sending;
+//! * capture thread: DXGI capture + encode (COM objects stay on it);
+//! * input thread: owns the SendInput injector (text input sleeps).
+
+use rapport_capture::{CaptureError, Capturer};
+use rapport_encoder::{Codec, EncoderConfig};
+use rapport_input::DisplayRect;
+use rapport_protocol::Channel;
+use rapport_protocol::v1::{DisplayInfo, ErrorCode, Permission};
+use rapport_session::agent::InputCommand;
+use rapport_session::dev_lan;
+use rapport_session::{AgentAction, AgentSession};
+use rapport_transport::{Event, Peer, Role, TransportConfig, sdp_fingerprint};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The encoder targets this fraction of the bandwidth estimate (ADR 0001).
+const ENCODER_HEADROOM: f64 = 0.85;
+const MIN_KBPS: u32 = 300;
+
+struct Options {
+    port: u16,
+    max_height: u32,
+    max_kbps: u32,
+    fps: u32,
+}
+
+fn options(args: &[String]) -> Res<Options> {
+    let mut o = Options {
+        port: dev_lan::DEFAULT_PORT,
+        max_height: 1080,
+        max_kbps: 8000,
+        fps: 60,
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().ok_or_else(|| format!("{a} needs a value"));
+        match a.as_str() {
+            "--port" => o.port = val()?.parse()?,
+            "--max-height" => o.max_height = val()?.parse()?,
+            "--max-kbps" => o.max_kbps = val()?.parse()?,
+            "--fps" => o.fps = val()?.parse()?,
+            other => return Err(format!("unknown argument {other}").into()),
+        }
+    }
+    Ok(o)
+}
+
+/// State shared with the capture thread.
+struct Shared {
+    started: AtomicBool,
+    stop: AtomicBool,
+    force_keyframe: AtomicBool,
+    target_kbps: AtomicU32,
+    display_id: AtomicU32,
+}
+
+enum CaptureOut {
+    Video(Vec<u8>, Duration),
+    Shape {
+        width: u32,
+        height: u32,
+        hotspot: (u32, u32),
+        rgba: Vec<u8>,
+    },
+    Position {
+        display_id: u32,
+        x: u32,
+        y: u32,
+        visible: bool,
+    },
+}
+
+enum InputJob {
+    Cmd(InputCommand),
+    ReleaseAll,
+}
+
+pub fn run(args: Vec<String>) -> Res<()> {
+    let opt = options(&args)?;
+    let displays = list_displays()?;
+    let primary = displays
+        .iter()
+        .find(|d| d.primary)
+        .or(displays.first())
+        .map_or(1, |d| d.display_id);
+
+    let code = dev_lan::new_code()?;
+    let listener = TcpListener::bind(("0.0.0.0", opt.port))?;
+    println!("\n  Rapport agent (LAN development mode)");
+    println!("  listening on TCP port {}", opt.port);
+    println!("  pairing code: {code}  (one attempt; restart the agent for a new code)\n");
+    println!("  WARNING: whoever pairs can see and control this computer.\n");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let mut cfg = TransportConfig::new(Role::Agent);
+    cfg.max_bitrate_bps = u64::from(opt.max_kbps) * 1000;
+    let (peer, events) = rt.block_on(Peer::new(cfg))?;
+    let peer = Arc::new(peer);
+
+    let offer = dev_lan::agent_accept(&listener, &code, |offer| {
+        rt.block_on(async {
+            peer.accept_offer(offer).await.map_err(|e| e.to_string())?;
+            peer.local_sdp_after_gathering(Duration::from_secs(10))
+                .await
+                .map_err(|e| e.to_string())
+        })
+    })?;
+    drop(listener);
+    let expected_fp = sdp_fingerprint(&offer)?;
+    println!("  paired; connecting...");
+
+    let shared = Arc::new(Shared {
+        started: AtomicBool::new(false),
+        stop: AtomicBool::new(false),
+        force_keyframe: AtomicBool::new(true),
+        target_kbps: AtomicU32::new(1000),
+        display_id: AtomicU32::new(primary),
+    });
+    let (cap_tx, cap_rx) = mpsc::unbounded_channel();
+    let capture = spawn_capture(
+        shared.clone(),
+        opt.max_height,
+        opt.max_kbps,
+        opt.fps,
+        cap_tx,
+    );
+    let input = spawn_input(&displays);
+
+    let result = rt.block_on(session_loop(
+        peer.clone(),
+        events,
+        cap_rx,
+        shared.clone(),
+        input,
+        displays,
+        primary,
+        expected_fp,
+        opt.max_kbps,
+    ));
+    shared.stop.store(true, Ordering::Relaxed);
+    let _ = rt.block_on(peer.close());
+    let _ = capture.join();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn session_loop(
+    peer: Arc<Peer>,
+    mut events: mpsc::Receiver<Event>,
+    mut capture: mpsc::UnboundedReceiver<CaptureOut>,
+    shared: Arc<Shared>,
+    input: std::sync::mpsc::Sender<InputJob>,
+    displays: Vec<DisplayInfo>,
+    primary: u32,
+    expected_fp: [u8; 32],
+    max_kbps: u32,
+) -> Res<()> {
+    let granted = vec![Permission::View, Permission::Input];
+    let mut session = AgentSession::new(Instant::now(), displays, primary, granted);
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut last_report = Instant::now();
+    let mut frames = 0u32;
+    let mut bytes = 0usize;
+    loop {
+        tokio::select! {
+            ev = events.recv() => {
+                let Some(ev) = ev else { return Ok(()) };
+                match ev {
+                    Event::Connected => {
+                        // The certificate must match the fingerprint from pairing.
+                        peer.verify_remote_fingerprint(&expected_fp).await?;
+                        println!("  connected (DTLS fingerprint verified)");
+                    }
+                    Event::Data { channel: Channel::Control, data } => {
+                        let actions = session.on_control(Instant::now(), &data)?;
+                        if run_actions(&peer, &shared, &input, actions).await? {
+                            return Ok(());
+                        }
+                    }
+                    Event::Data { channel: Channel::Input, data } => match session.on_input(Instant::now(), &data) {
+                        Ok(actions) => {
+                            if run_actions(&peer, &shared, &input, actions).await? {
+                                return Ok(());
+                            }
+                        }
+                        Err(e) => tracing::warn!("input dropped: {e}"),
+                    },
+                    Event::KeyframeRequested => shared.force_keyframe.store(true, Ordering::Relaxed),
+                    Event::Disconnected | Event::Failed | Event::Closed => {
+                        let _ = input.send(InputJob::ReleaseAll);
+                        println!("  connection ended ({ev:?})");
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            out = capture.recv() => match out {
+                Some(CaptureOut::Video(data, dur)) => {
+                    frames += 1;
+                    bytes += data.len();
+                    if let Err(e) = peer.send_video(&data, dur).await {
+                        tracing::warn!("send video: {e}");
+                    }
+                }
+                Some(CaptureOut::Shape { width, height, hotspot, rgba }) => {
+                    if let Some(o) = session.cursor_shape(width, height, hotspot, rgba) {
+                        let _ = peer.send(o.channel, &o.data).await;
+                    }
+                }
+                Some(CaptureOut::Position { display_id, x, y, visible }) => {
+                    let o = session.cursor_position(display_id, x, y, visible);
+                    let _ = peer.send(o.channel, &o.data).await;
+                }
+                None => return Ok(()),
+            },
+            _ = tick.tick() => {
+                let actions = session.tick(Instant::now());
+                if run_actions(&peer, &shared, &input, actions).await? {
+                    return Ok(());
+                }
+                let bwe = peer.bandwidth_estimate_bps() as f64;
+                let kbps = ((bwe * ENCODER_HEADROOM) / 1000.0) as u32;
+                shared.target_kbps.store(kbps.clamp(MIN_KBPS, max_kbps), Ordering::Relaxed);
+                if last_report.elapsed() >= Duration::from_secs(5) {
+                    let secs = last_report.elapsed().as_secs_f64();
+                    println!(
+                        "  {:.0} fps | {:.2} Mbps sent | estimate {:.2} Mbps | rtt {}",
+                        f64::from(frames) / secs,
+                        bytes as f64 * 8.0 / secs / 1e6,
+                        bwe / 1e6,
+                        session.rtt().map_or("-".into(), |r| format!("{} ms", r.as_millis())),
+                    );
+                    (frames, bytes, last_report) = (0, 0, Instant::now());
+                }
+            }
+        }
+    }
+}
+
+/// Executes session actions; returns true when the session is over.
+async fn run_actions(
+    peer: &Peer,
+    shared: &Shared,
+    input: &std::sync::mpsc::Sender<InputJob>,
+    actions: Vec<AgentAction>,
+) -> Res<bool> {
+    for a in actions {
+        match a {
+            AgentAction::Send(o) => peer.send(o.channel, &o.data).await?,
+            AgentAction::Inject(cmd) => {
+                let _ = input.send(InputJob::Cmd(cmd));
+            }
+            AgentAction::ReleaseAll => {
+                let _ = input.send(InputJob::ReleaseAll);
+            }
+            AgentAction::Started { display_id } => {
+                shared.display_id.store(display_id, Ordering::Relaxed);
+                shared.started.store(true, Ordering::Relaxed);
+                println!("  session started, streaming display #{display_id}");
+            }
+            AgentAction::SelectDisplay(id) => {
+                shared.display_id.store(id, Ordering::Relaxed);
+                shared.force_keyframe.store(true, Ordering::Relaxed);
+            }
+            AgentAction::Quality(_) => {}
+            AgentAction::SessionLost => {
+                println!("  session lost (no heartbeat for 3 s)");
+                return Ok(true);
+            }
+            AgentAction::Hangup { reason } => {
+                let name = ErrorCode::try_from(reason)
+                    .map_or("unknown".into(), |c| c.as_str_name().to_owned());
+                println!("  controller hung up ({name})");
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn list_displays() -> Res<Vec<DisplayInfo>> {
+    // A short-lived capturer only to enumerate; the capture thread creates
+    // its own (one duplication per display and process at a time).
+    let cap = rapport_capture::windows::DxgiCapturer::new(None).map_err(|e| e.to_string())?;
+    let list = cap.displays().map_err(|e| e.to_string())?;
+    Ok(list
+        .into_iter()
+        .map(|d| DisplayInfo {
+            display_id: d.id,
+            name: d.name,
+            x: d.x,
+            y: d.y,
+            width: d.width,
+            height: d.height,
+            scale_percent: d.scale_percent,
+            primary: d.primary,
+        })
+        .collect())
+}
+
+fn spawn_input(displays: &[DisplayInfo]) -> std::sync::mpsc::Sender<InputJob> {
+    let rects: Vec<DisplayRect> = displays
+        .iter()
+        .map(|d| DisplayRect {
+            id: d.display_id,
+            x: d.x,
+            y: d.y,
+            width: d.width,
+            height: d.height,
+        })
+        .collect();
+    let (tx, rx) = std::sync::mpsc::channel::<InputJob>();
+    std::thread::spawn(move || {
+        let Ok(mut inj) = rapport_input::create() else {
+            tracing::error!("input injection unavailable");
+            return;
+        };
+        inj.set_displays(&rects);
+        for job in rx {
+            let r = match job {
+                InputJob::ReleaseAll => inj.release_all(),
+                InputJob::Cmd(InputCommand::Key { hid_usage, down }) => inj.key(hid_usage, down),
+                InputJob::Cmd(InputCommand::Text(t)) => inj.text(&t),
+                InputJob::Cmd(InputCommand::Mouse(m)) => inj.mouse(m),
+                InputJob::Cmd(InputCommand::SyncLocks(l)) => inj.sync_locks(l),
+            };
+            if let Err(e) = r {
+                tracing::warn!("inject: {e}");
+            }
+        }
+        // Channel closed: the session is over. The injector also releases
+        // everything when dropped.
+        let _ = inj.release_all();
+    });
+    tx
+}
+
+fn spawn_capture(
+    shared: Arc<Shared>,
+    max_height: u32,
+    max_kbps: u32,
+    fps: u32,
+    tx: mpsc::UnboundedSender<CaptureOut>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while !shared.started.load(Ordering::Relaxed) {
+            if shared.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if let Err(e) = capture_loop(&shared, max_height, max_kbps, fps, &tx) {
+            tracing::error!("capture stopped: {e}");
+        }
+    })
+}
+
+fn capture_loop(
+    shared: &Shared,
+    max_height: u32,
+    max_kbps: u32,
+    fps: u32,
+    tx: &mpsc::UnboundedSender<CaptureOut>,
+) -> Res<()> {
+    let frame_dur = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+    'display: while !shared.stop.load(Ordering::Relaxed) {
+        let display_id = shared.display_id.load(Ordering::Relaxed);
+        let mut cap = rapport_capture::windows::DxgiCapturer::new(Some(display_id))
+            .map_err(|e| e.to_string())?;
+        let d = cap.display().clone();
+        let (w, h) = EncoderConfig::fit(d.width, d.height, max_height);
+        let mut kbps = shared.target_kbps.load(Ordering::Relaxed).min(max_kbps);
+        let cfg = EncoderConfig {
+            codec: Codec::H264,
+            width: w,
+            height: h,
+            fps,
+            bitrate_kbps: kbps,
+            keyframe_interval_s: 60,
+        };
+        let mut enc = rapport_encoder::windows::create(
+            cap.device(),
+            (d.width, d.height),
+            cfg,
+            Default::default(),
+        )
+        .map_err(|e| e.to_string())?;
+        println!(
+            "  capture #{} {}x{} -> {w}x{h} via {}",
+            d.id,
+            d.width,
+            d.height,
+            enc.name()
+        );
+        shared.force_keyframe.store(true, Ordering::Relaxed);
+        let mut last = Instant::now() - frame_dur;
+        while !shared.stop.load(Ordering::Relaxed) {
+            if shared.display_id.load(Ordering::Relaxed) != display_id {
+                continue 'display;
+            }
+            let c = match cap.capture(Duration::from_millis(10)) {
+                Ok(c) => c,
+                Err(CaptureError::DesktopUnavailable) => {
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                Err(e) => return Err(e.to_string().into()),
+            };
+            if let Some(s) = c.cursor_shape {
+                let _ = tx.send(CaptureOut::Shape {
+                    width: s.width,
+                    height: s.height,
+                    hotspot: (s.hotspot_x, s.hotspot_y),
+                    rgba: s.rgba,
+                });
+            }
+            if let Some(p) = c.cursor_position {
+                let x = rapport_input::normalize(p.x.max(0) as u32, d.width);
+                let y = rapport_input::normalize(p.y.max(0) as u32, d.height);
+                let _ = tx.send(CaptureOut::Position {
+                    display_id,
+                    x,
+                    y,
+                    visible: p.visible,
+                });
+            }
+            let Some(f) = c.frame else { continue };
+            if (f.width, f.height) != (d.width, d.height) {
+                continue 'display; // resolution changed: rebuild encoder
+            }
+            if last.elapsed() < frame_dur {
+                continue;
+            }
+            last = Instant::now();
+            let target = shared.target_kbps.load(Ordering::Relaxed).min(max_kbps);
+            if target.abs_diff(kbps) * 10 > kbps {
+                kbps = target;
+                let _ = enc.set_bitrate(kbps);
+            }
+            let key = shared.force_keyframe.swap(false, Ordering::Relaxed);
+            match enc.encode(&f, key) {
+                Ok(Some(e)) => {
+                    let _ = tx.send(CaptureOut::Video(e.data, frame_dur));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!("encode: {e}");
+                    continue 'display;
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -144,6 +144,15 @@ pub fn hid_to_pc(usage: u32) -> Option<PcScan> {
     }
 }
 
+/// Inverse of [`hid_to_pc`]: a Set 1 scancode (as reported by the OS for a
+/// key event, with its E0 "extended" flag) back to the HID usage. Pause and
+/// Num Lock share scancode 0x45 on Windows and must be told apart by the
+/// caller (virtual key), see [`special::PAUSE`].
+pub fn pc_to_hid(code: u8, extended: bool) -> Option<u32> {
+    let want = PcScan { code, extended };
+    (0..=0xFFu32).find(|u| hid_to_pc(*u) == Some(want))
+}
+
 /// HID usages of the modifier keys (Ctrl, Shift, Alt, GUI; left and right).
 pub fn is_modifier(usage: u32) -> bool {
     (0xE0..=0xE7).contains(&usage)
@@ -195,6 +204,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pc_to_hid_inverts_the_table() {
+        for u in 0..=0xFFu32 {
+            if let Some(p) = hid_to_pc(u) {
+                let back = pc_to_hid(p.code, p.extended).unwrap();
+                // The ISO alias maps back to the US backslash key.
+                assert!(
+                    back == u || (u, back) == (0x32, 0x31),
+                    "{u:#x} -> {p:?} -> {back:#x}"
+                );
+            }
+        }
+        assert_eq!(pc_to_hid(0x1E, false), Some(0x04)); // a
+        assert_eq!(pc_to_hid(0x1D, true), Some(0xE4)); // Right Ctrl
+        assert_eq!(pc_to_hid(0x00, false), None);
     }
 
     #[test]

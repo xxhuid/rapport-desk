@@ -10,6 +10,29 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Stage 1 LAN development mode (docs/milestones.md §3.2). Off by default,
+# never in release builds, removed in stage 2.
+dev-lan = [
+    "rapport-session/dev-lan",
+    "dep:rapport-encoder",
+    "dep:rapport-input",
+    "dep:rapport-protocol",
+    "dep:rapport-session",
+    "dep:rapport-transport",
+    "dep:tokio",
+]
+
 [dependencies]
+rapport-encoder = { version = "0.1.0", path = "../encoder", optional = true }
+rapport-input = { version = "0.1.0", path = "../input", optional = true }
+rapport-protocol = { version = "0.1.0", path = "../protocol", optional = true }
+rapport-session = { version = "0.1.0", path = "../session", optional = true }
+rapport-transport = { version = "0.1.0", path = "../transport", optional = true }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"], optional = true }
 tracing = "0.1.44"
-tracing-subscriber = "0.3.23"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[target."cfg(windows)".dependencies]
+rapport-capture = { version = "0.1.0", path = "../capture" }
+windows-sys = { version = "0.101", features = ["Win32_Media", "Win32_System_Threading"] }
