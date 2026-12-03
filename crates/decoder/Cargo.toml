@@ -1,0 +1,24 @@
+[package]
+name = "rapport-decoder"
+description = "Controller-side H.264 decode and native display (ADR 0002)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = "2.0.21"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+rapport-capture = { path = "../capture" }
+rapport-encoder = { path = "../encoder" }
+
+[target."cfg(windows)".dev-dependencies]
+windows = { version = "0.101", features = ["Win32_System_LibraryLoader", "Win32_Graphics_Gdi"] }
