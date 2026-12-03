@@ -389,8 +389,18 @@ fn app_line() -> Result<(), Box<dyn std::error::Error>> {
         println!("  {i}");
         std::thread::sleep(Duration::from_secs(1));
     }
+    let via_paste = rapport_input::windows::emoji_paste_possible();
     let mut inj = rapport_input::create()?;
     inj.text("Rapport 你好，灵犀！ äöü ñ 日本語 한국어 🙂")?;
+    println!(
+        "
+emoji route: {}",
+        if via_paste {
+            "clipboard paste (clipboard was restorable)"
+        } else {
+            "WM_CHAR fallback (clipboard not restorable)"
+        }
+    );
     println!(
         "
 Expected: Rapport 你好，灵犀！ äöü ñ 日本語 한국어 🙂"
