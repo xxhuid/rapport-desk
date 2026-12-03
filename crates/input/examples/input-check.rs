@@ -562,5 +562,13 @@ fn clip_check() -> Result<(), Box<dyn std::error::Error>> {
         }
         let _ = CloseClipboard();
     }
+    println!(
+        "verdict: {}",
+        if rapport_input::windows::emoji_paste_possible() {
+            "restorable -> emoji would be pasted"
+        } else {
+            "NOT restorable -> emoji falls back to WM_CHAR"
+        }
+    );
     Ok(())
 }
