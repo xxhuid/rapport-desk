@@ -452,6 +452,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_KILLFOCUS => {
             keyboard::set_active(false);
+            tracing::debug!(
+                "video lost focus to {:?}, foreground {:?}",
+                class_of(HWND(wp.0 as *mut core::ffi::c_void)),
+                // SAFETY: plain query.
+                class_of(unsafe { GetForegroundWindow() })
+            );
             // Keys held while focus moves away would stay down remotely.
             send(ToNet::ReleaseAll);
             with_video(|v| v.buttons_down = 0);
@@ -534,4 +540,16 @@ fn make_cursor(width: u32, height: u32, hotspot: (u32, u32), rgba: &[u8]) -> Opt
         let _ = DeleteObject(HGDIOBJ(mask.0));
         icon.map(|i| HCURSOR(i.0))
     }
+}
+
+/// Window class name, for focus diagnostics (no window titles: they can show
+/// document names).
+fn class_of(hwnd: HWND) -> String {
+    if hwnd.0.is_null() {
+        return String::from("none");
+    }
+    let mut buf = [0u16; 128];
+    // SAFETY: the buffer outlives the call and its length is passed.
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..usize::try_from(n).unwrap_or(0)])
 }

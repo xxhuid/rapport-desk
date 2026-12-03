@@ -17,6 +17,7 @@ use std::thread::JoinHandle;
 use tokio::sync::mpsc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_HOME, VK_NUMLOCK, VK_PAUSE};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -195,6 +196,15 @@ extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         // SAFETY: for WH_KEYBOARD_LL with HC_ACTION, lParam points to a
         // valid KBDLLHOOKSTRUCT for the duration of the call.
         let kb = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+        // Diagnostics: direction and how long Windows took to call us (it
+        // skips hooks that are too slow). Never which key.
+        let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        // SAFETY: plain query.
+        let delay_ms = unsafe { GetTickCount() }.wrapping_sub(kb.time);
+        tracing::debug!(
+            "hook: called for a key {}, {delay_ms} ms after the event",
+            if down { "press" } else { "release" }
+        );
         if handle_key(kb, wp.0 as u32) {
             return LRESULT(1);
         }
