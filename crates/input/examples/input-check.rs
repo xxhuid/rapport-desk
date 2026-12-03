@@ -36,8 +36,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("app") => app_line(),
         Some("emoji") => emoji_methods(),
         Some("clipformats") => clip_formats(),
+        Some("clipcheck") => clip_check(),
         _ => {
-            eprintln!("usage: input-check cursor | type | unicode | app | emoji | clipformats");
+            eprintln!(
+                "usage: input-check cursor | type | unicode | app | emoji | clipformats | clipcheck"
+            );
             Ok(())
         }
     }
@@ -493,6 +496,59 @@ fn clip_formats() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             println!("{f:>6}  {name}");
+        }
+        let _ = CloseClipboard();
+    }
+    Ok(())
+}
+
+/// Read-only: shows how the emoji fallback classifies the current clipboard
+/// (format names, sizes and zero/non-zero byte counts; never the content).
+#[cfg(windows)]
+fn clip_check() -> Result<(), Box<dyn std::error::Error>> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW,
+        OpenClipboard,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    // SAFETY: read-only enumeration and reads within GlobalSize; closed below.
+    unsafe {
+        OpenClipboard(None)?;
+        let mut f = 0u32;
+        loop {
+            f = EnumClipboardFormats(f);
+            if f == 0 {
+                break;
+            }
+            let mut buf = [0u16; 128];
+            let n = GetClipboardFormatNameW(f, &mut buf);
+            let name = if n > 0 {
+                String::from_utf16_lossy(&buf[..n as usize])
+            } else {
+                format!("standard #{f}")
+            };
+            let (size, nonzero) = match GetClipboardData(f) {
+                Ok(h) => {
+                    let g = HGLOBAL(h.0);
+                    let size = GlobalSize(g);
+                    let p = GlobalLock(g) as *const u8;
+                    let nz = if p.is_null() || size == 0 {
+                        0
+                    } else {
+                        std::slice::from_raw_parts(p, size)
+                            .iter()
+                            .filter(|b| **b != 0)
+                            .count()
+                    };
+                    if !p.is_null() {
+                        let _ = GlobalUnlock(g);
+                    }
+                    (size, nz)
+                }
+                Err(_) => (0, 0),
+            };
+            println!("{f:>6}  {name:<45} size {size:>6}  non-zero bytes {nonzero}");
         }
         let _ = CloseClipboard();
     }
