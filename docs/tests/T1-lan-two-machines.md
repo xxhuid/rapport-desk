@@ -24,10 +24,10 @@ C 上可以改用正式界面代替 `rapport-viewer`，测试内容相同，另�
 ```powershell
 cd apps\client
 npm ci
-npm run tauri build -- --features dev-lan --no-bundle
+npm run build:lan
 ```
 
-生成 `target\release\rapport-client.exe`，拷到 C 直接运行（Windows 自带 WebView2，无需安装其他东西）。在连接页填 A 的 IP 和配对码，点"连接"。开发机上也可以直接 `npm run tauri dev -- --features dev-lan` 运行。
+生成 `target\release\rapport-client.exe`，拷到 C 直接运行（Windows 自带 WebView2，无需安装其他东西）。在连接页填 A 的 IP 和配对码，点"连接"。开发机上也可以直接 `npm run dev:lan` 运行。（不要写成 `npm run tauri dev -- --features dev-lan`：Windows PowerShell 会吞掉 `--`，编出来的客户端不含 dev-lan，连接时提示"当前版本无法连接"。）
 
 ### 只有一台电脑时：先检查键盘钩子
 

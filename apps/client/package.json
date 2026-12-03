@@ -9,7 +9,9 @@
     "lint": "eslint . --max-warnings 0",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "dev:lan": "tauri dev --features dev-lan",
+    "build:lan": "tauri build --features dev-lan --no-bundle"
   },
   "dependencies": {
     "@fluent/bundle": "^0.19.1",
