@@ -105,6 +105,7 @@ impl Drop for KeyboardHook {
 
 /// Called by the video window on WM_SETFOCUS / WM_KILLFOCUS.
 pub fn set_active(active: bool) {
+    tracing::debug!("keyboard capture {}", if active { "on" } else { "off" });
     ACTIVE.store(active, Ordering::SeqCst);
     if !active
         && let Ok(mut s) = SHARED.lock()
@@ -190,7 +191,7 @@ fn classify(pressed: &mut HashSet<u32>, hid: Option<u32>, vk: u16, down: bool) -
 }
 
 extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && ACTIVE.load(Ordering::SeqCst) {
+    if code == HC_ACTION as i32 {
         // SAFETY: for WH_KEYBOARD_LL with HC_ACTION, lParam points to a
         // valid KBDLLHOOKSTRUCT for the duration of the call.
         let kb = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
@@ -204,21 +205,34 @@ extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 /// Returns true to swallow the event.
 fn handle_key(kb: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
+    // Diagnostics never say which key (session content, AGENTS.md section 6).
+    if !ACTIVE.load(Ordering::SeqCst) {
+        tracing::debug!("hook: capture off, passed on");
+        return false;
+    }
     // Synthetic input (on-screen keyboard, automation) keeps its normal
     // path and reaches the window as WM_KEYDOWN.
     if kb.flags.0 & LLKHF_INJECTED.0 != 0 {
+        tracing::debug!("hook: injected event (flags {:#x}), passed on", kb.flags.0);
         return false;
     }
     let Ok(mut guard) = SHARED.try_lock() else {
+        tracing::debug!("hook: state busy, passed on");
         return false;
     };
     let Some(s) = guard.as_mut() else {
+        tracing::debug!("hook: no session, passed on");
         return false;
     };
     // The focus flag can lag behind activation changes; only act while our
     // window is really in front.
     // SAFETY: plain query.
-    if unsafe { GetForegroundWindow() }.0 as isize != s.root {
+    let fg = unsafe { GetForegroundWindow() }.0 as isize;
+    if fg != s.root {
+        tracing::debug!(
+            "hook: foreground {fg:#x} is not ours {:#x}, passed on",
+            s.root
+        );
         return false;
     }
     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
@@ -229,7 +243,17 @@ fn handle_key(kb: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
         vk,
     );
     // Never log which key (session content, AGENTS.md section 6).
-    match classify(&mut s.pressed, hid, vk, down) {
+    let action = classify(&mut s.pressed, hid, vk, down);
+    tracing::debug!(
+        "hook: {}",
+        match action {
+            HookAction::Pass => "unmapped, passed on",
+            HookAction::Drop => "repeat dropped",
+            HookAction::Send(..) => "sent to remote",
+            HookAction::Release => "release shortcut",
+        }
+    );
+    match action {
         HookAction::Pass => false,
         HookAction::Drop => true,
         HookAction::Send(hid, down) => {
