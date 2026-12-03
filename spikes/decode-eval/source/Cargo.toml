@@ -1,0 +1,13 @@
+[package]
+name = "decode-eval-source"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rapport-capture = { path = "../../../crates/capture" }
+rapport-encoder = { path = "../../../crates/encoder" }
+cpu-time = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Media", "Win32_System_Threading"] }

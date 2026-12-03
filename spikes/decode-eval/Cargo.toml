@@ -1,0 +1,12 @@
+# Stage 1.4 spike (ADR 0002): controller-side decode and display.
+# Stand-alone workspace: not part of the product build or CI.
+[workspace]
+resolver = "3"
+members = ["source", "webcodecs", "native"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[profile.release]
+debug = 1
