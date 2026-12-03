@@ -31,6 +31,9 @@ struct Options {
     max_height: u32,
     max_kbps: u32,
     fps: u32,
+    /// Grant view only: input from the controller is refused (for testing a
+    /// controller on the same computer without a feedback loop).
+    no_input: bool,
 }
 
 fn options(args: &[String]) -> Res<Options> {
@@ -39,6 +42,7 @@ fn options(args: &[String]) -> Res<Options> {
         max_height: 1080,
         max_kbps: 8000,
         fps: 60,
+        no_input: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -48,6 +52,7 @@ fn options(args: &[String]) -> Res<Options> {
             "--max-height" => o.max_height = val()?.parse()?,
             "--max-kbps" => o.max_kbps = val()?.parse()?,
             "--fps" => o.fps = val()?.parse()?,
+            "--no-input" => o.no_input = true,
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
@@ -98,7 +103,11 @@ pub fn run(args: Vec<String>) -> Res<()> {
     println!("\n  Rapport agent (LAN development mode)");
     println!("  listening on TCP port {}", opt.port);
     println!("  pairing code: {code}  (one attempt; restart the agent for a new code)\n");
-    println!("  WARNING: whoever pairs can see and control this computer.\n");
+    if opt.no_input {
+        println!("  input disabled (--no-input): the controller can only watch.\n");
+    } else {
+        println!("  WARNING: whoever pairs can see and control this computer.\n");
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -147,6 +156,7 @@ pub fn run(args: Vec<String>) -> Res<()> {
         primary,
         expected_fp,
         opt.max_kbps,
+        opt.no_input,
     ));
     shared.stop.store(true, Ordering::Relaxed);
     let _ = rt.block_on(peer.close());
@@ -165,8 +175,13 @@ async fn session_loop(
     primary: u32,
     expected_fp: [u8; 32],
     max_kbps: u32,
+    no_input: bool,
 ) -> Res<()> {
-    let granted = vec![Permission::View, Permission::Input];
+    let granted = if no_input {
+        vec![Permission::View]
+    } else {
+        vec![Permission::View, Permission::Input]
+    };
     let mut session = AgentSession::new(Instant::now(), displays, primary, granted);
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut last_report = Instant::now();

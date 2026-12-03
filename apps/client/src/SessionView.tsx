@@ -26,6 +26,7 @@ export function SessionView({ host, viewOnly, onEnded: ended, onClosed }: Props)
   const [stats, setStats] = useState<Stats | null>(null);
   const [showStats, setShowStats] = useState(true);
   const [fullscreen, setFullscreen] = useState(false);
+  const [showHint, setShowHint] = useState(!viewOnly);
   const closing = useRef(false);
 
   useEffect(() => {
@@ -36,15 +37,24 @@ export function SessionView({ host, viewOnly, onEnded: ended, onClosed }: Props)
       }),
     ];
     void focusVideo();
-    // WebView2 may take keyboard focus back when the window is activated;
-    // keys belong to the remote computer while a session is shown.
-    const refocus = () => void focusVideo();
-    window.addEventListener("focus", refocus);
+    // WebView2 may take keyboard focus when the window is activated again;
+    // keys belong to the remote computer while a session is shown. Only on
+    // window activation, so Ctrl+Alt+Home (keyboard back to this computer)
+    // keeps working until the user returns to the window or clicks the video.
+    const activation = getCurrentWindow().onFocusChanged(({ payload: focused }) => {
+      if (focused) void focusVideo();
+    });
     return () => {
-      window.removeEventListener("focus", refocus);
+      void activation.then((unlisten) => unlisten());
       for (const s of subs) void s.then((unlisten) => unlisten());
     };
   }, [ended]);
+
+  useEffect(() => {
+    if (!showHint) return;
+    const t = window.setTimeout(() => setShowHint(false), 8000);
+    return () => window.clearTimeout(t);
+  }, [showHint]);
 
   useLayoutEffect(() => {
     const el = toolbar.current;
@@ -93,6 +103,11 @@ export function SessionView({ host, viewOnly, onEnded: ended, onClosed }: Props)
         {viewOnly && (
           <Localized id="toolbar-view-only">
             <span className="badge" />
+          </Localized>
+        )}
+        {showHint && (
+          <Localized id="toolbar-keyboard-hint">
+            <span className="hint" />
           </Localized>
         )}
         {showStats &&

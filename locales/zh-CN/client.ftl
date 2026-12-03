@@ -15,6 +15,7 @@ toolbar-fullscreen = 全屏
 toolbar-exit-fullscreen = 退出全屏
 toolbar-stats = 统计
 toolbar-view-only = 仅查看
+toolbar-keyboard-hint = 按 Ctrl+Alt+Home 把键盘还给本机
 
 stats-summary = { $width } × { $height } · { $fps } 帧/秒 · { $rtt ->
         [none] 往返 –
