@@ -109,7 +109,9 @@
 
 两个都不满足一票否决项时，评估 libwebrtc 绑定。
 
-#### 1.4 控制端解码与显示 → ADR 0002
+#### 1.4 控制端解码与显示 → ADR 0002 ✅
+
+**已完成**：选定 Rust 解码 + 原生显示，见 [ADR 0002](adr/0002-controller-decode-display.md)。以下为当时的评估计划，保留备查。
 
 候选方案（均要求视频解码不依赖 WebView 内置的 WebRTC，因为 Linux 上它太弱）：
 
@@ -159,6 +161,9 @@
   4. 结论写入 T1-5 测试记录，被控端按结果选择默认方案。
 
 #### 1.7 控制端界面 `apps/client`（Tauri 2 + React）
+
+- **首个任务（ADR 0002 风险项）**：在 Tauri 窗口中嵌入原生 D3D11 子窗口显示远端画面，WebView 工具条浮在其上；验证窗口缩放、DPI、全屏、焦点与键鼠捕获。做不通则按 ADR 0002 推翻条件退回 WebCodecs 方案。
+- 新建 `crates/decoder`：从 `spikes/decode-eval/native` 整理出 Windows 解码（Media Foundation DXVA）+ 显示（D3D11 交换链）模块，trait 与 `encoder` 对称。
 
 - 页面：输入 IP → 连接 → 全窗口显示画面；顶部浮动工具条（断开、显示器切换、画质模式、统计开关）。
 - 键盘捕获：窗口获得焦点时安装低级键盘钩子，使 Win 键、Alt+Tab 等发往对方而不是本机；失焦时卸载钩子并发送 `ReleaseAll`。

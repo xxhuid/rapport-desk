@@ -36,7 +36,7 @@
 | 签名 | Ed25519（`ed25519-dalek`） |
 | 错误 | 库 crate 用 `thiserror`；二进制入口可用 `anyhow` |
 | 日志 | `tracing` + `tracing-subscriber` |
-| 控制端 | Tauri 2；视频解码位置（WebView 还是 Rust 侧）阶段 1 确定。Linux WebKitGTK 的 WebRTC 弱，**倾向 Rust 侧解码** |
+| 控制端 | Tauri 2 只做界面外壳；**视频由 Rust 解码并原生显示**（ADR 0002；Windows：Media Foundation + D3D11），不经过 WebView |
 | 中继 | coturn（只写配置与部署脚本） |
 
 新增依赖必须在 PR 描述中说明理由；优先选维护活跃、下载量大的库；许可证须通过 `cargo deny`。
@@ -146,7 +146,6 @@ rapport-desk/
 
 | 事项 | 何时定 | 依据 |
 |---|---|---|
-| 控制端解码与显示（ADR 0002） | 阶段 1 结束 | 技术验证（不依赖 WebView 的 WebRTC），见 1.4 |
 | 选路策略、信令与中继放哪里、是否买香港 VPS（ADR 0003） | netprobe 48 小时数据出来后 | `tools/netprobe` |
 | 项目许可证（开源还是闭源） | 首个可发布版本前 | 负责人；在此之前依赖只选**与闭源兼容**的许可证（MIT、Apache-2.0、BSD、ISC、Zlib、MPL-2.0 等），禁止 GPL/AGPL/LGPL 静态链接，两条路都不堵死 |
 | 后台技术栈（Rust 或 Java/星云） | 阶段 4 前 | 负责人 |
