@@ -24,6 +24,9 @@ const MAX_FRAME: usize = 64 * 1024;
 const CODE_LEN: usize = 8;
 /// Unambiguous characters (no 0/O, 1/I), as for temporary passwords.
 const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+/// Error text the agent sends for a wrong code; the controller turns it into
+/// `ErrorKind::PermissionDenied` so the UI can say so in the user's language.
+const WRONG_CODE: &[u8] = b"wrong pairing code";
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A fresh one-time pairing code.
@@ -87,7 +90,7 @@ pub fn agent_accept(
     let offer = utf8(read_frame(&mut s)?)?;
     let want = normalize(code);
     if !bool::from(got.as_bytes().ct_eq(want.as_bytes())) {
-        let _ = write_frame(&mut s, b"Ewrong pairing code");
+        let _ = write_frame(&mut s, &[b"E", WRONG_CODE].concat());
         return Err(std::io::Error::other(format!("{peer}: wrong pairing code")));
     }
     match answer(&offer) {
@@ -123,6 +126,10 @@ pub fn controller_pair(
     let reply = read_frame(&mut s)?;
     match reply.split_first() {
         Some((b'A', rest)) => utf8(rest.to_vec()),
+        Some((b'E', rest)) if rest == WRONG_CODE => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "wrong pairing code",
+        )),
         Some((b'E', rest)) => Err(std::io::Error::other(
             String::from_utf8_lossy(rest).into_owned(),
         )),
@@ -169,7 +176,7 @@ mod tests {
     fn wrong_code_is_refused() {
         let (addr, h) = agent_thread("ABCD2345");
         let e = controller_pair(addr, "ABCD2346", "OFFER").unwrap_err();
-        assert!(e.to_string().contains("wrong pairing code"));
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(h.join().unwrap().is_err());
     }
 

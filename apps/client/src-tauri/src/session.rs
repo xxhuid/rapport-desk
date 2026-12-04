@@ -121,7 +121,7 @@ pub async fn start(
     })
     .await
     .map_err(internal)?
-    .map_err(|e| Failure::with(Reason::PairingFailed, e))?;
+    .map_err(pairing_failure)?;
     peer.accept_answer(&answer).await.map_err(internal)?;
     let expected_fp = sdp_fingerprint(&answer).map_err(|e| Failure::with(Reason::Security, e))?;
 
@@ -317,9 +317,39 @@ async fn net_loop(
     }
 }
 
+/// Pairing errors the user can act on get their own reason (and no English
+/// detail); anything else stays a generic pairing failure with the detail.
+fn pairing_failure(e: std::io::Error) -> Failure {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::PermissionDenied => Failure::new(Reason::WrongPairingCode),
+        K::ConnectionRefused
+        | K::TimedOut
+        | K::HostUnreachable
+        | K::NetworkUnreachable
+        | K::AddrNotAvailable => Failure::new(Reason::AgentUnreachable),
+        _ => Failure::with(Reason::PairingFailed, e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_errors_get_actionable_reasons() {
+        use std::io::{Error, ErrorKind};
+        let r = |k| pairing_failure(Error::new(k, "x"));
+        let wrong = r(ErrorKind::PermissionDenied);
+        assert_eq!(wrong.reason, Reason::WrongPairingCode);
+        assert!(wrong.detail.is_none());
+        for k in [ErrorKind::ConnectionRefused, ErrorKind::TimedOut] {
+            assert_eq!(r(k).reason, Reason::AgentUnreachable);
+        }
+        let other = pairing_failure(Error::other("malformed reply"));
+        assert_eq!(other.reason, Reason::PairingFailed);
+        assert_eq!(other.detail.as_deref(), Some("malformed reply"));
+    }
 
     #[test]
     fn target_defaults_to_the_dev_lan_port() {
