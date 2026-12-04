@@ -168,7 +168,7 @@
 - 新建 `crates/decoder` ✅：从 `spikes/decode-eval/native` 整理出 Windows 解码（Media Foundation DXVA）+ 显示（D3D11 交换链）模块，trait 与 `encoder` 对称。
 
 - 页面：输入 IP → 连接 → 全窗口显示画面；顶部浮动工具条（断开 ✅、全屏 ✅、统计开关 ✅、显示器切换、画质模式）。
-- 键盘捕获 ✅（待实体键盘验证）：窗口获得焦点时安装低级键盘钩子，使 Win 键、Alt+Tab 等发往对方而不是本机；失焦时卸载钩子并发送 `ReleaseAll`。Ctrl+Alt+Home 把键盘还给本机；"仅查看"时不安装钩子。
+- 键盘捕获 ✅（2026-12-04 两台电脑实体键盘验证）：画面有焦点时，辅助进程里的低级键盘钩子把 Win 键、Alt+Tab 等发往对方而不是本机（钩子不能放在 WebView2 宿主进程里，见 `apps/client/src-tauri/src/keyboard.rs`）；失焦时停止接管并发送 `ReleaseAll`。Ctrl+Alt+Home 把键盘还给本机，点画面或切回窗口重新接管；"仅查看"时不启动钩子。
 - 鼠标：画面按比例缩放显示（留黑边），坐标换算为归一化坐标。
 - 统计浮层：显示 1.6 的统计数据（✅ 首版：分辨率、帧率、往返时间、软/硬解码，显示在工具条里）。
 - 所有界面文字走 `@fluent/react` + `locales/`（AGENTS.md「多语言」），从第一个页面起就有中英文两套；设置里可切换语言（✅）。
