@@ -39,16 +39,10 @@ export function SessionView({ host, viewOnly, onEnded: ended, onClosed }: Props)
         if (!closing.current) ended(f);
       }),
     ];
+    // Window activation and focus taken by WebView2 are handled in Rust
+    // (video.rs), which also honours Ctrl+Alt+Home.
     void focusVideo();
-    // WebView2 may take keyboard focus when the window is activated again;
-    // keys belong to the remote computer while a session is shown. Only on
-    // window activation, so Ctrl+Alt+Home (keyboard back to this computer)
-    // keeps working until the user returns to the window or clicks the video.
-    const activation = getCurrentWindow().onFocusChanged(({ payload: focused }) => {
-      if (focused) void focusVideo();
-    });
     return () => {
-      void activation.then((unlisten) => unlisten());
       for (const s of subs) void s.then((unlisten) => unlisten());
     };
   }, [ended]);

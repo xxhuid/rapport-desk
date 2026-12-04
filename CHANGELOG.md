@@ -39,6 +39,7 @@
   3. 码率从 1 Mbps 起步、每秒只涨约 8%，开头十几秒画面很糊。开发模式改为从 10 Mbps 起步（`--start-kbps`）。
 - 丢包重传（NACK）的缓存从 1024 个包加大到 4096 个，控制端每 20 ms 补发一次重传请求（原 100 ms）。
 - **需要把两台电脑上的程序都重新编译替换**：被控端 `rapport-agent.exe`（`cargo build --release -p rapport-agent --features rapport-agent/dev-lan`）和控制端（`apps\client` 里 `npm run build:lan`，或 `rapport-viewer`）。测试步骤见 `docs/tests/T1-lan-two-machines.md` 的 T1-9。
+- 控制端键盘焦点"死区"：会话中点窗口标题栏、边框或从别的程序切回时，键盘焦点可能落在界面层（WebView）上，按键既不发给被控端也不在本机生效（例如 F1 两边都没反应）。现在规则是：**点画面，键盘归被控端；点标题栏、边框或按 Ctrl+Alt+Home，键盘归本机；切到别的程序再切回来，恢复离开前的状态；点工具条按钮不改变归属。**
 
 ### 文档
 
