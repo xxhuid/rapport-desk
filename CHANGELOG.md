@@ -33,6 +33,10 @@
 - Windows 屏幕采集（DXGI Desktop Duplication）：画面留在 GPU 上交给编码器，带变化区域、光标位置与形状（彩色 / 单色 / 掩码三种转换为 RGBA）、分辨率或桌面切换后自动重建；本机 4K 实测每帧处理约 0.05–0.08 ms。
 - 采集测试工具 `capture-bench` 与真机测试说明 `docs/tests/T1-1-capture.md`。
 
+### 移除
+
+- 删除阶段 1 开发用控制端 `rapport-viewer`（原生窗口版），由 `rapport-client` 完全取代；测试文档 T1 改为全部使用 `rapport-client`。
+
 ### 修复
 
 - 控制端连接失败的提示：配对码填错时显示"配对码不对"，连不上被控端时显示"连不上被控端"，都按当前语言显示，不再附带英文原文（如 `wrong pairing code`）；错误详情两边不再出现多余的 `⁨` `⁩` 符号（Fluent 的双向文字隔离符，暂不支持从右往左的语言，已关闭）。
@@ -46,6 +50,7 @@
 
 ### 文档
 
+- 阶段 1 总结 `docs/stage1-summary.md`：验收指标、全部真机测试结果、遇到的问题与解决办法、移到后续阶段的事项、阶段 2 风险。ADR 0001、0002 补充两台电脑真机验证结论（均不触发推翻条件；ADR 0001 的端到端延迟数据待 T1-4 补）。README 更新进度、目录和公开仓库后的许可说明。
 - ADR 0002（已接受）：控制端视频由 Rust 解码 + 原生显示（Windows：Media Foundation 硬件解码 + D3D11），Tauri 只做界面外壳；附对比实验 `spikes/decode-eval`（两方案延迟都只有几毫秒，WebView 方案 CPU 约为 4 倍，Linux 上 WebCodecs 不保证可用）。
 - 确定高分辨率屏幕的编码分辨率策略（自动 / 清晰优先 / 流畅优先，按带宽在 1080p、1440p、原生之间选择），写入 milestones 1.6。
 - 新增 README 和本变更记录；AGENTS.md 要求每个 PR 更新变更记录。

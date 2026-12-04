@@ -20,7 +20,7 @@
 | 被控端 Agent | Windows | macOS、Linux（X11） |
 
 - 每台电脑装同一个客户端，**既能控制别人、也能被控制**。
-- 平台相关代码只允许出现在 `capture`、`encoder`、`decoder`、`input`、`agent`、`viewer`（服务宿主部分）和 `apps/client` 的平台适配层，用 trait + `#[cfg(target_os = ...)]` 隔离。其他 crate 必须能在三个平台上编译。
+- 平台相关代码只允许出现在 `capture`、`encoder`、`decoder`、`input`、`agent`（服务宿主部分）和 `apps/client` 的平台适配层，用 trait + `#[cfg(target_os = ...)]` 隔离。其他 crate 必须能在三个平台上编译。
 - CI 从第一天起在 Windows / macOS / Linux 三平台构建（未实现的平台模块返回 `Unsupported` 错误即可，但必须能编译）。
 
 ## 3. 技术栈
@@ -59,7 +59,6 @@ rapport-desk/
 │   ├── decoder/         # 控制端解码 + 原生显示（ADR 0002）
 │   ├── input/           # 键鼠注入（按平台）
 │   ├── agent/           # 被控端：系统服务 + 工作进程
-│   ├── viewer/          # 阶段 1 开发用控制端（原生窗口，1.7 由 apps/client 取代）
 │   └── signal-server/   # 信令服务
 ├── apps/client/         # Tauri 2 桌面客户端
 ├── admin/               # 后台管理（阶段 4）

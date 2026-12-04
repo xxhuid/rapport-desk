@@ -1,33 +1,31 @@
 # 真机测试：两台电脑局域网远控（T1-4 / T1-5 / T1-6 / T1-7）
 
 > 对应 `docs/milestones.md` 阶段 1 的 1.6 验收。需要**两台 Windows 电脑在同一局域网**：
-> **A = 被控端**（运行 `rapport-agent`），**C = 控制端**（运行 `rapport-viewer`）。约 60 分钟（其中 30 分钟是稳定性挂机）。
+> **A = 被控端**（运行 `rapport-agent`），**C = 控制端**（运行 `rapport-client`）。约 60 分钟（其中 30 分钟是稳定性挂机）。
 >
 > 这是阶段 1 的**开发模式**：靠"IP + 一次性配对码"连接，没有正式的身份认证。只在自己的局域网里用，测完关掉。
 
 ## 准备
 
-1. 在开发机项目根目录编译两个程序：
+1. 在开发机项目根目录编译被控端：
 
    ```powershell
-   cargo build --release -p rapport-agent -p rapport-viewer --features rapport-agent/dev-lan,rapport-viewer/dev-lan
+   cargo build --release -p rapport-agent --features rapport-agent/dev-lan
    ```
 
-2. 把 `target\release\rapport-agent.exe` 拷到 **A**，`target\release\rapport-viewer.exe` 拷到 **C**（U 盘或共享文件夹均可；两个程序都不需要安装其他东西）。若开发机就是 A 或 C，直接在原位置运行即可。
-3. 把 `tools\latency-clock\index.html` 拷到 **A**。
-4. 两台电脑接在同一个路由器下（有线最好）。
+2. 编译控制端（需要装有 Node.js 22）：
 
-### 控制端也可以用新界面 `rapport-client`（1.7）
+   ```powershell
+   cd apps\client
+   npm ci
+   npm run build:lan
+   ```
 
-C 上可以改用正式界面代替 `rapport-viewer`，测试内容相同，另加 T1-8。需要 C 或开发机装有 Node.js 22：
+3. 把 `target\release\rapport-agent.exe` 拷到 **A**，`target\release\rapport-client.exe` 拷到 **C**（U 盘或共享文件夹均可）。若开发机就是 A 或 C，直接在原位置运行即可。
+4. 把 `tools\latency-clock\index.html` 拷到 **A**。
+5. 两台电脑接在同一个路由器下（有线最好）。
 
-```powershell
-cd apps\client
-npm ci
-npm run build:lan
-```
-
-生成 `target\release\rapport-client.exe`，拷到 C 直接运行（Windows 自带 WebView2，无需安装其他东西）。在连接页填 A 的 IP 和配对码，点"连接"。开发机上也可以直接 `npm run dev:lan` 运行。（不要写成 `npm run tauri dev -- --features dev-lan`：Windows PowerShell 会吞掉 `--`，编出来的客户端不含 dev-lan，连接时提示"当前版本无法连接"。）
+`rapport-client.exe` 在 C 上直接运行（Windows 自带 WebView2，无需安装其他东西）。在连接页填 A 的 IP 和配对码，点"连接"。开发机上也可以直接 `npm run dev:lan` 运行。（不要写成 `npm run tauri dev -- --features dev-lan`：Windows PowerShell 会吞掉 `--`，编出来的客户端不含 dev-lan，连接时提示"当前版本无法连接"。）
 
 ### 只有一台电脑时：先检查键盘钩子
 
@@ -49,8 +47,8 @@ npm run build:lan
 
    被控端不用重启：会话结束、断网或配对码填错后，窗口显示 `waiting for the next connection` 和一个**新的**配对码，用新码再连即可；按 Ctrl+C 退出。加 `--once` 则连一次就退出（旧行为）。
 2. **A**：查本机局域网 IP：`ipconfig`，找"IPv4 地址"，例如 `192.168.1.23`。
-3. **C**：运行 `.\rapport-viewer.exe 192.168.1.23 XXXXXXXX`（换成 A 的 IP 和配对码）。
-4. 预期：C 上弹出窗口显示 A 的屏幕；A 的窗口依次显示 `connected (DTLS fingerprint verified)`、`session started`，之后每 5 秒一行帧率/码率/RTT；C 的窗口标题显示分辨率、帧率、`rtt`、`decode hw`。
+3. **C**：运行 `rapport-client`，在连接页填 A 的 IP（如 `192.168.1.23`）和配对码，点"连接"。
+4. 预期：C 的窗口显示 A 的屏幕；A 的窗口依次显示 `connected (DTLS fingerprint verified)`、`session started`，之后每 5 秒一行帧率/码率/RTT；C 的工具条显示分辨率、帧率、往返时间和硬/软解码。
 
 连接失败时，把两边窗口的全部文字发回。
 
@@ -58,7 +56,7 @@ npm run build:lan
 
 | 编号 | 测试 | 步骤 | 预期 | 要收集 |
 |---|---|---|---|---|
-| **T1-4** | 端到端延迟 | A 上用浏览器打开 `latency-clock\index.html`，按 F11 全屏；C 上把 viewer 窗口最大化。**把两台电脑的屏幕摆在一起，用手机同时拍进同一张照片**，拍 5 张 | 每张照片里两个数字之差（A 的数 − C 的数）平均 **< 100 ms** | 5 张照片（或读出的 5 个差值）；C 窗口标题截图 |
+| **T1-4** | 端到端延迟 | A 上用浏览器打开 `latency-clock\index.html`，按 F11 全屏；C 上把 `rapport-client` 窗口全屏。**把两台电脑的屏幕摆在一起，用手机同时拍进同一张照片**，拍 5 张 | 每张照片里两个数字之差（A 的数 − C 的数）平均 **< 100 ms** | 5 张照片（或读出的 5 个差值）；C 工具条截图 |
 | **T1-5** | 键鼠操作 | 在 C 的窗口里操作 A：打开记事本，用 C 的键盘输入英文（A 输入法切英文）、中文（**A 上**切到中文输入法，在 C 上打拼音）；按 Ctrl+C/V、Ctrl+Z、Shift+方向键、Alt+Tab；鼠标拖选、右键菜单、滚轮、拖动窗口 | 字符正确；组合键作用在 A 上；操作跟手；结束后 A 上没有"卡住"的 Shift/Ctrl | 有问题的操作说明或手机录像 |
 | **T1-5b** | 系统快捷键（用 `rapport-client` 时） | 在 C 上点一下画面，然后按：Win（单按）、Win+E、Alt+Tab、Ctrl+Esc、Ctrl+Shift+Esc；再按 **Ctrl+Alt+Home**，然后再按 Win；最后点一下画面，再按 Win | Ctrl+Alt+Home 之前：这些键都作用在 A 上（A 的开始菜单、资源管理器、窗口切换、任务管理器），C 本机没有任何反应。Ctrl+Alt+Home 之后：Win 打开 **C** 的开始菜单。再点画面后：Win 又作用在 A 上。全程结束后两边都没有卡住的 Win/Ctrl/Alt。另外：点灵犀窗口的**标题栏**（或拖一下边框），再按 Win，应打开 **C** 的开始菜单（点画面以外即把键盘交给本机）；点画面后按 Win 又作用在 A 上；在操作 A 时切到别的程序再切回灵犀，按 Win 仍作用在 A 上 | 哪个键作用错了地方；Win+L、Ctrl+Alt+Del 按设计留在 C 本机（Windows 不允许程序拦截），不算失败 |
 | **T1-6** | 多显示器与缩放 | （A 有两块显示器时做）重新连接时 A 会推主显示器；在 C 上点 A 屏幕四个角和"开始"按钮 | 点击位置准确 | 有偏差时说明点了哪里、落到哪里 |
@@ -94,7 +92,7 @@ apport-agent.exe`（不带参数），C 用 `rapport-client` 连接。A 的窗�
 ## 已知限制（阶段 1）
 
 - **断线不会自动恢复**（ICE 重启、恢复令牌在阶段 2/3）：断开后用被控端窗口里的新配对码手动重连。
-- 用 `rapport-viewer` 时，Win 键、Alt+Tab 会被 C 本机先截走；`rapport-client` 用低级键盘钩子把它们发给 A（T1-5b），Ctrl+Alt+Home 把键盘还给 C。
+- `rapport-client` 用低级键盘钩子把 Win 键、Alt+Tab 发给 A（T1-5b），Ctrl+Alt+Home 把键盘还给 C。
 - Ctrl+Alt+Del、Win+L 总是作用在 C 本机（Windows 的安全按键，程序无法拦截）。
 - 分辨率按画质模式和带宽估计自动选择（1.6 策略）；升档需条件持续 10 秒，降档立即。阈值 6 / 15 Mbps 待实测校准。
 - 无剪贴板、文件传输。

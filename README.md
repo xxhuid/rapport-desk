@@ -7,14 +7,14 @@
 - **简单**：主流程只有"输入 ID → 连接"。
 - **多平台**：先做 Windows，代码从第一天起保持可移植到 macOS、Linux。界面支持多语言（首批简体中文、英文）。
 
-> 状态：**开发中，尚不可用**。当前处于阶段 1（局域网技术验证）。私有仓库，许可证待定。
+> 状态：**开发中，尚不可用**。阶段 1（局域网技术验证）收尾中，总结见 [docs/stage1-summary.md](docs/stage1-summary.md)。许可证待定。
 
 ## 当前进度
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | 0 | 设计文档、仓库骨架、三平台 CI | ✅ 完成 |
-| 1 | 局域网内能看能控（采集、编码、WebRTC、键鼠），选定 WebRTC 库 | 🚧 进行中 |
+| 1 | 局域网内能看能控（采集、编码、WebRTC、键鼠），选定 WebRTC 库 | 🚧 收尾中（待测端到端延迟） |
 | 2 | 跨网 MVP：信令、PAKE 认证、中继、无人值守 | 计划中 |
 | 3 | Windows 日常可用：系统服务、登录界面、断线恢复、剪贴板、文件、安装包 | 计划中 |
 | 4 | 多地域中继、运维后台 | 计划中 |
@@ -39,7 +39,8 @@
 
 | 路径 | 内容 |
 |---|---|
-| `crates/` | Rust 代码：`protocol`、`crypto`、`session`、`transport`、`capture`、`encoder`、`input`、`i18n`、`agent`（被控端）、`signal-server`（信令） |
+| `crates/` | Rust 代码：`protocol`、`crypto`、`session`、`transport`、`capture`、`encoder`、`decoder`、`input`、`i18n`、`agent`（被控端）、`signal-server`（信令） |
+| `apps/client/` | 桌面客户端（Tauri 2 + React） |
 | `proto/` | Protobuf 协议定义，客户端与服务端的唯一契约 |
 | `locales/` | 多语言资源（Fluent `.ftl`），Rust 和界面共用 |
 | `docs/` | 设计文档与架构决策记录（`docs/adr/`） |
@@ -77,4 +78,4 @@ CI（GitHub Actions）在 Windows、macOS、Linux 上运行以上检查。
 
 ## 许可证
 
-尚未确定，首个可发布版本前决定。在此之前本仓库为私有，未经许可不得复制或分发。
+尚未确定，首个可发布版本前决定。仓库公开可见，但在选定许可证之前，未经许可不得复制或分发。
