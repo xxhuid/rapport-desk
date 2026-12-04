@@ -359,7 +359,7 @@ TH0    = SHA-256("rapport/v1/transcript" ‖ LP(session_id) ‖ LP(ConnectReques
 TH_n   = SHA-256(TH_{n-1} ‖ LP(第 n 条认证消息的序列化字节))
 ```
 
-- "序列化字节"指**发送方发出的原始字节**，接收方用收到的原始字节计算，不能重新序列化（Protobuf 序列化不保证唯一）。因此 `PeerEnvelope.body` 中的认证消息以 `bytes` 形式嵌套（见第 12 节）。
+- "序列化字节"指**发送方发出的原始字节**，接收方用收到的原始字节计算，不能重新序列化（Protobuf 序列化不保证唯一）。因此 `PeerEnvelope.body` 中的 `ConnectRequest`、`ConnectAccept` 和认证消息都以 `bytes` 形式嵌套（见第 12 节）；信令转发时**原样转发这段字节**，不得解码后重新编码（否则不认识的新字段会被丢掉，两端算出的转录哈希不同）。
 - 进入转录的只有**密钥交换的公开值**，不含 MAC 和签名（否则会循环依赖）：
   - OPAQUE：`opaque_ke1`、`opaque_ke2` 的完整字节（KE3 本身就是确认 MAC，不进入）；
   - SPAKE2：`Spake2Msg.message`（C 的 msgA、A 的 msgB）；
@@ -739,8 +739,11 @@ message PeerEnvelope {
   string from_device_id = 2;      // 由信令覆盖填写
   string to_device_id = 3;
   oneof body {
-    ConnectRequest connect_request = 10;
-    ConnectAccept connect_accept = 12;
+    // ConnectRequest / ConnectAccept 与认证消息一样以发送方原始字节嵌套，便于计算
+    // 转录哈希（7.1）。原为嵌套消息类型；bytes 与嵌套消息的线上编码相同（wire type 2），
+    // 改动向后兼容（负责人 2026-12-04 确认）。信令可以解码读取，但必须原样转发这段字节。
+    bytes connect_request = 10;     // ConnectRequest
+    bytes connect_accept = 12;      // ConnectAccept
     ConnectReject connect_reject = 13;
     // 认证消息：以发送方原始字节嵌套，便于计算转录哈希（7.1）
     bytes opaque_ke1 = 20;
