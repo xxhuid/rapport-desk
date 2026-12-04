@@ -19,7 +19,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_HOME, VK_NUMLOCK, VK_PAUSE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VK_F24, VK_HOME, VK_NUMLOCK, VK_PAUSE,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Posted to the video window when the release shortcut was pressed; the
@@ -58,6 +61,8 @@ struct Shared {
 /// True while the video window has keyboard focus. Set by the UI thread.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
+/// Test events (injected F24) seen by the hook; see `self_test`.
+static SELF_TEST_SEEN: AtomicU32 = AtomicU32::new(0);
 /// Thread id of the running hook thread, 0 when none.
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 
@@ -124,6 +129,9 @@ pub fn set_active(active: bool) {
     tracing::debug!("keyboard capture {}", if active { "on" } else { "off" });
     ACTIVE.store(active, Ordering::SeqCst);
     let thread = HOOK_THREAD.load(Ordering::SeqCst);
+    if active && std::env::var_os("RAPPORT_KEYBOARD_SELFTEST").is_some() {
+        std::thread::spawn(self_test);
+    }
     if active && thread != 0 {
         // SAFETY: posting to our own hook thread.
         unsafe {
@@ -244,6 +252,9 @@ extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let kb = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         // Diagnostics: direction and how long Windows took to call us (it
         // skips hooks that are too slow). Never which key.
+        if kb.vkCode == u32::from(VK_F24.0) && kb.flags.0 & LLKHF_INJECTED.0 != 0 {
+            SELF_TEST_SEEN.fetch_add(1, Ordering::SeqCst);
+        }
         let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         // SAFETY: plain query.
         let delay_ms = unsafe { GetTickCount() }.wrapping_sub(kb.time);
@@ -334,6 +345,45 @@ fn handle_key(kb: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
             true
         }
     }
+}
+
+/// Diagnostic (RAPPORT_KEYBOARD_SELFTEST set): shortly after capture starts,
+/// injects F24 down/up and reports whether the hook saw both events. F24 does
+/// nothing on a normal computer.
+fn self_test() {
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let key = |up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_F24,
+                wScan: 0,
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    SELF_TEST_SEEN.store(0, Ordering::SeqCst);
+    // SAFETY: the array outlives the call and the size is that of INPUT.
+    let sent = unsafe { SendInput(&[key(false), key(true)], size_of::<INPUT>() as i32) };
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let root = SHARED
+        .lock()
+        .ok()
+        .and_then(|s| s.as_ref().map(|s| s.root))
+        .unwrap_or(0);
+    // SAFETY: plain query.
+    let fg = unsafe { GetForegroundWindow() }.0 as isize;
+    tracing::info!(
+        "keyboard self-test: injected {sent} of 2, hook saw {} of 2, foreground ours: {}",
+        SELF_TEST_SEEN.load(Ordering::SeqCst),
+        fg == root
+    );
 }
 
 #[cfg(test)]
