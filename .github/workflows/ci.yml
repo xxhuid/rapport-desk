@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Full run (all three platforms + release build) on demand, e.g. before
+  # merging a change that touches macOS code.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,7 +33,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        # Private repositories pay for runner minutes, macOS at 10x and
+        # Windows at 2x. Pull requests run Windows and Linux; pushes to main
+        # and manual runs add macOS.
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["windows-latest", "ubuntu-latest"]') || fromJSON('["windows-latest", "macos-latest", "ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -55,7 +61,9 @@ jobs:
       - run: cargo test --workspace --locked
       # Stage 1 LAN development mode lives behind a feature; lint it too.
       - run: cargo clippy -p rapport-agent -p rapport-viewer -p rapport-client --all-targets --locked --features rapport-agent/dev-lan,rapport-viewer/dev-lan,rapport-client/dev-lan -- -D warnings
+      # The LTO release build is the slowest step; main and manual runs only.
       - name: Release build of binaries
+        if: github.event_name != 'pull_request'
         run: cargo build --workspace --release --locked --bins
 
   web:

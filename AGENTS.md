@@ -21,7 +21,7 @@
 
 - 每台电脑装同一个客户端，**既能控制别人、也能被控制**。
 - 平台相关代码只允许出现在 `capture`、`encoder`、`decoder`、`input`、`agent`、`viewer`（服务宿主部分）和 `apps/client` 的平台适配层，用 trait + `#[cfg(target_os = ...)]` 隔离。其他 crate 必须能在三个平台上编译。
-- CI 从第一天起在 Windows / macOS / Linux 三平台构建（未实现的平台模块返回 `Unsupported` 错误即可，但必须能编译）。
+- CI 从第一天起在 Windows / macOS / Linux 三平台构建（未实现的平台模块返回 `Unsupported` 错误即可，但必须能编译）。为节省私有仓库的 Actions 分钟数（macOS 按 10 倍计），PR 上只跑 Windows 和 Linux，合并进 `main` 后和手动触发时跑三平台加 release 构建；改动涉及 macOS 代码时，合并前先手动触发一次完整 CI。`main` 上的 macOS 失败须立即修复。
 
 ## 3. 技术栈
 
@@ -123,7 +123,7 @@ rapport-desk/
 
 - 每个 crate 都要有单元测试；协议编解码、PAKE、签名、令牌必须有测试，包括**错误路径**（篡改、重放、过期、超长消息）。
 - 平台相关模块无法在 CI 中测试的部分，在 PR 中写出**真机测试步骤、预期结果、要收集的日志**，由负责人执行。
-- CI 必须全绿：`fmt`、`clippy`、`test`（三平台）、`cargo audit`、`cargo deny`、`npm audit`。
+- CI 必须全绿：`fmt`、`clippy`、`test`（PR 上 Windows + Linux，`main` 上三平台）、`cargo audit`、`cargo deny`、`npm audit`。
 - 提交 `Cargo.lock` 和 `package-lock.json`。
 
 ## 8. Git 与提交
