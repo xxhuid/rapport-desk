@@ -27,8 +27,8 @@ pub enum CryptoError {
     WeakSharedSecret,
     #[error("key confirmation failed")]
     BadConfirmation,
-    #[error("sealed message sequence {seq} is not above the last accepted {last}")]
-    Replay { seq: u64, last: u64 },
+    #[error("sealed message sequence {actual}, expected {expected}")]
+    UnexpectedSeq { expected: u64, actual: u64 },
     #[error("sealed message failed to decrypt")]
     DecryptFailed,
     #[error("sealed channel was closed after a failure")]

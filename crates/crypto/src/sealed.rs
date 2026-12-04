@@ -6,10 +6,11 @@
 //! ciphertext = ChaCha20-Poly1305(k_dir, nonce, aad, SealedPayload bytes)
 //! ```
 //!
-//! Each direction has its own key and its own `seq`, starting at 0 and
-//! strictly increasing. A receiver drops any `seq` not above the highest it has
-//! accepted. After any failure the opener refuses all further messages: the
-//! caller must end the session (`SEALED_DECRYPT_FAILED`).
+//! Each direction has its own key and its own `seq`, starting at 0 and going up
+//! by exactly one per message. Signaling is reliable and ordered, so any other
+//! `seq` (replay, reordering, or a message dropped in between) means tampering.
+//! After any failure the opener refuses all further messages: the caller must
+//! end the session (`SEALED_DECRYPT_FAILED`).
 
 use std::fmt;
 
@@ -137,7 +138,7 @@ pub struct Opener {
     key: Zeroizing<[u8; KEY_LEN]>,
     session_id: SessionId,
     dir: Direction,
-    last_seq: Option<u64>,
+    next_seq: u64,
     poisoned: bool,
 }
 
@@ -151,7 +152,7 @@ impl Opener {
             key,
             session_id,
             dir,
-            last_seq: None,
+            next_seq: 0,
             poisoned: false,
         }
     }
@@ -164,17 +165,20 @@ impl Opener {
         }
         let result = self.try_open(seq, ciphertext);
         match &result {
-            Ok(_) => self.last_seq = Some(seq),
+            // `seq == next_seq < u64::MAX` here, so this cannot overflow.
+            Ok(_) => self.next_seq = seq + 1,
             Err(_) => self.poisoned = true,
         }
         result
     }
 
     fn try_open(&self, seq: u64, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        if let Some(last) = self.last_seq
-            && seq <= last
-        {
-            return Err(CryptoError::Replay { seq, last });
+        // The sealer never uses u64::MAX, so it is never a valid sequence.
+        if seq != self.next_seq || seq == u64::MAX {
+            return Err(CryptoError::UnexpectedSeq {
+                expected: self.next_seq,
+                actual: seq,
+            });
         }
         if ciphertext.len() > MAX_PLAINTEXT_LEN + TAG_LEN {
             return Err(CryptoError::TooLong {
@@ -201,7 +205,7 @@ impl fmt::Debug for Opener {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Opener")
             .field("dir", &self.dir)
-            .field("last_seq", &self.last_seq)
+            .field("next_seq", &self.next_seq)
             .field("poisoned", &self.poisoned)
             .finish_non_exhaustive()
     }
@@ -250,7 +254,10 @@ mod tests {
         a_open.open(m1.seq, &m1.ciphertext)?;
         assert_eq!(
             a_open.open(m1.seq, &m1.ciphertext),
-            Err(CryptoError::Replay { seq: 1, last: 1 })
+            Err(CryptoError::UnexpectedSeq {
+                expected: 2,
+                actual: 1
+            })
         );
         let m2 = c_seal.seal(b"two")?;
         assert_eq!(
@@ -263,23 +270,56 @@ mod tests {
     #[test]
     fn reordering_is_rejected() -> Result<()> {
         let ((mut c_seal, _), (_, mut a_open)) = pair(1);
-        let m0 = c_seal.seal(b"zero")?;
+        let _m0 = c_seal.seal(b"zero")?;
         let m1 = c_seal.seal(b"one")?;
-        a_open.open(m1.seq, &m1.ciphertext)?;
         assert_eq!(
-            a_open.open(m0.seq, &m0.ciphertext),
-            Err(CryptoError::Replay { seq: 0, last: 1 })
+            a_open.open(m1.seq, &m1.ciphertext),
+            Err(CryptoError::UnexpectedSeq {
+                expected: 0,
+                actual: 1
+            })
         );
         Ok(())
     }
 
     #[test]
-    fn gaps_are_allowed() -> Result<()> {
+    fn dropped_message_is_detected() -> Result<()> {
+        // A compromised relay drops the first message.
         let ((mut c_seal, _), (_, mut a_open)) = pair(1);
         let _dropped = c_seal.seal(b"zero")?;
         let m1 = c_seal.seal(b"one")?;
-        assert_eq!(a_open.open(m1.seq, &m1.ciphertext)?.as_slice(), b"one");
+        assert_eq!(
+            a_open.open(m1.seq, &m1.ciphertext),
+            Err(CryptoError::UnexpectedSeq {
+                expected: 0,
+                actual: 1
+            })
+        );
+
+        // ... or one in the middle.
+        let ((mut c_seal, _), (_, mut a_open)) = pair(1);
+        let m0 = c_seal.seal(b"zero")?;
+        let _dropped = c_seal.seal(b"one")?;
+        let m2 = c_seal.seal(b"two")?;
+        a_open.open(m0.seq, &m0.ciphertext)?;
+        assert_eq!(
+            a_open.open(m2.seq, &m2.ciphertext),
+            Err(CryptoError::UnexpectedSeq {
+                expected: 1,
+                actual: 2
+            })
+        );
         Ok(())
+    }
+
+    #[test]
+    fn max_sequence_is_never_accepted() {
+        let (_, (_, mut a_open)) = pair(1);
+        a_open.next_seq = u64::MAX;
+        assert!(matches!(
+            a_open.open(u64::MAX, &[0u8; TAG_LEN]),
+            Err(CryptoError::UnexpectedSeq { .. })
+        ));
     }
 
     #[test]
@@ -299,8 +339,9 @@ mod tests {
             assert_eq!(a_open.open(m.seq, bad), Err(CryptoError::DecryptFailed));
         }
 
-        // Same bytes under another sequence number (AAD and nonce bind seq).
+        // Same bytes presented as the next sequence number (AAD and nonce bind seq).
         let (_, (_, mut a_open)) = pair(1);
+        a_open.open(m.seq, &m.ciphertext)?;
         assert_eq!(
             a_open.open(1, &m.ciphertext),
             Err(CryptoError::DecryptFailed)
