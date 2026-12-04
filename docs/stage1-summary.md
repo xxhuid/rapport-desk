@@ -83,4 +83,4 @@
 
 - `dev-lan` 按计划保留到阶段 2 结束。
 - `spikes/`（`webrtc-eval`、`decode-eval`）保留：ADR 0001/0002 的数据出自这里，删除后无法复现。
-- `rapport-viewer`：阶段 1 开发用控制端，已被 `apps/client` 取代；是否删除见负责人决定。
+- `rapport-viewer`（阶段 1 开发用控制端，原生窗口）已删除：`apps/client` 完全取代了它（负责人 2026-12-04 决定）。

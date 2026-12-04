@@ -54,7 +54,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       # Stage 1 LAN development mode lives behind a feature; lint it too.
-      - run: cargo clippy -p rapport-agent -p rapport-viewer -p rapport-client --all-targets --locked --features rapport-agent/dev-lan,rapport-viewer/dev-lan,rapport-client/dev-lan -- -D warnings
+      - run: cargo clippy -p rapport-agent -p rapport-client --all-targets --locked --features rapport-agent/dev-lan,rapport-client/dev-lan -- -D warnings
       - name: Release build of binaries
         run: cargo build --workspace --release --locked --bins
 

@@ -39,7 +39,7 @@
 
 | 路径 | 内容 |
 |---|---|
-| `crates/` | Rust 代码：`protocol`、`crypto`、`session`、`transport`、`capture`、`encoder`、`decoder`、`input`、`i18n`、`agent`（被控端）、`viewer`（阶段 1 开发用控制端）、`signal-server`（信令） |
+| `crates/` | Rust 代码：`protocol`、`crypto`、`session`、`transport`、`capture`、`encoder`、`decoder`、`input`、`i18n`、`agent`（被控端）、`signal-server`（信令） |
 | `apps/client/` | 桌面客户端（Tauri 2 + React） |
 | `proto/` | Protobuf 协议定义，客户端与服务端的唯一契约 |
 | `locales/` | 多语言资源（Fluent `.ftl`），Rust 和界面共用 |
