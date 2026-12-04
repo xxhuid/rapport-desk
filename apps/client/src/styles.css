@@ -204,3 +204,12 @@ button:disabled {
 .toolbar .hint {
   color: #f0d78c;
 }
+
+/* Full-width second line of the toolbar, so it stays above the video. */
+.toolbar .notice {
+  flex-basis: 100%;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: #5a4a1a;
+  color: #f7e7b4;
+}

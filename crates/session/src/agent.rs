@@ -50,6 +50,10 @@ pub enum InputCommand {
 }
 
 const NOTICE_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the secure-desktop notice is repeated while it lasts. The
+/// controller hides its banner once video resumes, so a repeat also
+/// restores a banner that a late frame cleared too early.
+pub const SECURE_DESKTOP_NOTICE_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct AgentSession {
     displays: Vec<DisplayInfo>,
@@ -61,6 +65,7 @@ pub struct AgentSession {
     pinger: Pinger,
     shapes: ShapeSender,
     last_notice: Option<Instant>,
+    last_secure_desktop: Option<Instant>,
 }
 
 impl AgentSession {
@@ -82,6 +87,7 @@ impl AgentSession {
             pinger: Pinger::new(now),
             shapes: ShapeSender::default(),
             last_notice: None,
+            last_secure_desktop: None,
         }
     }
 
@@ -281,6 +287,36 @@ impl AgentSession {
                 body: Some(cursor_message::Body::Position(pos)),
             },
         )
+    }
+
+    /// The screen cannot be captured because Windows shows the secure
+    /// desktop (UAC prompt, lock screen, sign-in). Call it on every failed
+    /// capture; returns a notice at most every
+    /// `SECURE_DESKTOP_NOTICE_INTERVAL`, and only once the session started.
+    pub fn secure_desktop(&mut self, now: Instant) -> Option<Outgoing> {
+        if !self.started
+            || self
+                .last_secure_desktop
+                .is_some_and(|t| now.saturating_duration_since(t) < SECURE_DESKTOP_NOTICE_INTERVAL)
+        {
+            return None;
+        }
+        self.last_secure_desktop = Some(now);
+        Some(Outgoing::new(
+            Channel::Control,
+            &ControlMessage {
+                body: Some(control_message::Body::Notice(Notice {
+                    level: NoticeLevel::NoticeWarning as i32,
+                    kind: NoticeKind::PeerSecureDesktop as i32,
+                    args: Default::default(),
+                })),
+            },
+        ))
+    }
+
+    /// Capturing works again: the next secure desktop is announced at once.
+    pub fn desktop_available(&mut self) {
+        self.last_secure_desktop = None;
     }
 
     fn deny(&mut self, now: Instant) -> Option<AgentAction> {

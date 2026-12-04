@@ -33,6 +33,11 @@ pub enum ToNet {
     Hangup,
 }
 
+/// UI event: `true` while the agent shows the secure desktop (UAC prompt,
+/// lock screen), which it cannot capture or control; `false` when video
+/// resumes.
+pub const SECURE_DESKTOP_EVENT: &str = "secure-desktop";
+
 /// Network task -> render thread.
 pub enum ToRender {
     Video(Vec<u8>),
@@ -198,6 +203,9 @@ async fn net_loop(
     let mut session =
         ControllerSession::new(Instant::now(), vec![Permission::View, Permission::Input], 0);
     let mut active_display = 1u32;
+    // The agent shows the secure desktop (UAC, lock screen) and sends no
+    // video; the UI shows a banner until video resumes.
+    let mut secure_desktop = false;
     let mut sent_shapes: HashSet<u32> = HashSet::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut last_rtt = Instant::now();
@@ -231,7 +239,16 @@ async fn net_loop(
                                 }
                                 ControllerEvent::Notice { kind } => {
                                     let name = NoticeKind::try_from(kind).map_or("unknown".into(), |k| k.as_str_name().to_owned());
-                                    tracing::info!("notice from agent: {name}");
+                                    // Repeated every 2 s while it lasts.
+                                    if kind == NoticeKind::PeerSecureDesktop as i32 {
+                                        if !secure_desktop {
+                                            tracing::info!("notice from agent: {name}");
+                                            secure_desktop = true;
+                                            let _ = app.emit(SECURE_DESKTOP_EVENT, true);
+                                        }
+                                    } else {
+                                        tracing::info!("notice from agent: {name}");
+                                    }
                                 }
                                 ControllerEvent::Hangup { reason } => {
                                     let name = ErrorCode::try_from(reason).map_or("unknown".into(), |c| c.as_str_name().to_owned());
@@ -261,6 +278,14 @@ async fn net_loop(
                         }
                     }
                     Event::VideoFrame { data, .. } => {
+                        if secure_desktop {
+                            // Video only flows again once the agent can
+                            // capture; a stray late frame hides the banner
+                            // until the next notice at most 2 s later.
+                            tracing::info!("video resumed after the secure desktop");
+                            secure_desktop = false;
+                            let _ = app.emit(SECURE_DESKTOP_EVENT, false);
+                        }
                         let _ = to_render.send(ToRender::Video(data));
                     }
                     Event::VideoLoss => {

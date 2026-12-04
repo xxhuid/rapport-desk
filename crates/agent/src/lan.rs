@@ -124,6 +124,11 @@ enum CaptureOut {
         y: u32,
         visible: bool,
     },
+    /// The secure desktop (UAC, lock screen) cannot be captured; sent on
+    /// every failed attempt, the session rate-limits the notice.
+    DesktopUnavailable,
+    /// Capturing works again after `DesktopUnavailable`.
+    DesktopAvailable,
 }
 
 enum InputJob {
@@ -323,6 +328,12 @@ async fn session_loop(
                     let o = session.cursor_position(display_id, x, y, visible);
                     let _ = peer.send(o.channel, &o.data).await;
                 }
+                Some(CaptureOut::DesktopUnavailable) => {
+                    if let Some(o) = session.secure_desktop(Instant::now()) {
+                        let _ = peer.send(o.channel, &o.data).await;
+                    }
+                }
+                Some(CaptureOut::DesktopAvailable) => session.desktop_available(),
                 None => return Ok(()),
             },
             _ = tick.tick() => {
@@ -483,6 +494,9 @@ fn spawn_capture(
 
 fn capture_loop(shared: &Shared, fps: u32, tx: &mpsc::UnboundedSender<CaptureOut>) -> Res<()> {
     let frame_dur = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+    // Windows shows the secure desktop (UAC, lock screen), which a process
+    // in the user session cannot capture (stage 3 service).
+    let mut secure_desktop = false;
     'display: while !shared.stop.load(Ordering::Relaxed) {
         let display_id = shared.display_id.load(Ordering::Relaxed);
         let max_height = shared.max_height.load(Ordering::Relaxed);
@@ -533,8 +547,21 @@ fn capture_loop(shared: &Shared, fps: u32, tx: &mpsc::UnboundedSender<CaptureOut
                 continue 'display; // new display or resolution: rebuild
             }
             let c = match cap.capture(Duration::from_millis(10)) {
-                Ok(c) => c,
+                Ok(c) => {
+                    if secure_desktop {
+                        secure_desktop = false;
+                        tracing::info!("back on the normal desktop");
+                        let _ = tx.send(CaptureOut::DesktopAvailable);
+                        shared.force_keyframe.store(true, Ordering::Relaxed);
+                    }
+                    c
+                }
                 Err(CaptureError::DesktopUnavailable) => {
+                    if !secure_desktop {
+                        secure_desktop = true;
+                        tracing::info!("secure desktop shown (UAC or lock screen): not capturable");
+                    }
+                    let _ = tx.send(CaptureOut::DesktopUnavailable);
                     std::thread::sleep(Duration::from_millis(200));
                     continue;
                 }
