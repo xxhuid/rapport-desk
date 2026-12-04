@@ -10,6 +10,8 @@ export type EndReason =
   | "connection-lost"
   | "security"
   | "pairing-failed"
+  | "wrong-pairing-code"
+  | "agent-unreachable"
   | "unsupported-build"
   | "unsupported-platform"
   | "already-connected"

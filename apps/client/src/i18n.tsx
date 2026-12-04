@@ -27,7 +27,9 @@ export const SUPPORTED_LOCALES = [...resources.keys()].sort();
 const STORAGE_KEY = "rapport.locale";
 
 function bundle(locale: string): FluentBundle {
-  const b = new FluentBundle(locale);
+  // No Unicode isolation marks around arguments: they show up as stray
+  // characters, and no right-to-left language is supported yet.
+  const b = new FluentBundle(locale, { useIsolating: false });
   for (const r of resources.get(locale) ?? []) b.addResource(r);
   return b;
 }

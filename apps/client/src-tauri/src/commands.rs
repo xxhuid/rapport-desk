@@ -16,6 +16,8 @@ pub enum Reason {
     ConnectionLost,
     Security,
     PairingFailed,
+    WrongPairingCode,
+    AgentUnreachable,
     // Only constructed by builds without the dev-lan session code.
     #[cfg_attr(all(windows, feature = "dev-lan"), allow(dead_code))]
     UnsupportedBuild,
@@ -164,12 +166,14 @@ pub fn internal(e: impl std::fmt::Display) -> Failure {
 mod tests {
     use super::*;
 
-    const ALL: [Reason; 9] = [
+    const ALL: [Reason; 11] = [
         Reason::Hangup,
         Reason::SessionLost,
         Reason::ConnectionLost,
         Reason::Security,
         Reason::PairingFailed,
+        Reason::WrongPairingCode,
+        Reason::AgentUnreachable,
         Reason::UnsupportedBuild,
         Reason::UnsupportedPlatform,
         Reason::AlreadyConnected,
