@@ -64,6 +64,47 @@ mod tests {
     }
 
     #[test]
+    fn connect_request_travels_as_original_bytes() {
+        // A newer sender may add fields this build does not know. Simulate one
+        // by appending field 99 (varint 1) to the serialized ConnectRequest.
+        let mut raw = ConnectRequest {
+            target_device_id: "12345678903".into(),
+            controller_pk: vec![2; 32],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        raw.extend_from_slice(&[0x98, 0x06, 0x01]);
+
+        let env = PeerEnvelope {
+            session_id: vec![1; 16],
+            to_device_id: "12345678903".into(),
+            body: Some(peer_envelope::Body::ConnectRequest(raw.clone())),
+            ..Default::default()
+        };
+        let wire = env.encode_to_vec();
+
+        // Relaying the envelope keeps the inner bytes exactly (transcript, §7.1).
+        let back = PeerEnvelope::decode(wire.as_slice()).expect("decodes");
+        assert_eq!(
+            back.body,
+            Some(peer_envelope::Body::ConnectRequest(raw.clone()))
+        );
+
+        // The bytes still decode as a ConnectRequest.
+        let req = ConnectRequest::decode(raw.as_slice()).expect("decodes");
+        assert_eq!(req.target_device_id, "12345678903");
+
+        // Wire-compatible with the former nested-message field: field 10,
+        // wire type 2, length, message bytes.
+        let mut nested = vec![0x0a, 16];
+        nested.extend_from_slice(&[1; 16]);
+        nested.extend_from_slice(&[0x52, raw.len() as u8]);
+        nested.extend_from_slice(&raw);
+        let old = PeerEnvelope::decode(nested.as_slice()).expect("decodes");
+        assert_eq!(old.body, Some(peer_envelope::Body::ConnectRequest(raw)));
+    }
+
+    #[test]
     fn input_message_round_trip() {
         let msg = InputMessage {
             body: Some(input_message::Body::Key(KeyEvent {

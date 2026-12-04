@@ -12,8 +12,11 @@ message PeerEnvelope {
   string from_device_id = 2;      // 由信令覆盖填写
   string to_device_id = 3;
   oneof body {
-    ConnectRequest connect_request = 10;
-    ConnectAccept connect_accept = 12;
+    // ConnectRequest / ConnectAccept 与认证消息一样以发送方原始字节嵌套，便于计算
+    // 转录哈希（7.1）。原为嵌套消息类型；bytes 与嵌套消息的线上编码相同（wire type 2），
+    // 改动向后兼容（负责人 2026-12-04 确认）。信令可以解码读取，但必须原样转发这段字节。
+    bytes connect_request = 10;     // ConnectRequest
+    bytes connect_accept = 12;      // ConnectAccept
     ConnectReject connect_reject = 13;
     // 认证消息：以发送方原始字节嵌套，便于计算转录哈希（7.1）
     bytes opaque_ke1 = 20;
