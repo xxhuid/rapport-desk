@@ -5,6 +5,7 @@ import {
   disconnect,
   focusVideo,
   onEnded,
+  onSecureDesktop,
   onStats,
   setOverlay,
   setQuality,
@@ -30,11 +31,13 @@ export function SessionView({ host, viewOnly, onEnded: ended, onClosed }: Props)
   const [fullscreen, setFullscreen] = useState(false);
   const [showHint, setShowHint] = useState(!viewOnly);
   const [quality, setQualityMode] = useState<QualityMode>("auto");
+  const [secureDesktop, setSecureDesktop] = useState(false);
   const closing = useRef(false);
 
   useEffect(() => {
     const subs = [
       onStats(setStats),
+      onSecureDesktop(setSecureDesktop),
       onEnded((f) => {
         if (!closing.current) ended(f);
       }),
@@ -163,6 +166,11 @@ export function SessionView({ host, viewOnly, onEnded: ended, onClosed }: Props)
             <span />
           </Localized>
         </button>
+        {secureDesktop && (
+          <Localized id="notice-secure-desktop">
+            <div className="notice" role="status" />
+          </Localized>
+        )}
       </div>
     </div>
   );

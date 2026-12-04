@@ -185,6 +185,34 @@ fn input_without_permission_is_dropped_with_a_rate_limited_notice() {
 }
 
 #[test]
+fn secure_desktop_notice_is_repeated_slowly_and_reset_when_capture_resumes() {
+    let t0 = Instant::now();
+    // Before the handshake there is no session to tell.
+    assert!(
+        agent(t0, vec![Permission::View])
+            .secure_desktop(t0)
+            .is_none()
+    );
+
+    let (mut c, mut a, _) = handshake(t0, vec![Permission::View]);
+    let first = a.secure_desktop(t0).expect("first failure is announced");
+    let ev = to_controller(&mut c, t0, &[AgentAction::Send(first)]);
+    assert_eq!(
+        ev,
+        vec![ControllerEvent::Notice {
+            kind: NoticeKind::PeerSecureDesktop as i32
+        }]
+    );
+    // Capture is retried every 200 ms; only every 2 s becomes a message.
+    assert!(a.secure_desktop(t0 + Duration::from_millis(200)).is_none());
+    assert!(a.secure_desktop(t0 + Duration::from_millis(1900)).is_none());
+    assert!(a.secure_desktop(t0 + Duration::from_secs(2)).is_some());
+    // Back to the normal desktop, then UAC again: announced at once.
+    a.desktop_available();
+    assert!(a.secure_desktop(t0 + Duration::from_millis(2100)).is_some());
+}
+
+#[test]
 fn heartbeat_timeout_releases_keys_once() {
     let t0 = Instant::now();
     let (_, mut a, _) = handshake(t0, vec![Permission::Input]);

@@ -30,6 +30,7 @@ stats-summary = { $width } × { $height } · { $fps } fps · { $rtt ->
         [hw] hardware decoding
        *[sw] software decoding
     }
+notice-secure-desktop = The remote computer is showing a UAC prompt or the sign-in screen, which cannot be viewed or controlled remotely yet. Someone at that computer has to handle it; the picture comes back on its own afterwards.
 stats-waiting = Waiting for video…
 
 connect-failed-title = Could not connect

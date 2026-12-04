@@ -30,6 +30,7 @@ stats-summary = { $width } × { $height } · { $fps } 帧/秒 · { $rtt ->
         [hw] 硬件解码
        *[sw] 软件解码
     }
+notice-secure-desktop = 被控端正在显示 UAC 提示或登录界面，暂时无法远程查看或操作，请在被控端本机处理。处理完画面会自动恢复。
 stats-waiting = 正在等待画面…
 
 connect-failed-title = 无法连接

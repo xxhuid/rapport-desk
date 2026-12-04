@@ -69,6 +69,12 @@ export function onStats(f: (s: Stats) => void): Promise<UnlistenFn> {
   return listen<Stats>("stats", (e) => f(e.payload));
 }
 
+/** True while the remote computer shows a UAC prompt or the lock screen,
+ * which cannot be seen or controlled remotely yet; false when video resumes. */
+export function onSecureDesktop(f: (active: boolean) => void): Promise<UnlistenFn> {
+  return listen<boolean>("secure-desktop", (e) => f(e.payload));
+}
+
 export function onEnded(f: (failure: Failure) => void): Promise<UnlistenFn> {
   return listen<Failure>("session-ended", (e) => f(e.payload));
 }
