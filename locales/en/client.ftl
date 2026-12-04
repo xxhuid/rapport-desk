@@ -16,6 +16,12 @@ toolbar-exit-fullscreen = Exit full screen
 toolbar-stats = Statistics
 toolbar-view-only = View only
 toolbar-keyboard-hint = Ctrl+Alt+Home gives the keyboard back to this computer
+toolbar-quality = { $mode ->
+        [clarity] Quality: clarity
+        [smooth] Quality: smooth
+       *[auto] Quality: auto
+    }
+    .title = Click to switch: auto → clarity → smooth
 
 stats-summary = { $width } × { $height } · { $fps } fps · { $rtt ->
         [none] RTT –

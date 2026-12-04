@@ -2,7 +2,7 @@
 
 use rapport_input::{MouseButton, MouseEvent};
 use rapport_protocol::Channel;
-use rapport_protocol::v1::{DisplayInfo, NoticeKind, Permission};
+use rapport_protocol::v1::{DisplayInfo, NoticeKind, Permission, QualityMode, QualitySettings};
 use rapport_session::agent::InputCommand;
 use rapport_session::{
     AgentAction, AgentSession, ControllerEvent, ControllerSession, HEARTBEAT_TIMEOUT, Outgoing,
@@ -288,6 +288,21 @@ fn select_display_only_accepts_known_displays() {
         a.on_control(t0, &c.select_display(9).data)
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn quality_mode_reaches_the_agent() {
+    let t0 = Instant::now();
+    let (c, mut a, _) = handshake(t0, vec![Permission::View]);
+    assert_eq!(
+        a.on_control(t0, &c.quality(QualityMode::QualityClarity).data)
+            .unwrap(),
+        vec![AgentAction::Quality(QualitySettings {
+            mode: QualityMode::QualityClarity as i32,
+            max_fps: 0,
+            max_bitrate_kbps: 0,
+        })]
     );
 }
 

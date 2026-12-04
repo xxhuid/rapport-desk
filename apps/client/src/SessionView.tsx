@@ -7,7 +7,9 @@ import {
   onEnded,
   onStats,
   setOverlay,
+  setQuality,
   type Failure,
+  type QualityMode,
   type Stats,
 } from "./api";
 
@@ -27,6 +29,7 @@ export function SessionView({ host, viewOnly, onEnded: ended, onClosed }: Props)
   const [showStats, setShowStats] = useState(true);
   const [fullscreen, setFullscreen] = useState(false);
   const [showHint, setShowHint] = useState(!viewOnly);
+  const [quality, setQualityMode] = useState<QualityMode>("auto");
   const closing = useRef(false);
 
   useEffect(() => {
@@ -88,6 +91,18 @@ export function SessionView({ host, viewOnly, onEnded: ended, onClosed }: Props)
     void focusVideo();
   };
 
+  const cycleQuality = () => {
+    const next: Record<QualityMode, QualityMode> = {
+      auto: "clarity",
+      clarity: "smooth",
+      smooth: "auto",
+    };
+    const mode = next[quality];
+    setQualityMode(mode);
+    void setQuality(mode);
+    void focusVideo();
+  };
+
   const hangUp = async () => {
     closing.current = true;
     const w = getCurrentWindow();
@@ -141,6 +156,9 @@ export function SessionView({ host, viewOnly, onEnded: ended, onClosed }: Props)
             <span />
           </Localized>
         </button>
+        <Localized id="toolbar-quality" vars={{ mode: quality }} attrs={{ title: true }}>
+          <button onClick={cycleQuality} />
+        </Localized>
         <button onClick={() => void toggleFullscreen()}>
           <Localized id={fullscreen ? "toolbar-exit-fullscreen" : "toolbar-fullscreen"}>
             <span />

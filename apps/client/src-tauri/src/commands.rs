@@ -134,6 +134,28 @@ pub fn focus_video(app: tauri::AppHandle) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Picture quality mode for the running session (`docs/milestones.md` 1.6):
+/// "auto", "clarity" or "smooth".
+#[tauri::command]
+pub fn set_quality(state: tauri::State<'_, Client>, mode: String) -> Result<(), Failure> {
+    #[cfg(all(windows, feature = "dev-lan"))]
+    {
+        use rapport_protocol::v1::QualityMode;
+        let mode = match mode.as_str() {
+            "auto" => QualityMode::QualityAuto,
+            "clarity" => QualityMode::QualityClarity,
+            "smooth" => QualityMode::QualitySmooth,
+            _ => return Err(Failure::with(Reason::Internal, "unknown quality mode")),
+        };
+        if let Some(a) = state.active.lock().map_err(internal)?.as_ref() {
+            a.send(crate::session::ToNet::Quality(mode));
+        }
+    }
+    #[cfg(not(all(windows, feature = "dev-lan")))]
+    let _ = (state, mode);
+    Ok(())
+}
+
 pub fn internal(e: impl std::fmt::Display) -> Failure {
     Failure::with(Reason::Internal, e)
 }

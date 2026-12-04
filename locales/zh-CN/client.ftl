@@ -16,6 +16,12 @@ toolbar-exit-fullscreen = 退出全屏
 toolbar-stats = 统计
 toolbar-view-only = 仅查看
 toolbar-keyboard-hint = 按 Ctrl+Alt+Home 把键盘还给本机
+toolbar-quality = { $mode ->
+        [clarity] 画质：清晰优先
+        [smooth] 画质：流畅优先
+       *[auto] 画质：自动
+    }
+    .title = 点击切换：自动 → 清晰优先 → 流畅优先
 
 stats-summary = { $width } × { $height } · { $fps } 帧/秒 · { $rtt ->
         [none] 往返 –

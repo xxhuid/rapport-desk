@@ -159,6 +159,25 @@ async fn controller_and_agent_talk_over_loopback() {
         received += 1;
     }
 
+    // A keyframe far larger than 64 RTP packets (webrtc-rs's SampleBuilder
+    // used to drop such frames silently) arrives whole.
+    let mut big = vec![0, 0, 0, 1, 0x65];
+    big.extend((0..150_000u32).map(|n| (n % 251) as u8 | 1));
+    agent
+        .send_video(&big, Duration::from_millis(16))
+        .await
+        .unwrap();
+    let e = wait_for(
+        &mut crx,
+        &mut cseen,
+        |e| matches!(e, Event::VideoFrame { data, .. } if data.len() > 100_000),
+    )
+    .await;
+    let Event::VideoFrame { data, .. } = e else {
+        unreachable!()
+    };
+    assert_eq!(nal_body(&data), nal_body(&big));
+
     // The estimate exists and is within the configured range.
     let bwe = agent.bandwidth_estimate_bps();
     assert!((300_000..=20_000_000).contains(&bwe), "estimate {bwe}");
