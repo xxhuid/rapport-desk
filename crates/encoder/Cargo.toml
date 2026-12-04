@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-rapport-capture = { version = "0.1.0", path = "../capture" }
+rapport-capture = { version = "0.2.0", path = "../capture" }
 thiserror = "2.0.21"
 
 [target."cfg(windows)".dependencies]

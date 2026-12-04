@@ -23,15 +23,15 @@ dev-lan = [
 ]
 
 [dependencies]
-rapport-encoder = { version = "0.1.0", path = "../encoder", optional = true }
-rapport-input = { version = "0.1.0", path = "../input", optional = true }
-rapport-protocol = { version = "0.1.0", path = "../protocol" }
-rapport-session = { version = "0.1.0", path = "../session", optional = true }
-rapport-transport = { version = "0.1.0", path = "../transport", optional = true }
+rapport-encoder = { version = "0.2.0", path = "../encoder", optional = true }
+rapport-input = { version = "0.2.0", path = "../input", optional = true }
+rapport-protocol = { version = "0.2.0", path = "../protocol" }
+rapport-session = { version = "0.2.0", path = "../session", optional = true }
+rapport-transport = { version = "0.2.0", path = "../transport", optional = true }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"], optional = true }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [target."cfg(windows)".dependencies]
-rapport-capture = { version = "0.1.0", path = "../capture" }
+rapport-capture = { version = "0.2.0", path = "../capture" }
 windows-sys = { version = "0.101", features = ["Win32_Media", "Win32_System_Threading"] }
