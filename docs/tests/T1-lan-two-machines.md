@@ -24,10 +24,22 @@ C 上可以改用正式界面代替 `rapport-viewer`，测试内容相同，另�
 ```powershell
 cd apps\client
 npm ci
-npm run tauri build -- --features dev-lan --no-bundle
+npm run build:lan
 ```
 
-生成 `target\release\rapport-client.exe`，拷到 C 直接运行（Windows 自带 WebView2，无需安装其他东西）。在连接页填 A 的 IP 和配对码，点"连接"。开发机上也可以直接 `npm run tauri dev -- --features dev-lan` 运行。
+生成 `target\release\rapport-client.exe`，拷到 C 直接运行（Windows 自带 WebView2，无需安装其他东西）。在连接页填 A 的 IP 和配对码，点"连接"。开发机上也可以直接 `npm run dev:lan` 运行。（不要写成 `npm run tauri dev -- --features dev-lan`：Windows PowerShell 会吞掉 `--`，编出来的客户端不含 dev-lan，连接时提示"当前版本无法连接"。）
+
+### 只有一台电脑时：先检查键盘钩子
+
+不需要第二台电脑，约 3 分钟。被控端加 `--no-input` 只给查看权限，所以自己连自己不会形成键鼠回环：
+
+1. 运行 `.\rapport-agent.exe --no-input`（窗口显示 `input disabled (--no-input)`）。
+2. 运行 `rapport-client`，地址填 `127.0.0.1`、填配对码，**不要**勾"仅查看"，连接。
+3. 点一下画面，按 Win：**本机开始菜单不应弹出**（键被发给了"对方"，对方拒绝执行）。再试 Alt+Tab：本机不应切换窗口。
+4. 按 Ctrl+Alt+Home，再按 Win：本机开始菜单**应该**弹出。
+5. 点"断开"。之后本机 Win、Alt、Ctrl 都应正常，没有卡住。
+
+任何一步不符合，记下是哪一步。
 
 ## 连接
 
@@ -46,6 +58,7 @@ npm run tauri build -- --features dev-lan --no-bundle
 |---|---|---|---|---|
 | **T1-4** | 端到端延迟 | A 上用浏览器打开 `latency-clock\index.html`，按 F11 全屏；C 上把 viewer 窗口最大化。**把两台电脑的屏幕摆在一起，用手机同时拍进同一张照片**，拍 5 张 | 每张照片里两个数字之差（A 的数 − C 的数）平均 **< 100 ms** | 5 张照片（或读出的 5 个差值）；C 窗口标题截图 |
 | **T1-5** | 键鼠操作 | 在 C 的窗口里操作 A：打开记事本，用 C 的键盘输入英文（A 输入法切英文）、中文（**A 上**切到中文输入法，在 C 上打拼音）；按 Ctrl+C/V、Ctrl+Z、Shift+方向键、Alt+Tab；鼠标拖选、右键菜单、滚轮、拖动窗口 | 字符正确；组合键作用在 A 上；操作跟手；结束后 A 上没有"卡住"的 Shift/Ctrl | 有问题的操作说明或手机录像 |
+| **T1-5b** | 系统快捷键（用 `rapport-client` 时） | 在 C 上点一下画面，然后按：Win（单按）、Win+E、Alt+Tab、Ctrl+Esc、Ctrl+Shift+Esc；再按 **Ctrl+Alt+Home**，然后再按 Win；最后点一下画面，再按 Win | Ctrl+Alt+Home 之前：这些键都作用在 A 上（A 的开始菜单、资源管理器、窗口切换、任务管理器），C 本机没有任何反应。Ctrl+Alt+Home 之后：Win 打开 **C** 的开始菜单。再点画面后：Win 又作用在 A 上。全程结束后两边都没有卡住的 Win/Ctrl/Alt | 哪个键作用错了地方；Win+L、Ctrl+Alt+Del 按设计留在 C 本机（Windows 不允许程序拦截），不算失败 |
 | **T1-6** | 多显示器与缩放 | （A 有两块显示器时做）重新连接时 A 会推主显示器；在 C 上点 A 屏幕四个角和"开始"按钮 | 点击位置准确 | 有偏差时说明点了哪里、落到哪里 |
 | **T1-8** | 多语言（用 `rapport-client` 时） | 把 C 的 Windows 显示语言分别设为中文和英文，启动 `rapport-client`；再在连接页右上角"语言"里手动切换；故意填错配对码连接一次 | 默认跟随系统语言；手动切换后所有文字立即变化，没有残留的另一种语言或消息 ID 原文（如 `connect-title`）；错误提示也是当前语言 | 有问题的界面截图 |
 | **T1-7** | 稳定性 | 保持连接 30 分钟：期间 C 上操作 A 播放视频 10 分钟、正常办公；然后**拔掉 A 的网线 5 秒再插回** | 30 分钟内不崩溃、画面不冻结；拔网线后 3 秒左右两边都报告会话结束、A 上没有卡住的键（开发模式不自动重连，需重新运行两个程序） | 两边窗口的全部文字；开始和结束时任务管理器里两个程序的内存截图 |
@@ -53,7 +66,8 @@ npm run tauri build -- --features dev-lan --no-bundle
 ## 已知限制（阶段 1）
 
 - **断线不会自动恢复**（ICE 重启、恢复令牌在阶段 2/3）。
-- 控制端是临时的原生窗口（`rapport-viewer`），正式界面在 1.7；Win 键、Alt+Tab 在 C 本机可能先被 Windows 截走（需要 1.7 的低级键盘钩子）。
+- 用 `rapport-viewer` 时，Win 键、Alt+Tab 会被 C 本机先截走；`rapport-client` 用低级键盘钩子把它们发给 A（T1-5b），Ctrl+Alt+Home 把键盘还给 C。
+- Ctrl+Alt+Del、Win+L 总是作用在 C 本机（Windows 的安全按键，程序无法拦截）。
 - 码率按带宽估计自适应，但分辨率固定为最高 1080p（按带宽切换分辨率在后续实现）。
 - 无剪贴板、文件传输。
 - 被控端以普通程序运行：锁屏、UAC、管理员窗口无法操作（阶段 3）。

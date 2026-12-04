@@ -7,6 +7,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+#[cfg(all(windows, feature = "dev-lan"))]
+mod keyboard;
 mod process;
 #[cfg(all(windows, feature = "dev-lan"))]
 mod session;
@@ -24,6 +26,10 @@ fn main() {
         )
         .with_writer(std::io::stderr)
         .init();
+    #[cfg(all(windows, feature = "dev-lan"))]
+    if std::env::args().nth(1).as_deref() == Some(keyboard::HELPER_ARG) {
+        std::process::exit(keyboard::run_helper());
+    }
 
     let result = tauri::Builder::default()
         .manage(commands::Client::default())
@@ -41,6 +47,10 @@ fn main() {
                 // Window events arrive on the main (UI) thread.
                 #[cfg(all(windows, feature = "dev-lan"))]
                 video::fit_to_parent();
+            }
+            #[cfg(all(windows, feature = "dev-lan"))]
+            if matches!(event, WindowEvent::Focused(false)) {
+                video::window_blurred();
             }
         })
         .run(tauri::generate_context!());

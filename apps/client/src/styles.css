@@ -200,3 +200,7 @@ button:disabled {
   border-radius: 4px;
   background: #5a4a1a;
 }
+
+.toolbar .hint {
+  color: #f0d78c;
+}

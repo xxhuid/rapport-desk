@@ -3,13 +3,16 @@
 //! The web toolbar stays visible because its rectangle is cut out of this
 //! window's region (ADR 0002, milestones 1.7).
 //!
+//! While the window has keyboard focus, `keyboard` captures system
+//! shortcuts for the remote computer.
+//!
 //! Everything except `render_loop` runs on the main (UI) thread.
 
 use crate::commands::Rect;
+use crate::keyboard::{self, KeyboardHook, WM_RELEASE_KEYBOARD};
 use crate::session::{Stats, ToNet, ToRender, VideoSize};
 use rapport_decoder::windows::{MfDecoder, Presenter, create_device};
 use rapport_input::MouseButton;
-use rapport_input::keymap::{pc_to_hid, special};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -21,9 +24,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, DIB_RGB_COLORS, DeleteObject, HGDIOBJ, RGN_DIFF, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_NUMLOCK, VK_PAUSE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
@@ -45,6 +46,12 @@ struct VideoWindow {
     cursor: Option<HCURSOR>,
     cursor_hidden: bool,
     buttons_down: u32,
+    /// None in view-only mode: keys then stay with this computer.
+    keyboard: Option<KeyboardHook>,
+    /// The user gave the keyboard back (Ctrl+Alt+Home): `focus` does not
+    /// take it again until the video is clicked or the window is left and
+    /// activated again.
+    released: bool,
 }
 
 thread_local! {
@@ -75,6 +82,7 @@ pub fn create(
     size: VideoSize,
 ) -> windows::core::Result<isize> {
     destroy();
+    let net_for_hook = net.clone();
     let parent = hwnd_from(parent);
     // SAFETY: plain Win32 window creation on the UI thread; the class is
     // registered once (a second registration fails harmlessly).
@@ -119,6 +127,12 @@ pub fn create(
             cursor: None,
             cursor_hidden: false,
             buttons_down: 0,
+            keyboard: if view_only {
+                None
+            } else {
+                KeyboardHook::start(hwnd, net_for_hook)
+            },
+            released: false,
         })
     });
     focus();
@@ -127,6 +141,9 @@ pub fn create(
 
 pub fn destroy() {
     if let Some(v) = VIDEO.with(|v| v.borrow_mut().take()) {
+        // Remove the keyboard hook (and join its thread) before the window
+        // it posts to goes away.
+        drop(v.keyboard);
         // SAFETY: destroying our own window and cursors on the UI thread.
         unsafe {
             let _ = DestroyWindow(v.hwnd);
@@ -177,11 +194,26 @@ fn apply_region(v: &VideoWindow) {
     }
 }
 
+/// Gives the video keyboard focus, unless the user released the keyboard.
 pub fn focus() {
-    with_video(|v| {
+    // Not inside `with_video`: SetFocus sends WM_SETFOCUS synchronously.
+    if let Some(Some(hwnd)) = with_video(|v| (!v.released).then_some(v.hwnd)) {
         // SAFETY: focusing our own window on the UI thread.
         unsafe {
-            let _ = SetFocus(Some(v.hwnd));
+            let _ = SetFocus(Some(hwnd));
+        }
+    }
+}
+
+/// The Tauri window lost focus. If another application is now in front, the
+/// next activation may take the keyboard again; focus that merely moved
+/// inside our window (to the WebView) keeps a release in force.
+pub fn window_blurred() {
+    with_video(|v| {
+        // SAFETY: plain queries about our own window.
+        let ours = unsafe { GetForegroundWindow() == GetAncestor(v.hwnd, GA_ROOT) };
+        if !ours {
+            v.released = false;
         }
     });
 }
@@ -340,14 +372,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let scan = ((l >> 16) & 0xFF) as u8;
             let extended = (l >> 24) & 1 == 1;
             let vk = (wp.0 & 0xFFFF) as u16;
-            let hid = if vk == VK_PAUSE.0 {
-                Some(special::PAUSE)
-            } else if vk == VK_NUMLOCK.0 {
-                Some(0x53)
-            } else {
-                pc_to_hid(scan, extended)
-            };
-            if let Some(hid) = hid {
+            if let Some(hid) = keyboard::key_to_hid(scan, extended, vk) {
                 send(ToNet::Key { hid, down });
             }
             // Swallowed so Alt/F10 do not open a local menu and Alt+F4 does
@@ -389,13 +414,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     (b, msg == WM_XBUTTONDOWN)
                 }
             };
+            if down {
+                with_video(|v| v.released = false);
+                // SAFETY: focusing our own window so keys go to the remote
+                // side. Outside `with_video`: this sends WM_SETFOCUS.
+                unsafe {
+                    let _ = SetFocus(Some(hwnd));
+                }
+            }
             with_video(|v| {
                 if down {
                     v.buttons_down += 1;
-                    // SAFETY: focusing and capturing our own window, so keys
-                    // go to the remote side and drags keep reporting.
+                    // SAFETY: capturing our own window so drags keep reporting.
                     unsafe {
-                        let _ = SetFocus(Some(hwnd));
                         let _ = SetCapture(hwnd);
                     }
                 } else {
@@ -424,7 +455,32 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             LRESULT(0)
         }
+        WM_SETFOCUS => {
+            keyboard::set_active(true);
+            LRESULT(0)
+        }
+        WM_RELEASE_KEYBOARD => {
+            // Ctrl+Alt+Home: hand focus to the Tauri window (and so the
+            // WebView); keys act locally until the video is clicked again.
+            // Set first: the focus change below fires the window's focus
+            // event, which would otherwise take the keyboard right back.
+            with_video(|v| v.released = true);
+            // SAFETY: querying and focusing windows of this thread.
+            unsafe {
+                if let Ok(parent) = GetParent(hwnd) {
+                    let _ = SetFocus(Some(parent));
+                }
+            }
+            LRESULT(0)
+        }
         WM_KILLFOCUS => {
+            keyboard::set_active(false);
+            tracing::debug!(
+                "video lost focus to {:?}, foreground {:?}",
+                class_of(HWND(wp.0 as *mut core::ffi::c_void)),
+                // SAFETY: plain query.
+                class_of(unsafe { GetForegroundWindow() })
+            );
             // Keys held while focus moves away would stay down remotely.
             send(ToNet::ReleaseAll);
             with_video(|v| v.buttons_down = 0);
@@ -507,4 +563,16 @@ fn make_cursor(width: u32, height: u32, hotspot: (u32, u32), rgba: &[u8]) -> Opt
         let _ = DeleteObject(HGDIOBJ(mask.0));
         icon.map(|i| HCURSOR(i.0))
     }
+}
+
+/// Window class name, for focus diagnostics (no window titles: they can show
+/// document names).
+fn class_of(hwnd: HWND) -> String {
+    if hwnd.0.is_null() {
+        return String::from("none");
+    }
+    let mut buf = [0u16; 128];
+    // SAFETY: the buffer outlives the call and its length is passed.
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..usize::try_from(n).unwrap_or(0)])
 }
