@@ -358,7 +358,19 @@ fn handle_key(kb: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
         kb.flags.0 & LLKHF_EXTENDED.0 != 0,
         vk,
     );
-    match classify(pressed, hid, vk, down) {
+    let action = classify(pressed, hid, vk, down);
+    // Never which key (AGENTS.md section 6).
+    tracing::debug!(
+        "hook: key {} {}",
+        if down { "press" } else { "release" },
+        match action {
+            HookAction::Pass => "unmapped, stays local",
+            HookAction::Drop => "repeat dropped",
+            HookAction::Send(..) => "sent to remote",
+            HookAction::Release => "release shortcut",
+        }
+    );
+    match action {
         HookAction::Pass => false,
         HookAction::Drop => true,
         HookAction::Send(hid, down) => {

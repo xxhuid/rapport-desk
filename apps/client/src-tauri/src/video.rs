@@ -24,7 +24,10 @@ use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, DIB_RGB_COLORS, DeleteObject, HGDIOBJ, RGN_DIFF, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_LBUTTON, VK_RBUTTON,
+};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
@@ -48,9 +51,10 @@ struct VideoWindow {
     buttons_down: u32,
     /// None in view-only mode: keys then stay with this computer.
     keyboard: Option<KeyboardHook>,
-    /// The user gave the keyboard back (Ctrl+Alt+Home): `focus` does not
-    /// take it again until the video is clicked or the window is left and
-    /// activated again.
+    /// The keyboard belongs to this computer: set by Ctrl+Alt+Home or a
+    /// click on the title bar or frame, cleared by a click on the video.
+    /// Kept while the user is in another application, so returning restores
+    /// the mode they left in.
     released: bool,
 }
 
@@ -135,6 +139,14 @@ pub fn create(
             released: false,
         })
     });
+    if !view_only {
+        // SAFETY: subclassing our own top-level window; removed in `destroy`.
+        unsafe {
+            if let Ok(parent) = GetParent(hwnd) {
+                let _ = SetWindowSubclass(parent, Some(frame_proc), FRAME_SUBCLASS, 0);
+            }
+        }
+    }
     focus();
     Ok(hwnd.0 as isize)
 }
@@ -144,8 +156,12 @@ pub fn destroy() {
         // Remove the keyboard hook (and join its thread) before the window
         // it posts to goes away.
         drop(v.keyboard);
-        // SAFETY: destroying our own window and cursors on the UI thread.
+        // SAFETY: removing our subclass and destroying our own window and
+        // cursors on the UI thread.
         unsafe {
+            if let Ok(parent) = GetParent(v.hwnd) {
+                let _ = RemoveWindowSubclass(parent, Some(frame_proc), FRAME_SUBCLASS);
+            }
             let _ = DestroyWindow(v.hwnd);
             for c in v.cursors.into_values() {
                 let _ = DestroyCursor(c);
@@ -205,17 +221,119 @@ pub fn focus() {
     }
 }
 
-/// The Tauri window lost focus. If another application is now in front, the
-/// next activation may take the keyboard again; focus that merely moved
-/// inside our window (to the WebView) keeps a release in force.
-pub fn window_blurred() {
-    with_video(|v| {
-        // SAFETY: plain queries about our own window.
-        let ours = unsafe { GetForegroundWindow() == GetAncestor(v.hwnd, GA_ROOT) };
-        if !ours {
-            v.released = false;
+/// Timer on the video window: give it the keyboard again after focus went
+/// elsewhere inside our window (see `schedule_refocus`).
+const REFOCUS_TIMER: usize = 1;
+const REFOCUS_DELAY_MS: u32 = 120;
+
+/// The Tauri window was activated (taskbar, Alt+Tab, another window
+/// closing). The keyboard goes back to where it was when the user left: to
+/// the video unless they had given it to this computer. Windows, tao and
+/// WebView2 move focus around during activation, so the video takes it once
+/// things settle (and after the mouse button is up: an activating click on
+/// the title bar releases the keyboard instead, see `frame_proc`).
+pub fn window_focused() {
+    let Some((hwnd, released)) = with_video(|v| (v.hwnd, v.released)) else {
+        return;
+    };
+    if released {
+        tracing::debug!("window activated: keyboard stays with this computer");
+    } else {
+        tracing::debug!("window activated: video takes the keyboard");
+        schedule_refocus(hwnd);
+    }
+}
+
+/// Subclass id of `frame_proc` on the Tauri window.
+const FRAME_SUBCLASS: usize = 1;
+
+/// Watches the Tauri window's own messages: a mouse button pressed on its
+/// title bar or frame (non-client area) gives the keyboard to this computer,
+/// like Ctrl+Alt+Home. Everything is passed on unchanged.
+extern "system" fn frame_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if matches!(
+        msg,
+        WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN | WM_NCXBUTTONDOWN
+    ) {
+        keyboard_to_this_computer();
+    }
+    // SAFETY: default processing for a window we subclassed.
+    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+}
+
+fn keyboard_to_this_computer() {
+    let Some(Some(hwnd)) = with_video(|v| {
+        if v.keyboard.is_none() || v.released {
+            return None;
         }
-    });
+        v.released = true;
+        Some(v.hwnd)
+    }) else {
+        return;
+    };
+    tracing::info!("keyboard released to this computer (title bar or frame clicked)");
+    // Outside `with_video`: SetFocus sends WM_KILLFOCUS synchronously.
+    // SAFETY: querying and focusing windows of this thread.
+    unsafe {
+        if GetFocus() == hwnd
+            && let Ok(parent) = GetParent(hwnd)
+        {
+            let _ = SetFocus(Some(parent));
+        }
+    }
+}
+
+fn schedule_refocus(hwnd: HWND) {
+    // SAFETY: a timer on our own window; it is destroyed with the window.
+    unsafe {
+        SetTimer(Some(hwnd), REFOCUS_TIMER, REFOCUS_DELAY_MS, None);
+    }
+}
+
+fn mouse_button_down() -> bool {
+    // SAFETY: plain queries; the high bit means "down now".
+    unsafe {
+        GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+            || GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0
+    }
+}
+
+/// REFOCUS_TIMER fired: while our window is in front and the user has not
+/// released the keyboard, focus belongs to the video. Waits out a held mouse
+/// button (title bar drag, frame resize).
+fn refocus_due(hwnd: HWND) {
+    // SAFETY: plain queries about our own windows.
+    let (in_front, has_focus) = unsafe {
+        (
+            GetForegroundWindow() == GetAncestor(hwnd, GA_ROOT),
+            GetFocus() == hwnd,
+        )
+    };
+    if !in_front || has_focus || with_video(|v| v.released).unwrap_or(true) {
+        // SAFETY: stopping our own timer.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), REFOCUS_TIMER);
+        }
+        return;
+    }
+    if mouse_button_down() {
+        return; // try again on the next tick
+    }
+    // SAFETY: stopping our own timer.
+    unsafe {
+        let _ = KillTimer(Some(hwnd), REFOCUS_TIMER);
+    }
+    // SAFETY: plain query.
+    let from = class_of(unsafe { GetFocus() });
+    tracing::debug!("video takes the keyboard back from {from:?}");
+    focus();
 }
 
 pub fn add_cursor(shape: &CursorShape) {
@@ -484,6 +602,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             // Keys held while focus moves away would stay down remotely.
             send(ToNet::ReleaseAll);
             with_video(|v| v.buttons_down = 0);
+            // Focus moved to another window of ours (WebView2 or the frame
+            // during activation, a toolbar click): take it back once the
+            // mouse is up, or keys would reach neither computer. Toolbar
+            // buttons do not change where the keyboard belongs; Ctrl+Alt+Home
+            // and title bar clicks set `released` first.
+            let to = HWND(wp.0 as *mut core::ffi::c_void);
+            // SAFETY: plain queries.
+            let inside = !to.0.is_null()
+                && unsafe { GetAncestor(to, GA_ROOT) == GetAncestor(hwnd, GA_ROOT) };
+            if inside && !with_video(|v| v.released).unwrap_or(true) {
+                schedule_refocus(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == REFOCUS_TIMER => {
+            refocus_due(hwnd);
             LRESULT(0)
         }
         WM_SETCURSOR if (lp.0 as u32 & 0xFFFF) == HTCLIENT => {

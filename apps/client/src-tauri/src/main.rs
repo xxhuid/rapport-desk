@@ -50,8 +50,8 @@ fn main() {
                 video::fit_to_parent();
             }
             #[cfg(all(windows, feature = "dev-lan"))]
-            if matches!(event, WindowEvent::Focused(false)) {
-                video::window_blurred();
+            if matches!(event, WindowEvent::Focused(true)) {
+                video::window_focused();
             }
         })
         .run(tauri::generate_context!());
