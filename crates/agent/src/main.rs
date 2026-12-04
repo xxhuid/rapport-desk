@@ -8,6 +8,9 @@
 #[cfg(all(windows, feature = "dev-lan"))]
 mod lan;
 mod process;
+// Used by the LAN mode; built everywhere so its tests run on every platform.
+#[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
+mod quality;
 
 fn version_line() -> String {
     format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))

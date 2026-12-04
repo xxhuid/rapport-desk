@@ -38,6 +38,7 @@ fn main() {
             commands::disconnect,
             commands::set_overlay,
             commands::focus_video,
+            commands::set_quality,
         ])
         .on_window_event(|_window, event| {
             if matches!(

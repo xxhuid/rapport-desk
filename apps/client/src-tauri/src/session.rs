@@ -8,7 +8,7 @@ use crate::commands::{Failure, Reason, internal};
 use crate::video;
 use rapport_input::MouseButton;
 use rapport_protocol::Channel;
-use rapport_protocol::v1::{ErrorCode, NoticeKind, Permission};
+use rapport_protocol::v1::{ErrorCode, NoticeKind, Permission, QualityMode};
 use rapport_session::dev_lan;
 use rapport_session::{ControllerEvent, ControllerSession};
 use rapport_transport::{Event, Peer, Role, TransportConfig, sdp_fingerprint};
@@ -29,6 +29,7 @@ pub enum ToNet {
     Wheel { dx: i32, dy: i32 },
     ReleaseAll,
     RequestKeyframe,
+    Quality(QualityMode),
     Hangup,
 }
 
@@ -77,6 +78,11 @@ pub struct Active {
 }
 
 impl Active {
+    /// Passes a request from the UI to the network task.
+    pub fn send(&self, msg: ToNet) {
+        let _ = self.net.send(msg);
+    }
+
     /// Ends the session from this side and waits for the cleanup.
     pub async fn hang_up(self) {
         let _ = self.net.send(ToNet::Hangup);
@@ -257,6 +263,11 @@ async fn net_loop(
                     Event::VideoFrame { data, .. } => {
                         let _ = to_render.send(ToRender::Video(data));
                     }
+                    Event::VideoLoss => {
+                        // The transport already asked for a keyframe and holds
+                        // frames back until it arrives.
+                        tracing::debug!("video packets lost; waiting for a keyframe");
+                    }
                     Event::Disconnected | Event::Failed | Event::Closed => {
                         return Some(Failure::with(Reason::ConnectionLost, format!("{ev:?}")));
                     }
@@ -276,6 +287,7 @@ async fn net_loop(
                         let _ = peer.request_keyframe().await;
                         continue;
                     }
+                    ToNet::Quality(mode) => session.quality(mode),
                     ToNet::Hangup => {
                         let o = session.hangup(ErrorCode::EndedByPeer as i32);
                         let _ = peer.send(o.channel, &o.data).await;

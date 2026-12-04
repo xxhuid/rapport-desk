@@ -7,8 +7,8 @@ use rapport_protocol::Channel;
 use rapport_protocol::v1::{
     ControlMessage, CursorMessage, CursorShape, DisplayInfo, Hangup, InputMessage, KeyEvent,
     LockState, MouseButton as PButton, MouseButtonEvent, MouseMove, MouseWheel, Permission, Pong,
-    ReleaseAll, SelectDisplay, SessionHello, TextInput, control_message, cursor_message,
-    input_message,
+    QualityMode, QualitySettings, ReleaseAll, SelectDisplay, SessionHello, TextInput,
+    control_message, cursor_message, input_message,
 };
 use std::time::{Duration, Instant};
 
@@ -165,6 +165,16 @@ impl ControllerSession {
     pub fn select_display(&self, display_id: u32) -> Outgoing {
         control(control_message::Body::SelectDisplay(SelectDisplay {
             display_id,
+        }))
+    }
+
+    /// Picture quality mode (`docs/milestones.md` 1.6); no frame-rate or
+    /// bitrate limit of the controller's own.
+    pub fn quality(&self, mode: QualityMode) -> Outgoing {
+        control(control_message::Body::Quality(QualitySettings {
+            mode: mode as i32,
+            max_fps: 0,
+            max_bitrate_kbps: 0,
         }))
     }
 

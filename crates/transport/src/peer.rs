@@ -1,13 +1,16 @@
 //! The peer connection: negotiation, data channels, the video track and the
 //! sender-side bandwidth estimate.
 
+use crate::assembler::{Assembler, Output};
 use crate::keyframe::KeyframeForwarder;
 use crate::{Channel, Event, IceCandidate, Role, TransportConfig, TransportError, sdp_fingerprint};
 use bytes::{Bytes, BytesMut};
 use rtc::data_channel::RTCDataChannelInit;
-use rtc::interceptor::{BandwidthEstimator, EstimatorStats, Gcc, PacketReport, Registry, Slot};
+use rtc::interceptor::{
+    BandwidthEstimator, EstimatorStats, Gcc, NackGeneratorBuilder, NackResponderBuilder,
+    PacketReport, Registry, Slot,
+};
 use rtc::media::Sample;
-use rtc::media::io::sample_builder::SampleBuilder;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::configuration::interceptor_registry::{
@@ -17,7 +20,6 @@ use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MediaEng
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::{RTCIceCandidateInit, RTCIceServer};
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
-use rtc::rtp::codec::h264::H264Packet;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
@@ -44,6 +46,21 @@ const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-
 const PACING_FACTOR: f64 = 2.5;
 /// Minimum time between keyframe requests from the controller.
 const PLI_INTERVAL: Duration = Duration::from_millis(300);
+/// While still waiting for a keyframe, ask again this often (the request or
+/// the keyframe itself may have been lost).
+const PLI_RETRY: Duration = Duration::from_secs(1);
+/// How long the controller waits for a retransmission (NACK) of a missing
+/// packet before giving the frame up and asking for a keyframe. Covers one
+/// intercontinental round trip; on a LAN retransmissions take a few ms.
+const NACK_WAIT: Duration = Duration::from_millis(350);
+/// How often the controller re-sends NACKs for still-missing packets.
+const NACK_INTERVAL: Duration = Duration::from_millis(20);
+const MAX_NACKS_PER_PACKET: u16 = 15;
+/// Packets the agent keeps for retransmission (power of two; about 0.8 s at
+/// 30 Mbit/s) and the controller tracks for NACKs.
+const NACK_HISTORY: u16 = 4096;
+/// How often the assembler checks for losses when no packet arrives.
+const ASSEMBLER_TICK: Duration = Duration::from_millis(20);
 /// Events queued for the application before the oldest are dropped.
 const EVENT_QUEUE: usize = 1024;
 
@@ -186,38 +203,55 @@ fn watch_channel(
 /// Reassembles H.264 access units from RTP; on loss, asks for a keyframe.
 async fn receive_video(track: Arc<dyn TrackRemote>, events: mpsc::Sender<Event>) {
     let ssrc = track.ssrcs().await.first().copied().unwrap_or(0);
-    // max_late in packets: how far reordering may reach before a gap is loss.
-    let mut builder = SampleBuilder::new(64, H264Packet::default(), 90_000);
-    let mut last_seq: Option<u16> = None;
-    let mut last_pli = Instant::now() - PLI_INTERVAL;
-    while let Some(ev) = track.poll().await {
-        let TrackRemoteEvent::OnRtpPacket(p) = ev else {
-            continue;
+    let mut asm = Assembler::new(NACK_WAIT);
+    let mut tick = tokio::time::interval(ASSEMBLER_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The agent starts with a keyframe anyway: only ask if none came.
+    let mut last_pli = Instant::now();
+    loop {
+        let out = tokio::select! {
+            ev = track.poll() => {
+                let Some(ev) = ev else { break };
+                let TrackRemoteEvent::OnRtpPacket(p) = ev else {
+                    continue;
+                };
+                asm.push(
+                    Instant::now(),
+                    p.header.sequence_number,
+                    p.header.timestamp,
+                    p.header.marker,
+                    p.payload,
+                )
+            }
+            _ = tick.tick() => asm.poll(Instant::now()),
         };
-        let seq = p.header.sequence_number;
-        let gap = last_seq.is_some_and(|l| seq.wrapping_sub(l) > 1 && seq.wrapping_sub(l) < 0x8000);
-        if last_seq.is_none_or(|l| seq.wrapping_sub(l) < 0x8000) {
-            last_seq = Some(seq);
+        let mut lost = false;
+        for o in out {
+            match o {
+                Output::Frame {
+                    data,
+                    rtp_timestamp,
+                } => emit(
+                    &events,
+                    Event::VideoFrame {
+                        data,
+                        rtp_timestamp,
+                    },
+                ),
+                Output::Loss => lost = true,
+            }
         }
-        let now = Instant::now();
-        builder.push(now, p);
-        while let Some((sample, ts)) = builder.pop_with_timestamp(now) {
-            emit(
-                &events,
-                Event::VideoFrame {
-                    data: sample.data.to_vec(),
-                    rtp_timestamp: ts,
-                },
-            );
+        if lost {
+            emit(&events, Event::VideoLoss);
         }
-        if gap && last_pli.elapsed() >= PLI_INTERVAL {
+        let wait = if lost { PLI_INTERVAL } else { PLI_RETRY };
+        if asm.needs_keyframe() && last_pli.elapsed() >= wait {
             last_pli = Instant::now();
             let pli = PictureLossIndication {
                 sender_ssrc: 0,
                 media_ssrc: ssrc,
             };
             let _ = track.write_rtcp(vec![Box::new(pli)]).await;
-            emit(&events, Event::VideoLoss);
         }
     }
 }
@@ -270,6 +304,22 @@ impl Peer {
             }
             Role::Controller => register_default_interceptors(Registry::new(), &mut me)?,
         };
+        // NACK (negotiated by the defaults above) with buffers sized for
+        // screen video: a single keyframe can be hundreds of packets. These
+        // replace the default interceptors in the same slots.
+        let registry = registry
+            .with(
+                Slot::NackResponder,
+                NackResponderBuilder::new().with_size(NACK_HISTORY).build(),
+            )
+            .with(
+                Slot::NackGenerator,
+                NackGeneratorBuilder::new()
+                    .with_size(NACK_HISTORY)
+                    .with_interval(NACK_INTERVAL)
+                    .with_max_nacks_per_packet(MAX_NACKS_PER_PACKET)
+                    .build(),
+            );
         let ice_servers = cfg
             .ice_servers
             .iter()

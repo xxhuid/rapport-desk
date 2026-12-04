@@ -8,6 +8,7 @@
 //! (`docs/protocol.md` §7.3) before they cross the signaling server.
 #![forbid(unsafe_code)]
 
+mod assembler;
 mod keyframe;
 mod peer;
 
@@ -87,7 +88,8 @@ pub enum Event {
         data: Vec<u8>,
         rtp_timestamp: u32,
     },
-    /// Video packets were lost; the controller already asked for a keyframe.
+    /// Video packets were lost for good; the controller already asked for a
+    /// keyframe and drops frames until it arrives (no corrupted pictures).
     VideoLoss,
     /// The receiver asked for a keyframe (PLI/FIR), agent only.
     KeyframeRequested,

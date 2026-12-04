@@ -9,7 +9,7 @@ use rapport_capture::{CaptureError, Capturer};
 use rapport_encoder::{Codec, EncoderConfig};
 use rapport_input::DisplayRect;
 use rapport_protocol::Channel;
-use rapport_protocol::v1::{DisplayInfo, ErrorCode, Permission};
+use rapport_protocol::v1::{DisplayInfo, ErrorCode, Permission, QualityMode};
 use rapport_session::agent::InputCommand;
 use rapport_session::dev_lan;
 use rapport_session::{AgentAction, AgentSession};
@@ -20,16 +20,30 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+use crate::quality::{NATIVE, ResolutionPolicy};
+
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// The encoder targets this fraction of the bandwidth estimate (ADR 0001).
 const ENCODER_HEADROOM: f64 = 0.85;
 const MIN_KBPS: u32 = 300;
+/// After the picture stops changing, re-encode the last frame a few times:
+/// each pass refines the static image, so it ends up sharp even though the
+/// last change was encoded under a tight bitrate.
+const IDLE_REFRESH_AFTER: Duration = Duration::from_millis(300);
+const IDLE_REFRESH_INTERVAL: Duration = Duration::from_millis(100);
+const IDLE_REFRESH_FRAMES: u32 = 10;
 
 struct Options {
     port: u16,
+    /// Operator limit on the encoded height; the quality policy decides
+    /// below it.
     max_height: u32,
     max_kbps: u32,
+    /// Bandwidth estimate to start from. The LAN mode starts high instead of
+    /// ramping up from 1 Mbit/s (GCC grows ~8 % per second).
+    start_kbps: u32,
+    quality: QualityMode,
     fps: u32,
     /// Grant view only: input from the controller is refused (for testing a
     /// controller on the same computer without a feedback loop).
@@ -39,8 +53,10 @@ struct Options {
 fn options(args: &[String]) -> Res<Options> {
     let mut o = Options {
         port: dev_lan::DEFAULT_PORT,
-        max_height: 1080,
-        max_kbps: 8000,
+        max_height: NATIVE,
+        max_kbps: 20_000,
+        start_kbps: 10_000,
+        quality: QualityMode::QualityAuto,
         fps: 60,
         no_input: false,
     };
@@ -51,6 +67,19 @@ fn options(args: &[String]) -> Res<Options> {
             "--port" => o.port = val()?.parse()?,
             "--max-height" => o.max_height = val()?.parse()?,
             "--max-kbps" => o.max_kbps = val()?.parse()?,
+            "--start-kbps" => o.start_kbps = val()?.parse()?,
+            "--quality" => {
+                o.quality = match val()?.as_str() {
+                    "auto" => QualityMode::QualityAuto,
+                    "clarity" => QualityMode::QualityClarity,
+                    "smooth" => QualityMode::QualitySmooth,
+                    q => {
+                        return Err(
+                            format!("unknown quality mode {q} (auto, clarity, smooth)").into()
+                        );
+                    }
+                }
+            }
             "--fps" => o.fps = val()?.parse()?,
             "--no-input" => o.no_input = true,
             other => return Err(format!("unknown argument {other}").into()),
@@ -65,6 +94,13 @@ struct Shared {
     stop: AtomicBool,
     force_keyframe: AtomicBool,
     target_kbps: AtomicU32,
+    /// Encoder bitrate ceiling: `--max-kbps`, lowered by the controller's
+    /// `QualitySettings.max_bitrate_kbps`.
+    max_kbps: AtomicU32,
+    /// `--max-kbps`, the ceiling for `max_kbps`.
+    cli_max_kbps: u32,
+    /// Maximum encoded height chosen by the quality policy.
+    max_height: AtomicU32,
     display_id: AtomicU32,
 }
 
@@ -112,8 +148,10 @@ pub fn run(args: Vec<String>) -> Res<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    let start_kbps = opt.start_kbps.clamp(MIN_KBPS, opt.max_kbps.max(MIN_KBPS));
     let mut cfg = TransportConfig::new(Role::Agent);
     cfg.max_bitrate_bps = u64::from(opt.max_kbps) * 1000;
+    cfg.initial_bitrate_bps = u64::from(start_kbps) * 1000;
     let (peer, events) = rt.block_on(Peer::new(cfg))?;
     let peer = Arc::new(peer);
 
@@ -133,17 +171,19 @@ pub fn run(args: Vec<String>) -> Res<()> {
         started: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         force_keyframe: AtomicBool::new(true),
-        target_kbps: AtomicU32::new(1000),
+        target_kbps: AtomicU32::new((f64::from(start_kbps) * ENCODER_HEADROOM) as u32),
+        max_kbps: AtomicU32::new(opt.max_kbps),
+        cli_max_kbps: opt.max_kbps,
+        max_height: AtomicU32::new(1080),
         display_id: AtomicU32::new(primary),
     });
+    let mut policy = ResolutionPolicy::new(opt.max_height);
+    policy.set_mode(opt.quality);
+    shared
+        .max_height
+        .store(policy.update(Instant::now(), start_kbps), Ordering::Relaxed);
     let (cap_tx, cap_rx) = mpsc::unbounded_channel();
-    let capture = spawn_capture(
-        shared.clone(),
-        opt.max_height,
-        opt.max_kbps,
-        opt.fps,
-        cap_tx,
-    );
+    let capture = spawn_capture(shared.clone(), opt.fps, cap_tx);
     let input = spawn_input(&displays);
 
     let result = rt.block_on(session_loop(
@@ -155,7 +195,7 @@ pub fn run(args: Vec<String>) -> Res<()> {
         displays,
         primary,
         expected_fp,
-        opt.max_kbps,
+        policy,
         opt.no_input,
     ));
     shared.stop.store(true, Ordering::Relaxed);
@@ -174,7 +214,7 @@ async fn session_loop(
     displays: Vec<DisplayInfo>,
     primary: u32,
     expected_fp: [u8; 32],
-    max_kbps: u32,
+    mut policy: ResolutionPolicy,
     no_input: bool,
 ) -> Res<()> {
     let granted = if no_input {
@@ -199,19 +239,22 @@ async fn session_loop(
                     }
                     Event::Data { channel: Channel::Control, data } => {
                         let actions = session.on_control(Instant::now(), &data)?;
-                        if run_actions(&peer, &shared, &input, actions).await? {
+                        if run_actions(&peer, &shared, &input, &mut policy, actions).await? {
                             return Ok(());
                         }
                     }
                     Event::Data { channel: Channel::Input, data } => match session.on_input(Instant::now(), &data) {
                         Ok(actions) => {
-                            if run_actions(&peer, &shared, &input, actions).await? {
+                            if run_actions(&peer, &shared, &input, &mut policy, actions).await? {
                                 return Ok(());
                             }
                         }
                         Err(e) => tracing::warn!("input dropped: {e}"),
                     },
-                    Event::KeyframeRequested => shared.force_keyframe.store(true, Ordering::Relaxed),
+                    Event::KeyframeRequested => {
+                        tracing::debug!("keyframe requested by the controller");
+                        shared.force_keyframe.store(true, Ordering::Relaxed);
+                    }
                     Event::Disconnected | Event::Failed | Event::Closed => {
                         let _ = input.send(InputJob::ReleaseAll);
                         println!("  connection ended ({ev:?})");
@@ -241,12 +284,15 @@ async fn session_loop(
             },
             _ = tick.tick() => {
                 let actions = session.tick(Instant::now());
-                if run_actions(&peer, &shared, &input, actions).await? {
+                if run_actions(&peer, &shared, &input, &mut policy, actions).await? {
                     return Ok(());
                 }
                 let bwe = peer.bandwidth_estimate_bps() as f64;
                 let kbps = ((bwe * ENCODER_HEADROOM) / 1000.0) as u32;
+                let max_kbps = shared.max_kbps.load(Ordering::Relaxed);
                 shared.target_kbps.store(kbps.clamp(MIN_KBPS, max_kbps), Ordering::Relaxed);
+                let height = policy.update(Instant::now(), (bwe / 1000.0) as u32);
+                shared.max_height.store(height, Ordering::Relaxed);
                 if last_report.elapsed() >= Duration::from_secs(5) {
                     let secs = last_report.elapsed().as_secs_f64();
                     println!(
@@ -268,6 +314,7 @@ async fn run_actions(
     peer: &Peer,
     shared: &Shared,
     input: &std::sync::mpsc::Sender<InputJob>,
+    policy: &mut ResolutionPolicy,
     actions: Vec<AgentAction>,
 ) -> Res<bool> {
     for a in actions {
@@ -288,7 +335,19 @@ async fn run_actions(
                 shared.display_id.store(id, Ordering::Relaxed);
                 shared.force_keyframe.store(true, Ordering::Relaxed);
             }
-            AgentAction::Quality(_) => {}
+            AgentAction::Quality(q) => {
+                let mode = QualityMode::try_from(q.mode).unwrap_or(QualityMode::QualityAuto);
+                if mode != QualityMode::Unspecified {
+                    policy.set_mode(mode);
+                    println!("  quality mode: {}", policy.mode().as_str_name());
+                }
+                // 0 means "no limit from the controller".
+                let cap = match q.max_bitrate_kbps {
+                    0 => shared.cli_max_kbps,
+                    k => k.clamp(MIN_KBPS, shared.cli_max_kbps.max(MIN_KBPS)),
+                };
+                shared.max_kbps.store(cap, Ordering::Relaxed);
+            }
             AgentAction::SessionLost => {
                 println!("  session lost (no heartbeat for 3 s)");
                 return Ok(true);
@@ -363,8 +422,6 @@ fn spawn_input(displays: &[DisplayInfo]) -> std::sync::mpsc::Sender<InputJob> {
 
 fn spawn_capture(
     shared: Arc<Shared>,
-    max_height: u32,
-    max_kbps: u32,
     fps: u32,
     tx: mpsc::UnboundedSender<CaptureOut>,
 ) -> std::thread::JoinHandle<()> {
@@ -375,27 +432,25 @@ fn spawn_capture(
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        if let Err(e) = capture_loop(&shared, max_height, max_kbps, fps, &tx) {
+        if let Err(e) = capture_loop(&shared, fps, &tx) {
             tracing::error!("capture stopped: {e}");
         }
     })
 }
 
-fn capture_loop(
-    shared: &Shared,
-    max_height: u32,
-    max_kbps: u32,
-    fps: u32,
-    tx: &mpsc::UnboundedSender<CaptureOut>,
-) -> Res<()> {
+fn capture_loop(shared: &Shared, fps: u32, tx: &mpsc::UnboundedSender<CaptureOut>) -> Res<()> {
     let frame_dur = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
     'display: while !shared.stop.load(Ordering::Relaxed) {
         let display_id = shared.display_id.load(Ordering::Relaxed);
+        let max_height = shared.max_height.load(Ordering::Relaxed);
         let mut cap = rapport_capture::windows::DxgiCapturer::new(Some(display_id))
             .map_err(|e| e.to_string())?;
         let d = cap.display().clone();
         let (w, h) = EncoderConfig::fit(d.width, d.height, max_height);
-        let mut kbps = shared.target_kbps.load(Ordering::Relaxed).min(max_kbps);
+        let mut kbps = shared
+            .target_kbps
+            .load(Ordering::Relaxed)
+            .min(shared.max_kbps.load(Ordering::Relaxed));
         let cfg = EncoderConfig {
             codec: Codec::H264,
             width: w,
@@ -412,7 +467,7 @@ fn capture_loop(
         )
         .map_err(|e| e.to_string())?;
         println!(
-            "  capture #{} {}x{} -> {w}x{h} via {}",
+            "  capture #{} {}x{} -> {w}x{h} via {} ({kbps} kbps)",
             d.id,
             d.width,
             d.height,
@@ -420,9 +475,19 @@ fn capture_loop(
         );
         shared.force_keyframe.store(true, Ordering::Relaxed);
         let mut last = Instant::now() - frame_dur;
+        // The most recent screen image, kept so a keyframe request or an
+        // idle refresh can be answered while the screen does not change
+        // (DXGI produces no frames then).
+        let mut last_frame: Option<rapport_capture::Frame> = None;
+        let mut last_change = Instant::now();
+        let mut refresh_left = 0u32;
+        // A new image arrived but has not been encoded yet (frame pacing).
+        let mut pending = false;
         while !shared.stop.load(Ordering::Relaxed) {
-            if shared.display_id.load(Ordering::Relaxed) != display_id {
-                continue 'display;
+            if shared.display_id.load(Ordering::Relaxed) != display_id
+                || shared.max_height.load(Ordering::Relaxed) != max_height
+            {
+                continue 'display; // new display or resolution: rebuild
             }
             let c = match cap.capture(Duration::from_millis(10)) {
                 Ok(c) => c,
@@ -450,21 +515,50 @@ fn capture_loop(
                     visible: p.visible,
                 });
             }
-            let Some(f) = c.frame else { continue };
-            if (f.width, f.height) != (d.width, d.height) {
-                continue 'display; // resolution changed: rebuild encoder
+            if let Some(f) = c.frame {
+                if (f.width, f.height) != (d.width, d.height) {
+                    continue 'display; // resolution changed: rebuild encoder
+                }
+                last_frame = Some(f);
+                last_change = Instant::now();
+                refresh_left = IDLE_REFRESH_FRAMES;
+                pending = true;
+            } else if !pending {
+                // Nothing new on screen: encode the last image again only for
+                // a keyframe request or a due idle refresh.
+                let keyframe_due = shared.force_keyframe.load(Ordering::Relaxed);
+                let refresh_due = refresh_left > 0
+                    && last_change.elapsed() >= IDLE_REFRESH_AFTER
+                    && last.elapsed() >= IDLE_REFRESH_INTERVAL;
+                if !(keyframe_due || refresh_due) {
+                    continue;
+                }
+                if !keyframe_due {
+                    refresh_left -= 1;
+                }
             }
+            let Some(f) = last_frame.as_ref() else {
+                continue;
+            };
             if last.elapsed() < frame_dur {
                 continue;
             }
             last = Instant::now();
-            let target = shared.target_kbps.load(Ordering::Relaxed).min(max_kbps);
+            pending = false;
+            let target = shared
+                .target_kbps
+                .load(Ordering::Relaxed)
+                .min(shared.max_kbps.load(Ordering::Relaxed));
             if target.abs_diff(kbps) * 10 > kbps {
                 kbps = target;
                 let _ = enc.set_bitrate(kbps);
             }
             let key = shared.force_keyframe.swap(false, Ordering::Relaxed);
-            match enc.encode(&f, key) {
+            if key {
+                // Refine the keyframe afterwards as well.
+                refresh_left = IDLE_REFRESH_FRAMES;
+            }
+            match enc.encode(f, key) {
                 Ok(Some(e)) => {
                     let _ = tx.send(CaptureOut::Video(e.data, frame_dur));
                 }

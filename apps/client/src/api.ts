@@ -51,6 +51,14 @@ export function setOverlay(rects: Rect[]): Promise<void> {
   return invoke("set_overlay", { rects });
 }
 
+/** Picture quality: auto picks the resolution from the bandwidth; clarity
+ * allows the native resolution on fast links; smooth stays at 1080p. */
+export type QualityMode = "auto" | "clarity" | "smooth";
+
+export function setQuality(mode: QualityMode): Promise<void> {
+  return invoke("set_quality", { mode });
+}
+
 export function focusVideo(): Promise<void> {
   return invoke("focus_video");
 }
