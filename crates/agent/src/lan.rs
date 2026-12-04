@@ -1,4 +1,6 @@
-//! LAN development mode (stage 1): one session, then exit.
+//! LAN development mode (stage 1): serves one session at a time and keeps
+//! listening afterwards, with a new one-time pairing code for each attempt
+//! (`--once`: exit after the first session).
 //!
 //! Threads:
 //! * async runtime: transport events, session state machine, sending;
@@ -48,6 +50,8 @@ struct Options {
     /// Grant view only: input from the controller is refused (for testing a
     /// controller on the same computer without a feedback loop).
     no_input: bool,
+    /// Exit after the first pairing attempt instead of waiting for the next.
+    once: bool,
 }
 
 fn options(args: &[String]) -> Res<Options> {
@@ -59,6 +63,7 @@ fn options(args: &[String]) -> Res<Options> {
         quality: QualityMode::QualityAuto,
         fps: 60,
         no_input: false,
+        once: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -82,6 +87,7 @@ fn options(args: &[String]) -> Res<Options> {
             }
             "--fps" => o.fps = val()?.parse()?,
             "--no-input" => o.no_input = true,
+            "--once" => o.once = true,
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
@@ -127,6 +133,44 @@ enum InputJob {
 
 pub fn run(args: Vec<String>) -> Res<()> {
     let opt = options(&args)?;
+    let listener = TcpListener::bind(("0.0.0.0", opt.port))?;
+    println!(
+        "
+  Rapport agent (LAN development mode)"
+    );
+    println!("  listening on TCP port {}", opt.port);
+    if opt.no_input {
+        println!(
+            "  input disabled (--no-input): the controller can only watch.
+"
+        );
+    } else {
+        println!(
+            "  WARNING: whoever pairs can see and control this computer.
+"
+        );
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    loop {
+        match serve_one(&opt, &listener, &rt) {
+            Ok(()) => println!("  session ended."),
+            Err(e) => println!("  session failed: {e}"),
+        }
+        if opt.once {
+            return Ok(());
+        }
+        println!(
+            "
+  waiting for the next connection (Ctrl+C to quit)"
+        );
+    }
+}
+
+/// One pairing attempt and, if it succeeds, one session.
+fn serve_one(opt: &Options, listener: &TcpListener, rt: &tokio::runtime::Runtime) -> Res<()> {
+    // Listed per session: displays may have changed in between.
     let displays = list_displays()?;
     let primary = displays
         .iter()
@@ -135,19 +179,8 @@ pub fn run(args: Vec<String>) -> Res<()> {
         .map_or(1, |d| d.display_id);
 
     let code = dev_lan::new_code()?;
-    let listener = TcpListener::bind(("0.0.0.0", opt.port))?;
-    println!("\n  Rapport agent (LAN development mode)");
-    println!("  listening on TCP port {}", opt.port);
-    println!("  pairing code: {code}  (one attempt; restart the agent for a new code)\n");
-    if opt.no_input {
-        println!("  input disabled (--no-input): the controller can only watch.\n");
-    } else {
-        println!("  WARNING: whoever pairs can see and control this computer.\n");
-    }
+    println!("  pairing code: {code}  (one attempt; a new code follows every attempt)\n");
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
     let start_kbps = opt.start_kbps.clamp(MIN_KBPS, opt.max_kbps.max(MIN_KBPS));
     let mut cfg = TransportConfig::new(Role::Agent);
     cfg.max_bitrate_bps = u64::from(opt.max_kbps) * 1000;
@@ -155,16 +188,26 @@ pub fn run(args: Vec<String>) -> Res<()> {
     let (peer, events) = rt.block_on(Peer::new(cfg))?;
     let peer = Arc::new(peer);
 
-    let offer = dev_lan::agent_accept(&listener, &code, |offer| {
+    let paired = dev_lan::agent_accept(listener, &code, |offer| {
         rt.block_on(async {
             peer.accept_offer(offer).await.map_err(|e| e.to_string())?;
             peer.local_sdp_after_gathering(Duration::from_secs(10))
                 .await
                 .map_err(|e| e.to_string())
         })
-    })?;
-    drop(listener);
-    let expected_fp = sdp_fingerprint(&offer)?;
+    });
+    // A failed attempt (wrong code, timeout, not a Rapport client) ends this
+    // round; the caller shows a new code.
+    let expected_fp = match paired
+        .map_err(Into::into)
+        .and_then(|offer| sdp_fingerprint(&offer).map_err(Into::into))
+    {
+        Ok(fp) => fp,
+        Err(e) => {
+            let _ = rt.block_on(peer.close());
+            return Err(e);
+        }
+    };
     println!("  paired; connecting...");
 
     let shared = Arc::new(Shared {
@@ -571,4 +614,26 @@ fn capture_loop(shared: &Shared, fps: u32, tx: &mpsc::UnboundedSender<CaptureOut
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn keeps_listening_unless_once_is_given() {
+        assert!(!options(&args(&[])).map(|o| o.once).unwrap_or(true));
+        assert!(options(&args(&["--once"])).map(|o| o.once).unwrap_or(false));
+    }
+
+    #[test]
+    fn unknown_or_incomplete_arguments_are_rejected() {
+        assert!(options(&args(&["--forever"])).is_err());
+        assert!(options(&args(&["--port"])).is_err());
+        assert!(options(&args(&["--port", "x"])).is_err());
+    }
 }
