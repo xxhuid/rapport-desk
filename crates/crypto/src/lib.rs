@@ -7,7 +7,10 @@
 //! - [`sealed`]: sealed peer messages (ChaCha20-Poly1305, per-direction keys,
 //!   strictly increasing sequence numbers).
 //!
-//! PAKE methods (OPAQUE, SPAKE2, DEVICE) build on these in later tasks.
+//! - [`opaque`]: OPAQUE long-term password registration and login.
+//! - [`totp`]: TOTP second factor and recovery codes.
+//!
+//! SPAKE2 and DEVICE build on these in later tasks.
 //! Changes to this crate must be reviewed in a separate session (AGENTS.md §6.8).
 //!
 //! Secret types zeroize on drop and never print key material through `Debug`.
@@ -15,16 +18,20 @@
 
 mod error;
 pub mod identity;
+pub mod opaque;
 pub mod schedule;
 pub mod sealed;
 mod session_id;
+pub mod totp;
 pub mod transcript;
 
 pub use error::{CryptoError, Result};
 pub use identity::{IdentityKey, PublicKey, Signature, TranscriptSignature};
+pub use opaque::{AgentLogin, ControllerLogin, PasswordRecord};
 pub use schedule::{Role, SessionKeys};
 pub use sealed::{Opener, SealedMessage, Sealer};
 pub use session_id::{SESSION_ID_LEN, SessionId};
+pub use totp::{RecoveryCodeHashes, TotpSecret, TotpVerifier};
 pub use transcript::{Transcript, TranscriptHash};
 
 /// Domain-separation labels (`docs/protocol.md` §4.2, §6.3, §7).

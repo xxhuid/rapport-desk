@@ -18,6 +18,14 @@ unwrap_used = "deny"
 dbg_macro = "deny"
 todo = "warn"
 
+# Argon2id with 64 MiB (OPAQUE's KSF) takes many seconds unoptimized; keep
+# the crypto tests fast in debug builds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
 [profile.release]
 lto = true
 codegen-units = 1

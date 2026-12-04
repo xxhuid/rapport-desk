@@ -37,6 +37,29 @@ pub enum CryptoError {
     EncryptFailed,
     #[error("sealed message sequence space exhausted")]
     SequenceExhausted,
+    /// Password authentication failed: wrong password, wrong agent key,
+    /// different `TH0`, or a tampered or malformed message. Deliberately not
+    /// more specific.
+    #[error("authentication failed")]
+    AuthFailed,
+    /// The transcript passed to an authentication method already had
+    /// messages absorbed; it must start at `TH0`. A local bug.
+    #[error("transcript is not at TH0")]
+    TranscriptNotAtStart,
+    /// The stored password record was made for another device key (the
+    /// device key changed): the password must be set again on this device.
+    #[error("password record belongs to another device key")]
+    RecordKeyMismatch,
+    #[error("malformed {0}")]
+    MalformedMessage(&'static str),
+    #[error("stored password record is malformed")]
+    MalformedRecord,
+    #[error("OPAQUE internal error")]
+    Opaque,
+    #[error("TOTP code is invalid")]
+    TotpInvalid,
+    #[error("recovery code is invalid")]
+    RecoveryCodeInvalid,
     #[error("operating system random number generator failed")]
     Rng,
 }
