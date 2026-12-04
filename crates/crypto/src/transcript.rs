@@ -44,6 +44,7 @@ impl fmt::Debug for TranscriptHash {
 /// Running transcript of one connection attempt.
 #[derive(Clone, Debug)]
 pub struct Transcript {
+    session_id: SessionId,
     hash: TranscriptHash,
 }
 
@@ -61,6 +62,7 @@ impl Transcript {
         update_lp(&mut h, connect_request)?;
         update_lp(&mut h, connect_accept)?;
         Ok(Self {
+            session_id: *session_id,
             hash: TranscriptHash(h.finalize().into()),
         })
     }
@@ -78,6 +80,11 @@ impl Transcript {
     /// The current transcript hash.
     pub fn hash(&self) -> TranscriptHash {
         self.hash
+    }
+
+    /// The session ID bound into `TH0`.
+    pub fn session_id(&self) -> SessionId {
+        self.session_id
     }
 }
 

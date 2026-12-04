@@ -61,8 +61,15 @@ fn aad(session_id: &SessionId, dir: Direction, seq: u64) -> Vec<u8> {
     a
 }
 
+// The cipher holds a copy of the key; it must be wiped on drop. This fails to
+// compile if the `zeroize` feature in Cargo.toml is lost.
+const _: fn() = || {
+    fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    wiped_on_drop::<ChaCha20Poly1305>();
+};
+
 fn cipher(key: &[u8; KEY_LEN]) -> ChaCha20Poly1305 {
-    <ChaCha20Poly1305 as KeyInit>::new_from_slice(key).expect("key is exactly 32 bytes")
+    <ChaCha20Poly1305 as KeyInit>::new(key.into())
 }
 
 /// Seals this side's outgoing messages.
@@ -110,11 +117,7 @@ impl Sealer {
                     aad: &ad,
                 },
             )
-            .map_err(|_| CryptoError::TooLong {
-                what: "sealed payload",
-                limit: MAX_PLAINTEXT_LEN,
-                actual: plaintext.len(),
-            })?;
+            .map_err(|_| CryptoError::EncryptFailed)?;
         self.next_seq += 1;
         Ok(SealedMessage { seq, ciphertext })
     }
@@ -216,14 +219,12 @@ mod tests {
 
     /// Controller and agent channels for the same session.
     fn pair(k: u8) -> ((Sealer, Opener), (Sealer, Opener)) {
-        let th = Transcript::new(&sid(5), b"req", b"acc")
-            .expect("short input")
-            .hash();
-        let c = SessionKeys::derive(&[k; 32], &th).expect("valid secret");
-        let a = SessionKeys::derive(&[k; 32], &th).expect("valid secret");
+        let t = Transcript::new(&sid(5), b"req", b"acc").expect("short input");
+        let c = SessionKeys::derive(&[k; 32], &t).expect("valid secret");
+        let a = SessionKeys::derive(&[k; 32], &t).expect("valid secret");
         (
-            c.into_channel(Role::Controller, sid(5)),
-            a.into_channel(Role::Agent, sid(5)),
+            c.into_channel(Role::Controller),
+            a.into_channel(Role::Agent),
         )
     }
 
@@ -326,10 +327,10 @@ mod tests {
             Err(CryptoError::DecryptFailed)
         );
 
-        // Same keys, different session ID in the AAD.
-        let th = Transcript::new(&sid(5), b"req", b"acc")?.hash();
-        let a = SessionKeys::derive(&[1u8; 32], &th)?;
-        let (_, mut a_open) = a.into_channel(Role::Agent, sid(6));
+        // Same secret and messages, different session ID.
+        let t = Transcript::new(&sid(6), b"req", b"acc")?;
+        let a = SessionKeys::derive(&[1u8; 32], &t)?;
+        let (_, mut a_open) = a.into_channel(Role::Agent);
         assert_eq!(
             a_open.open(m.seq, &m.ciphertext),
             Err(CryptoError::DecryptFailed)

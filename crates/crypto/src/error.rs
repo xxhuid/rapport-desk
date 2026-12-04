@@ -23,6 +23,8 @@ pub enum CryptoError {
     InvalidPublicKey,
     #[error("signature verification failed")]
     BadSignature,
+    #[error("shared secret is all zeros")]
+    WeakSharedSecret,
     #[error("key confirmation failed")]
     BadConfirmation,
     #[error("sealed message sequence {seq} is not above the last accepted {last}")]
@@ -31,6 +33,8 @@ pub enum CryptoError {
     DecryptFailed,
     #[error("sealed channel was closed after a failure")]
     ChannelPoisoned,
+    #[error("sealed message failed to encrypt")]
+    EncryptFailed,
     #[error("sealed message sequence space exhausted")]
     SequenceExhausted,
     #[error("operating system random number generator failed")]

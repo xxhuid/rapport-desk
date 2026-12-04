@@ -71,8 +71,8 @@ impl TranscriptCase {
         SessionId::from_bytes(&h(&self.session_id)).expect("16-byte session id")
     }
 
-    /// Returns (TH0, TH).
-    fn run(&self) -> (TranscriptHash, TranscriptHash) {
+    /// Returns TH0 and the transcript after every message.
+    fn run(&self) -> (TranscriptHash, Transcript) {
         let mut t = Transcript::new(
             &self.session_id(),
             &h(&self.connect_request),
@@ -83,7 +83,7 @@ impl TranscriptCase {
         for m in &self.messages {
             t.absorb(&h(m)).expect("message fits");
         }
-        (th0, t.hash())
+        (th0, t)
     }
 }
 
@@ -99,7 +99,8 @@ fn has_at_least_three_cases_each() {
 #[test]
 fn transcript_vectors() {
     for (i, c) in load().transcript.iter().enumerate() {
-        let (th0, th) = c.run();
+        let (th0, t) = c.run();
+        let th = t.hash();
         assert_eq!(th0.as_bytes().as_slice(), h(&c.th0), "case {i} TH0");
         assert_eq!(th.as_bytes().as_slice(), h(&c.th), "case {i} TH");
     }
@@ -109,8 +110,8 @@ fn transcript_vectors() {
 fn key_schedule_vectors() {
     let v = load();
     for (i, c) in v.key_schedule.iter().enumerate() {
-        let (_, th) = v.transcript[c.transcript].run();
-        let keys = SessionKeys::derive(&h(&c.k), &th).expect("valid secret");
+        let (_, t) = v.transcript[c.transcript].run();
+        let keys = SessionKeys::derive(&h(&c.k), &t).expect("valid secret");
         assert_eq!(
             keys.confirmation(Role::Controller).as_slice(),
             h(&c.confirm_c),
@@ -138,18 +139,18 @@ fn sealed_vectors() {
     let v = load();
     for (i, c) in v.sealed.iter().enumerate() {
         let tc = &v.transcript[c.transcript];
-        let (_, th) = tc.run();
+        let (_, t) = tc.run();
         let (sender, receiver) = match c.direction.as_str() {
             "c2a" => (Role::Controller, Role::Agent),
             "a2c" => (Role::Agent, Role::Controller),
             other => panic!("unknown direction {other}"),
         };
-        let (mut sealer, _) = SessionKeys::derive(&h(&c.k), &th)
+        let (mut sealer, _) = SessionKeys::derive(&h(&c.k), &t)
             .expect("valid secret")
-            .into_channel(sender, tc.session_id());
-        let (_, mut opener) = SessionKeys::derive(&h(&c.k), &th)
+            .into_channel(sender);
+        let (_, mut opener) = SessionKeys::derive(&h(&c.k), &t)
             .expect("valid secret")
-            .into_channel(receiver, tc.session_id());
+            .into_channel(receiver);
         for (seq, (p, ct)) in c.plaintexts.iter().zip(&c.ciphertexts).enumerate() {
             let m = sealer.seal(&h(p)).expect("seal");
             assert_eq!(m.seq, seq as u64, "case {i} seq");
@@ -164,7 +165,8 @@ fn sealed_vectors() {
 fn signature_vectors() {
     let v = load();
     for (i, c) in v.signatures.iter().enumerate() {
-        let (_, th) = v.transcript[c.transcript].run();
+        let (_, t) = v.transcript[c.transcript].run();
+        let th = t.hash();
         let key = IdentityKey::from_secret_bytes(&h(&c.seed)).expect("32-byte seed");
         let pk = key.public_key();
         assert_eq!(

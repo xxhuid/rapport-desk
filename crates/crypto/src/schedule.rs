@@ -12,16 +12,16 @@
 
 use std::fmt;
 
-use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::error::{CryptoError, Result};
 use crate::labels;
 use crate::sealed::{Direction, Opener, Sealer};
 use crate::session_id::SessionId;
-use crate::transcript::TranscriptHash;
+use crate::transcript::{Transcript, TranscriptHash};
 
 pub const KEY_LEN: usize = 32;
 pub const CONFIRMATION_LEN: usize = 32;
@@ -40,9 +40,35 @@ pub enum Role {
 
 type Key = Zeroizing<[u8; KEY_LEN]>;
 
+// Hash states keyed with secrets (HMAC, Ed25519 signing) and MAC outputs must
+// be wiped on drop (AGENTS.md §5). This fails to compile if the `zeroize`
+// features in Cargo.toml are lost.
+const _: fn() = || {
+    fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    wiped_on_drop::<sha2::block_api::Sha256VarCore>();
+    wiped_on_drop::<sha2::block_api::Sha512VarCore>();
+    wiped_on_drop::<hmac::digest::CtOutput<Hmac<Sha256>>>();
+};
+
+/// HMAC-SHA256 of the concatenated `parts`, into a zeroizing buffer.
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Key {
+    // HMAC accepts keys of any length, so this cannot fail.
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts keys of any length");
+    for part in parts {
+        mac.update(part);
+    }
+    // `CtOutput` is wiped on drop; copy straight into the zeroizing buffer.
+    let out = mac.finalize();
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    key.copy_from_slice(out.as_bytes());
+    key
+}
+
 /// All keys derived from one authentication. Zeroized on drop; `Debug` never
 /// prints key material.
 pub struct SessionKeys {
+    session_id: SessionId,
     th: TranscriptHash,
     c2a: Key,
     a2c: Key,
@@ -53,8 +79,12 @@ pub struct SessionKeys {
 
 impl SessionKeys {
     /// Derives the session keys from the authentication method's output `K`
-    /// and the final transcript hash `TH`.
-    pub fn derive(shared_secret: &[u8], th: &TranscriptHash) -> Result<Self> {
+    /// and the transcript once every key-exchange value is in it.
+    ///
+    /// HKDF-SHA256 (RFC 5869) is written out here on top of HMAC so that the
+    /// PRK and every intermediate state are zeroized; with 32-byte outputs,
+    /// Expand is the single block `T(1) = HMAC(PRK, info ‖ 0x01)`.
+    pub fn derive(shared_secret: &[u8], transcript: &Transcript) -> Result<Self> {
         if shared_secret.len() < MIN_SHARED_SECRET_LEN {
             return Err(CryptoError::BadLength {
                 what: "shared secret",
@@ -62,16 +92,18 @@ impl SessionKeys {
                 actual: shared_secret.len(),
             });
         }
-        let hk = Hkdf::<Sha256>::new(Some(th.as_bytes()), shared_secret);
-        let expand = |info: &[u8]| -> Key {
-            let mut okm = Zeroizing::new([0u8; KEY_LEN]);
-            // 32 bytes is far below HKDF-SHA256's 255 * 32 byte output limit.
-            hk.expand(info, okm.as_mut())
-                .expect("32-byte HKDF-SHA256 output is always valid");
-            okm
-        };
+        // An all-zero K (e.g. X25519 with a small-order peer key) would let
+        // anyone compute the session keys.
+        let any_bit = shared_secret.iter().fold(0u8, |acc, b| acc | b);
+        if bool::from(any_bit.ct_eq(&0)) {
+            return Err(CryptoError::WeakSharedSecret);
+        }
+        let th = transcript.hash();
+        let prk = hmac_sha256(th.as_bytes(), &[shared_secret]);
+        let expand = |info: &[u8]| hmac_sha256(prk.as_ref(), &[info, &[0x01]]);
         Ok(Self {
-            th: *th,
+            session_id: transcript.session_id(),
+            th,
             c2a: expand(labels::SEAL_C2A),
             a2c: expand(labels::SEAL_A2C),
             confirm_c: expand(labels::CONFIRM_C),
@@ -85,28 +117,27 @@ impl SessionKeys {
         self.th
     }
 
-    fn confirm_mac(&self, sender: Role) -> Hmac<Sha256> {
+    /// The key-confirmation MAC that `sender` sends to prove it holds the keys.
+    pub fn confirmation(&self, sender: Role) -> [u8; CONFIRMATION_LEN] {
+        *self.confirm_mac(sender)
+    }
+
+    fn confirm_mac(&self, sender: Role) -> Key {
         let key = match sender {
             Role::Controller => &self.confirm_c,
             Role::Agent => &self.confirm_a,
         };
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key.as_ref())
-            .expect("HMAC accepts keys of any length");
-        mac.update(labels::CONFIRM);
-        mac.update(self.th.as_bytes());
-        mac
-    }
-
-    /// The key-confirmation MAC that `sender` sends to prove it holds the keys.
-    pub fn confirmation(&self, sender: Role) -> [u8; CONFIRMATION_LEN] {
-        self.confirm_mac(sender).finalize().into_bytes().into()
+        hmac_sha256(key.as_ref(), &[labels::CONFIRM, self.th.as_bytes()])
     }
 
     /// Checks the peer's key-confirmation MAC in constant time.
     pub fn verify_confirmation(&self, sender: Role, mac: &[u8]) -> Result<()> {
-        self.confirm_mac(sender)
-            .verify_slice(mac)
-            .map_err(|_| CryptoError::BadConfirmation)
+        let expected = self.confirm_mac(sender);
+        if mac.len() == CONFIRMATION_LEN && bool::from(expected.as_ref().ct_eq(mac)) {
+            Ok(())
+        } else {
+            Err(CryptoError::BadConfirmation)
+        }
     }
 
     /// The exporter key, for binding later secrets such as restore tokens.
@@ -115,9 +146,10 @@ impl SessionKeys {
     }
 
     /// Splits the keys into this side's sealed channel: a sealer for outgoing
-    /// and an opener for incoming messages. Confirmation and exporter keys are
-    /// dropped (and zeroized), so take what you need first.
-    pub fn into_channel(self, me: Role, session_id: SessionId) -> (Sealer, Opener) {
+    /// and an opener for incoming messages, bound to the transcript's session
+    /// ID. Confirmation and exporter keys are dropped (and zeroized), so take
+    /// what you need first.
+    pub fn into_channel(self, me: Role) -> (Sealer, Opener) {
         let (send_key, send_dir, recv_key, recv_dir) = match me {
             Role::Controller => (
                 &self.c2a,
@@ -133,8 +165,8 @@ impl SessionKeys {
             ),
         };
         (
-            Sealer::new(Zeroizing::new(**send_key), session_id, send_dir),
-            Opener::new(Zeroizing::new(**recv_key), session_id, recv_dir),
+            Sealer::new(Zeroizing::new(**send_key), self.session_id, send_dir),
+            Opener::new(Zeroizing::new(**recv_key), self.session_id, recv_dir),
         )
     }
 }
@@ -153,11 +185,9 @@ mod tests {
     use super::*;
     use crate::transcript::Transcript;
 
-    fn th(tag: &[u8]) -> TranscriptHash {
+    fn th(tag: &[u8]) -> Transcript {
         let sid = SessionId::from_bytes(&[3u8; 16]).expect("16 bytes");
-        Transcript::new(&sid, tag, b"accept")
-            .expect("short input")
-            .hash()
+        Transcript::new(&sid, tag, b"accept").expect("short input")
     }
 
     #[test]
@@ -210,6 +240,17 @@ mod tests {
             Err(CryptoError::BadConfirmation)
         );
         Ok(())
+    }
+
+    #[test]
+    fn rejects_all_zero_shared_secret() {
+        assert_eq!(
+            SessionKeys::derive(&[0u8; 32], &th(b"r")).map(|_| ()),
+            Err(CryptoError::WeakSharedSecret)
+        );
+        let mut almost = [0u8; 64];
+        almost[63] = 1;
+        assert!(SessionKeys::derive(&almost, &th(b"r")).is_ok());
     }
 
     #[test]

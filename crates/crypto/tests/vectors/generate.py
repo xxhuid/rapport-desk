@@ -15,7 +15,9 @@ import json
 import pathlib
 import struct
 
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
@@ -52,11 +54,10 @@ def transcript(session_id, request, accept, messages):
     return th0, th
 
 
-# --- §7.2 key schedule (RFC 5869 HKDF-SHA256, 32-byte outputs) ---------------
+# --- §7.2 key schedule (HKDF-SHA256 from `cryptography`, 32-byte outputs) -----
 
 def hkdf32(salt: bytes, ikm: bytes, info: bytes) -> bytes:
-    prk = hmac256(salt, ikm)
-    return hmac256(prk, info + b"\x01")
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=info).derive(ikm)
 
 
 def schedule(k: bytes, th: bytes) -> dict:

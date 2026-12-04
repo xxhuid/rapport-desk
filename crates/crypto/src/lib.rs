@@ -48,6 +48,27 @@ pub mod labels {
 mod tests {
     use super::labels::*;
 
+    /// No signature label may be a prefix of another, or a signature for one
+    /// purpose could be reinterpreted as one for another. Add every new label
+    /// used with an Ed25519 key here.
+    #[test]
+    fn signature_labels_are_prefix_free() {
+        let signed = [
+            REGISTER,
+            LOGIN,
+            DEVICE_AUTH_AGENT,
+            DEVICE_AUTH_CONTROLLER,
+            CONTROLLER_POP,
+        ];
+        for (i, a) in signed.iter().enumerate() {
+            for (j, b) in signed.iter().enumerate() {
+                if i != j {
+                    assert!(!b.starts_with(a), "{a:?} is a prefix of {b:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn labels_are_unique_and_versioned() {
         let all = [
