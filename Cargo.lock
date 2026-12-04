@@ -3243,7 +3243,7 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "rapport-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rapport-capture",
  "rapport-encoder",
@@ -3259,7 +3259,7 @@ dependencies = [
 
 [[package]]
 name = "rapport-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "png",
  "thiserror 2.0.21",
@@ -3268,7 +3268,7 @@ dependencies = [
 
 [[package]]
 name = "rapport-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rapport-decoder",
  "rapport-input",
@@ -3288,11 +3288,11 @@ dependencies = [
 
 [[package]]
 name = "rapport-crypto"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rapport-decoder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rapport-capture",
  "rapport-encoder",
@@ -3302,7 +3302,7 @@ dependencies = [
 
 [[package]]
 name = "rapport-encoder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "openh264",
  "rapport-capture",
@@ -3312,7 +3312,7 @@ dependencies = [
 
 [[package]]
 name = "rapport-i18n"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fluent-bundle",
  "fluent-syntax",
@@ -3322,7 +3322,7 @@ dependencies = [
 
 [[package]]
 name = "rapport-input"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rapport-capture",
  "thiserror 2.0.21",
@@ -3331,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "rapport-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -3341,7 +3341,7 @@ dependencies = [
 
 [[package]]
 name = "rapport-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "prost",
@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "rapport-signal-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -3361,7 +3361,7 @@ dependencies = [
 
 [[package]]
 name = "rapport-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",

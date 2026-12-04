@@ -8,6 +8,12 @@
 
 ## [未发布]
 
+## [0.2.0] - 2026-12-04
+
+阶段 1：局域网技术验证完成。两台 Windows 电脑在同一局域网内能看能控：`rapport-client`（Tauri 2 界面）用"IP + 一次性配对码"连接 `rapport-agent`，画面清晰，键鼠和 Win、Alt+Tab 等系统快捷键都作用在被控端，端到端延迟实测平均约 32 ms（目标 < 100 ms）。WebRTC 库（webrtc-rs，ADR 0001）和控制端解码方案（Rust 解码 + 原生显示，ADR 0002）经真机验证后定稿。实测数据、遇到的问题和阶段 2 风险见 `docs/stage1-summary.md`。
+
+仍是**开发版**：连接靠阶段 1 的开发模式（需 `--features dev-lan` 编译，只能在自己的局域网里用），没有正式的身份认证、跨网连接和自动重连（阶段 2）；锁屏、UAC 和管理员窗口无法远程操作（阶段 3）。
+
 ### 新增
 
 - 被控端弹出 UAC 提示或进入锁屏/登录界面时，控制端在工具条下方显示提示"被控端正在显示 UAC 提示或登录界面，暂时无法远程查看或操作，请在被控端本机处理"，画面恢复后提示自动消失。此前画面只是停住、看不出原因。真正能远程操作这些界面要等阶段 3 的系统服务。协议未改（用已有的 `PEER_SECURE_DESKTOP` 通知）；被控端和控制端都要用新代码重新编译。2026-12-04 两台电脑实测通过（T1-10）：UAC 弹出和 Win+L 锁屏时提示立即出现，在被控端本机处理后提示消失、画面恢复。
@@ -75,5 +81,6 @@
 - 项目启动说明、项目约定（AGENTS.md）、协议规范、安全设计、里程碑、ADR 模板。
 - 线路摸底工具 `tools/netprobe`。
 
-[未发布]: https://github.com/xxhuid/rapport-desk/compare/v0.1.0...HEAD
+[未发布]: https://github.com/xxhuid/rapport-desk/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/xxhuid/rapport-desk/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/xxhuid/rapport-desk/releases/tag/v0.1.0
