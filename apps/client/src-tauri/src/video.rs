@@ -48,6 +48,10 @@ struct VideoWindow {
     buttons_down: u32,
     /// None in view-only mode: keys then stay with this computer.
     keyboard: Option<KeyboardHook>,
+    /// The user gave the keyboard back (Ctrl+Alt+Home): `focus` does not
+    /// take it again until the video is clicked or the window is left and
+    /// activated again.
+    released: bool,
 }
 
 thread_local! {
@@ -128,6 +132,7 @@ pub fn create(
             } else {
                 KeyboardHook::start(hwnd, net_for_hook)
             },
+            released: false,
         })
     });
     focus();
@@ -189,14 +194,28 @@ fn apply_region(v: &VideoWindow) {
     }
 }
 
+/// Gives the video keyboard focus, unless the user released the keyboard.
 pub fn focus() {
     // Not inside `with_video`: SetFocus sends WM_SETFOCUS synchronously.
-    if let Some(hwnd) = with_video(|v| v.hwnd) {
+    if let Some(Some(hwnd)) = with_video(|v| (!v.released).then_some(v.hwnd)) {
         // SAFETY: focusing our own window on the UI thread.
         unsafe {
             let _ = SetFocus(Some(hwnd));
         }
     }
+}
+
+/// The Tauri window lost focus. If another application is now in front, the
+/// next activation may take the keyboard again; focus that merely moved
+/// inside our window (to the WebView) keeps a release in force.
+pub fn window_blurred() {
+    with_video(|v| {
+        // SAFETY: plain queries about our own window.
+        let ours = unsafe { GetForegroundWindow() == GetAncestor(v.hwnd, GA_ROOT) };
+        if !ours {
+            v.released = false;
+        }
+    });
 }
 
 pub fn add_cursor(shape: &CursorShape) {
@@ -396,6 +415,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
             };
             if down {
+                with_video(|v| v.released = false);
                 // SAFETY: focusing our own window so keys go to the remote
                 // side. Outside `with_video`: this sends WM_SETFOCUS.
                 unsafe {
@@ -442,6 +462,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_RELEASE_KEYBOARD => {
             // Ctrl+Alt+Home: hand focus to the Tauri window (and so the
             // WebView); keys act locally until the video is clicked again.
+            // Set first: the focus change below fires the window's focus
+            // event, which would otherwise take the keyboard right back.
+            with_video(|v| v.released = true);
             // SAFETY: querying and focusing windows of this thread.
             unsafe {
                 if let Ok(parent) = GetParent(hwnd) {

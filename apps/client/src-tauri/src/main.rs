@@ -48,6 +48,10 @@ fn main() {
                 #[cfg(all(windows, feature = "dev-lan"))]
                 video::fit_to_parent();
             }
+            #[cfg(all(windows, feature = "dev-lan"))]
+            if matches!(event, WindowEvent::Focused(false)) {
+                video::window_blurred();
+            }
         })
         .run(tauri::generate_context!());
     if let Err(e) = result {
