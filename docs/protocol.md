@@ -110,7 +110,7 @@
 
 ```
 register_sig = Ed25519.sign(device_sk, "rapport/v1/register" ‖ server_nonce ‖ device_pk)
-login_sig    = Ed25519.sign(device_sk, "rapport/v1/login"    ‖ server_nonce ‖ device_id_utf8 ‖ device_pk)
+login_sig    = Ed25519.sign(device_sk, "rapport/v1/login"    ‖ server_nonce ‖ LP(device_id_utf8) ‖ device_pk)
 ```
 
 `‖` 表示按字节拼接；变长字段前加 4 字节大端长度（第 7.1 节的 `LP()` 规则，下同）。
@@ -390,8 +390,8 @@ aad        = "rapport/v1/sealed" ‖ session_id ‖ 方向字节(0x01=C→A, 0x0
 ciphertext = ChaCha20-Poly1305(k_dir, nonce, aad, SealedPayload 的序列化字节)
 ```
 
-- 每个方向 `seq` 从 0 开始**严格递增**；收到 `seq` 不大于已处理的最大值 → 丢弃（防重放、防乱序注入）。信令转发保持顺序，正常情况下不会乱序。
-- 解密失败 → 立即断开（`SEALED_DECRYPT_FAILED`）。
+- 每个方向 `seq` 从 0 开始，**每条加 1，必须连续**：接收方只接受"上一条 + 1"（第一条必须是 0）。信令走可靠、有序的 wss，正常情况下不会重复、乱序或跳号；出现任何一种都说明消息被重放、调换或删除（负责人 2026-12-04 确认，原为"只要大于已处理的最大值即可"）。
+- `seq` 不符或解密失败 → **立即断开**（`SEALED_DECRYPT_FAILED`），之后该方向不再接受任何密封消息。
 - `SealedPayload` 是一个 `oneof`：`Offer`、`Answer`、`IceCandidate`、`IceEndOfCandidates`、`TotpProof`、`ResumeProof`、`IceRestart`、`ControllerProof`。一个 `Sealed` 只装一条；C 的"第一条密封消息"实际是连续几条（`ControllerProof`、可选 `TotpProof`、`Offer`），A 全部验过才处理 `Offer`。
 - 密封消息在整个会话期间可用（ICE 重启、断线后重新协商都走它）。
 
