@@ -1,10 +1,31 @@
-//! Cryptographic building blocks for Rapport: PAKE (OPAQUE, SPAKE2), device
-//! signatures, the transcript hash, key schedule and sealed peer messages.
+//! Cryptographic building blocks for Rapport (`docs/protocol.md` §2, §4.2, §6.3, §7).
 //!
-//! Stage 0 only fixes the domain-separation labels from `docs/protocol.md`
-//! so that every later component uses the same strings. Implementations land
-//! in stage 2 and must be reviewed in a separate session (AGENTS.md §6.8).
+//! - [`identity`]: Ed25519 device and controller keys, and every signature the
+//!   protocol defines (registration, login, transcript signatures).
+//! - [`transcript`]: the transcript hash `TH`.
+//! - [`schedule`]: HKDF key schedule and key confirmation.
+//! - [`sealed`]: sealed peer messages (ChaCha20-Poly1305, per-direction keys,
+//!   strictly increasing sequence numbers).
+//!
+//! PAKE methods (OPAQUE, SPAKE2, DEVICE) build on these in later tasks.
+//! Changes to this crate must be reviewed in a separate session (AGENTS.md §6.8).
+//!
+//! Secret types zeroize on drop and never print key material through `Debug`.
 #![forbid(unsafe_code)]
+
+mod error;
+pub mod identity;
+pub mod schedule;
+pub mod sealed;
+mod session_id;
+pub mod transcript;
+
+pub use error::{CryptoError, Result};
+pub use identity::{IdentityKey, PublicKey, Signature, TranscriptSignature};
+pub use schedule::{Role, SessionKeys};
+pub use sealed::{Opener, SealedMessage, Sealer};
+pub use session_id::{SESSION_ID_LEN, SessionId};
+pub use transcript::{Transcript, TranscriptHash};
 
 /// Domain-separation labels (`docs/protocol.md` §4.2, §6.3, §7).
 pub mod labels {

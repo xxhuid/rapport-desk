@@ -1,0 +1,371 @@
+//! Sealed peer messages (`docs/protocol.md` §7.3).
+//!
+//! ```text
+//! nonce      = 4 zero bytes ‖ u64_be(seq)
+//! aad        = "rapport/v1/sealed" ‖ session_id ‖ direction byte ‖ u64_be(seq)
+//! ciphertext = ChaCha20-Poly1305(k_dir, nonce, aad, SealedPayload bytes)
+//! ```
+//!
+//! Each direction has its own key and its own `seq`, starting at 0 and
+//! strictly increasing. A receiver drops any `seq` not above the highest it has
+//! accepted. After any failure the opener refuses all further messages: the
+//! caller must end the session (`SEALED_DECRYPT_FAILED`).
+
+use std::fmt;
+
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use zeroize::Zeroizing;
+
+use crate::error::{CryptoError, Result};
+use crate::labels;
+use crate::schedule::KEY_LEN;
+use crate::session_id::SessionId;
+
+/// Poly1305 tag length appended to every ciphertext.
+pub const TAG_LEN: usize = 16;
+
+/// Largest `SealedPayload` accepted. The protocol frame limit is 64 KiB per
+/// signaling message (§3.1, §11) and a `PeerEnvelope` may carry several sealed
+/// messages (`piggyback_sealed`), so one payload gets at most half of that. An
+/// SDP is a few KiB.
+pub const MAX_PLAINTEXT_LEN: usize = 32 * 1024;
+
+/// Direction byte in the associated data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Direction {
+    ControllerToAgent = 0x01,
+    AgentToController = 0x02,
+}
+
+/// One sealed message as carried in `Sealed{seq, ciphertext}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedMessage {
+    pub seq: u64,
+    pub ciphertext: Vec<u8>,
+}
+
+fn nonce(seq: u64) -> Nonce {
+    let mut n = [0u8; 12];
+    n[4..].copy_from_slice(&seq.to_be_bytes());
+    Nonce::from(n)
+}
+
+fn aad(session_id: &SessionId, dir: Direction, seq: u64) -> Vec<u8> {
+    let mut a = Vec::with_capacity(labels::SEALED_AAD.len() + 16 + 1 + 8);
+    a.extend_from_slice(labels::SEALED_AAD);
+    a.extend_from_slice(session_id.as_bytes());
+    a.push(dir as u8);
+    a.extend_from_slice(&seq.to_be_bytes());
+    a
+}
+
+fn cipher(key: &[u8; KEY_LEN]) -> ChaCha20Poly1305 {
+    <ChaCha20Poly1305 as KeyInit>::new_from_slice(key).expect("key is exactly 32 bytes")
+}
+
+/// Seals this side's outgoing messages.
+pub struct Sealer {
+    key: Zeroizing<[u8; KEY_LEN]>,
+    session_id: SessionId,
+    dir: Direction,
+    next_seq: u64,
+}
+
+impl Sealer {
+    pub(crate) fn new(
+        key: Zeroizing<[u8; KEY_LEN]>,
+        session_id: SessionId,
+        dir: Direction,
+    ) -> Self {
+        Self {
+            key,
+            session_id,
+            dir,
+            next_seq: 0,
+        }
+    }
+
+    /// Encrypts one serialized `SealedPayload` under the next sequence number.
+    pub fn seal(&mut self, plaintext: &[u8]) -> Result<SealedMessage> {
+        if plaintext.len() > MAX_PLAINTEXT_LEN {
+            return Err(CryptoError::TooLong {
+                what: "sealed payload",
+                limit: MAX_PLAINTEXT_LEN,
+                actual: plaintext.len(),
+            });
+        }
+        // u64::MAX is never used, so the counter cannot wrap.
+        if self.next_seq == u64::MAX {
+            return Err(CryptoError::SequenceExhausted);
+        }
+        let seq = self.next_seq;
+        let ad = aad(&self.session_id, self.dir, seq);
+        let ciphertext = cipher(&self.key)
+            .encrypt(
+                &nonce(seq),
+                Payload {
+                    msg: plaintext,
+                    aad: &ad,
+                },
+            )
+            .map_err(|_| CryptoError::TooLong {
+                what: "sealed payload",
+                limit: MAX_PLAINTEXT_LEN,
+                actual: plaintext.len(),
+            })?;
+        self.next_seq += 1;
+        Ok(SealedMessage { seq, ciphertext })
+    }
+}
+
+impl fmt::Debug for Sealer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sealer")
+            .field("dir", &self.dir)
+            .field("next_seq", &self.next_seq)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Opens the peer's incoming messages.
+pub struct Opener {
+    key: Zeroizing<[u8; KEY_LEN]>,
+    session_id: SessionId,
+    dir: Direction,
+    last_seq: Option<u64>,
+    poisoned: bool,
+}
+
+impl Opener {
+    pub(crate) fn new(
+        key: Zeroizing<[u8; KEY_LEN]>,
+        session_id: SessionId,
+        dir: Direction,
+    ) -> Self {
+        Self {
+            key,
+            session_id,
+            dir,
+            last_seq: None,
+            poisoned: false,
+        }
+    }
+
+    /// Decrypts one sealed message. Any error poisons the opener; every later
+    /// call then fails with [`CryptoError::ChannelPoisoned`].
+    pub fn open(&mut self, seq: u64, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        if self.poisoned {
+            return Err(CryptoError::ChannelPoisoned);
+        }
+        let result = self.try_open(seq, ciphertext);
+        match &result {
+            Ok(_) => self.last_seq = Some(seq),
+            Err(_) => self.poisoned = true,
+        }
+        result
+    }
+
+    fn try_open(&self, seq: u64, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        if let Some(last) = self.last_seq
+            && seq <= last
+        {
+            return Err(CryptoError::Replay { seq, last });
+        }
+        if ciphertext.len() > MAX_PLAINTEXT_LEN + TAG_LEN {
+            return Err(CryptoError::TooLong {
+                what: "sealed ciphertext",
+                limit: MAX_PLAINTEXT_LEN + TAG_LEN,
+                actual: ciphertext.len(),
+            });
+        }
+        let ad = aad(&self.session_id, self.dir, seq);
+        cipher(&self.key)
+            .decrypt(
+                &nonce(seq),
+                Payload {
+                    msg: ciphertext,
+                    aad: &ad,
+                },
+            )
+            .map(Zeroizing::new)
+            .map_err(|_| CryptoError::DecryptFailed)
+    }
+}
+
+impl fmt::Debug for Opener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Opener")
+            .field("dir", &self.dir)
+            .field("last_seq", &self.last_seq)
+            .field("poisoned", &self.poisoned)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schedule::{Role, SessionKeys};
+    use crate::transcript::Transcript;
+
+    fn sid(b: u8) -> SessionId {
+        SessionId::from_bytes(&[b; 16]).expect("16 bytes")
+    }
+
+    /// Controller and agent channels for the same session.
+    fn pair(k: u8) -> ((Sealer, Opener), (Sealer, Opener)) {
+        let th = Transcript::new(&sid(5), b"req", b"acc")
+            .expect("short input")
+            .hash();
+        let c = SessionKeys::derive(&[k; 32], &th).expect("valid secret");
+        let a = SessionKeys::derive(&[k; 32], &th).expect("valid secret");
+        (
+            c.into_channel(Role::Controller, sid(5)),
+            a.into_channel(Role::Agent, sid(5)),
+        )
+    }
+
+    #[test]
+    fn round_trip_both_directions() -> Result<()> {
+        let ((mut c_seal, mut c_open), (mut a_seal, mut a_open)) = pair(1);
+        for i in 0..3u8 {
+            let m = c_seal.seal(&[i; 100])?;
+            assert_eq!(m.seq, u64::from(i));
+            assert_eq!(a_open.open(m.seq, &m.ciphertext)?.as_slice(), &[i; 100]);
+        }
+        let m = a_seal.seal(b"answer")?;
+        assert_eq!(c_open.open(m.seq, &m.ciphertext)?.as_slice(), b"answer");
+        Ok(())
+    }
+
+    #[test]
+    fn replay_is_rejected_and_poisons() -> Result<()> {
+        let ((mut c_seal, _), (_, mut a_open)) = pair(1);
+        let m0 = c_seal.seal(b"zero")?;
+        let m1 = c_seal.seal(b"one")?;
+        a_open.open(m0.seq, &m0.ciphertext)?;
+        a_open.open(m1.seq, &m1.ciphertext)?;
+        assert_eq!(
+            a_open.open(m1.seq, &m1.ciphertext),
+            Err(CryptoError::Replay { seq: 1, last: 1 })
+        );
+        let m2 = c_seal.seal(b"two")?;
+        assert_eq!(
+            a_open.open(m2.seq, &m2.ciphertext),
+            Err(CryptoError::ChannelPoisoned)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reordering_is_rejected() -> Result<()> {
+        let ((mut c_seal, _), (_, mut a_open)) = pair(1);
+        let m0 = c_seal.seal(b"zero")?;
+        let m1 = c_seal.seal(b"one")?;
+        a_open.open(m1.seq, &m1.ciphertext)?;
+        assert_eq!(
+            a_open.open(m0.seq, &m0.ciphertext),
+            Err(CryptoError::Replay { seq: 0, last: 1 })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gaps_are_allowed() -> Result<()> {
+        let ((mut c_seal, _), (_, mut a_open)) = pair(1);
+        let _dropped = c_seal.seal(b"zero")?;
+        let m1 = c_seal.seal(b"one")?;
+        assert_eq!(a_open.open(m1.seq, &m1.ciphertext)?.as_slice(), b"one");
+        Ok(())
+    }
+
+    #[test]
+    fn tampering_fails() -> Result<()> {
+        let ((mut c_seal, _), _) = pair(1);
+        let m = c_seal.seal(b"offer")?;
+
+        // Flipped ciphertext byte, flipped tag byte, truncation, empty.
+        let mut flipped = m.ciphertext.clone();
+        flipped[0] ^= 1;
+        let mut tag = m.ciphertext.clone();
+        let last = tag.len() - 1;
+        tag[last] ^= 1;
+        let truncated = &m.ciphertext[..m.ciphertext.len() - 1];
+        for bad in [&flipped[..], &tag[..], truncated, &[]] {
+            let (_, (_, mut a_open)) = pair(1);
+            assert_eq!(a_open.open(m.seq, bad), Err(CryptoError::DecryptFailed));
+        }
+
+        // Same bytes under another sequence number (AAD and nonce bind seq).
+        let (_, (_, mut a_open)) = pair(1);
+        assert_eq!(
+            a_open.open(1, &m.ciphertext),
+            Err(CryptoError::DecryptFailed)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_key_session_or_direction_fails() -> Result<()> {
+        let ((mut c_seal, _), _) = pair(1);
+        let m = c_seal.seal(b"offer")?;
+
+        // Different shared secret.
+        let (_, (_, mut a_open)) = pair(2);
+        assert_eq!(
+            a_open.open(m.seq, &m.ciphertext),
+            Err(CryptoError::DecryptFailed)
+        );
+
+        // Reflection: the controller must not accept its own message back.
+        let ((_, mut c_open), _) = pair(1);
+        assert_eq!(
+            c_open.open(m.seq, &m.ciphertext),
+            Err(CryptoError::DecryptFailed)
+        );
+
+        // Same keys, different session ID in the AAD.
+        let th = Transcript::new(&sid(5), b"req", b"acc")?.hash();
+        let a = SessionKeys::derive(&[1u8; 32], &th)?;
+        let (_, mut a_open) = a.into_channel(Role::Agent, sid(6));
+        assert_eq!(
+            a_open.open(m.seq, &m.ciphertext),
+            Err(CryptoError::DecryptFailed)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn size_limits() -> Result<()> {
+        let ((mut c_seal, _), (_, mut a_open)) = pair(1);
+        let m = c_seal.seal(&vec![0u8; MAX_PLAINTEXT_LEN])?;
+        assert_eq!(a_open.open(m.seq, &m.ciphertext)?.len(), MAX_PLAINTEXT_LEN);
+        assert!(matches!(
+            c_seal.seal(&vec![0u8; MAX_PLAINTEXT_LEN + 1]),
+            Err(CryptoError::TooLong { .. })
+        ));
+        let (_, (_, mut a_open)) = pair(1);
+        assert!(matches!(
+            a_open.open(0, &vec![0u8; MAX_PLAINTEXT_LEN + TAG_LEN + 1]),
+            Err(CryptoError::TooLong { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_exhaustion() {
+        let ((mut c_seal, _), _) = pair(1);
+        c_seal.next_seq = u64::MAX - 1;
+        assert!(c_seal.seal(b"last").is_ok());
+        assert_eq!(c_seal.seal(b"over"), Err(CryptoError::SequenceExhausted));
+    }
+
+    #[test]
+    fn debug_does_not_print_keys() {
+        let ((c_seal, c_open), _) = pair(1);
+        let s = format!("{c_seal:?} {c_open:?}");
+        assert!(!s.contains("key"));
+    }
+}
