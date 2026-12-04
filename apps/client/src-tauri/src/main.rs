@@ -26,6 +26,10 @@ fn main() {
         )
         .with_writer(std::io::stderr)
         .init();
+    #[cfg(all(windows, feature = "dev-lan"))]
+    if std::env::args().nth(1).as_deref() == Some(keyboard::HELPER_ARG) {
+        std::process::exit(keyboard::run_helper());
+    }
 
     let result = tauri::Builder::default()
         .manage(commands::Client::default())

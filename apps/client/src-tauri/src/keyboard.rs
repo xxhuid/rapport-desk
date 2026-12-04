@@ -3,21 +3,35 @@
 //! Ctrl+Esc and similar shortcuts reach the remote computer instead of acting
 //! locally. Ctrl+Alt+Home gives the keyboard back (milestones 1.7).
 //!
-//! The hook lives on its own thread with its own message loop. Windows calls a
-//! low-level hook by sending a message to the installing thread and skips (and
-//! eventually removes) the hook if that thread does not answer in time, so it
-//! must not share the UI thread with WebView2 and Tauri.
+//! The hook runs in a helper process: this executable started again with
+//! `--keyboard-hook`. While a process hosting WebView2 owns a low-level
+//! keyboard hook and is in the foreground, Windows calls no low-level hook at
+//! all, its own or anyone else's; without one in the process, hooks work.
+//! Measured on Windows 11 (2026-12-04): an in-process hook saw 0 of 2 test
+//! events, a hook in another process 2 of 2.
+//!
+//! The helper talks to this process over its standard input and output,
+//! one line per message:
+//!
+//! - to the helper: `on <top-level hwnd> <video hwnd>` (capture starts) and
+//!   `off`; end of input makes it remove the hook and exit;
+//! - from the helper: `k <hid usage> <1|0>` (key down/up for the remote side).
+//!
+//! On the release shortcut the helper posts [`WM_RELEASE_KEYBOARD`] to the
+//! video window. Nothing here logs which key was pressed (AGENTS.md section 6).
 
 use crate::session::ToNet;
 use rapport_input::keymap::{pc_to_hid, special};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, mpsc as std_mpsc};
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::process::CommandExt;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use tokio::sync::mpsc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
@@ -25,18 +39,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// Command-line switch that runs this executable as the hook helper.
+pub const HELPER_ARG: &str = "--keyboard-hook";
+
 /// Posted to the video window when the release shortcut was pressed; the
 /// window then gives focus back to the Tauri window (UI thread work).
 pub const WM_RELEASE_KEYBOARD: u32 = WM_APP + 1;
 
-/// Posted to the hook thread: reinstall the hook so it runs first.
-const WM_REHOOK: u32 = WM_APP + 2;
+/// `CREATE_NO_WINDOW`: the helper gets no console window of its own.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// While capturing, the hook is reinstalled this often. Windows calls the
-/// most recently installed low-level hook first, and other software (remote
-/// desktop tools, vendor utilities) may install theirs later and end the
-/// chain without calling ours; seen on a real machine (2026-12-03).
-const REHOOK_INTERVAL_MS: u32 = 1000;
+/// Longest line accepted on either pipe.
+const MAX_LINE: usize = 64;
 
 /// HID usages used here (keyboard page 0x07).
 mod hid {
@@ -47,157 +61,211 @@ mod hid {
     pub const NUM_LOCK: u32 = 0x53;
 }
 
-struct Shared {
-    /// The video window and its top-level window, as integers (HWND is not
-    /// `Send`).
-    video: isize,
-    root: isize,
-    net: mpsc::UnboundedSender<ToNet>,
-    /// HID usages currently held down: drops local auto-repeat and detects
-    /// the release shortcut.
-    pressed: HashSet<u32>,
-}
+/// The top-level and video windows (as integers: HWND is not `Send`). Set in
+/// the main process by `KeyboardHook::start`, in the helper by `on`.
+static ROOT: AtomicIsize = AtomicIsize::new(0);
+static VIDEO: AtomicIsize = AtomicIsize::new(0);
 
-/// True while the video window has keyboard focus. Set by the UI thread.
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
-/// Test events (injected F24) seen by the hook; see `self_test`.
-static SELF_TEST_SEEN: AtomicU32 = AtomicU32::new(0);
-/// Thread id of the running hook thread, 0 when none.
-static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+// ---------------------------------------------------------------- main side
 
-/// The running hook thread; dropping it removes the hook.
+/// The helper's standard input, while a helper runs.
+static HELPER_IN: Mutex<Option<ChildStdin>> = Mutex::new(None);
+
+/// The running helper; dropping it ends the helper and removes the hook.
 pub struct KeyboardHook {
-    thread_id: u32,
-    thread: Option<JoinHandle<()>>,
+    child: Child,
+    reader: Option<JoinHandle<()>>,
 }
 
 impl KeyboardHook {
-    /// Starts the hook thread for one session's video window.
+    /// Starts the helper for one session's video window.
     pub fn start(video: HWND, net: mpsc::UnboundedSender<ToNet>) -> Option<Self> {
         // SAFETY: reading the top-level ancestor of our own window.
         let root = unsafe { GetAncestor(video, GA_ROOT) };
-        if let Ok(mut s) = SHARED.lock() {
-            *s = Some(Shared {
-                video: video.0 as isize,
-                root: root.0 as isize,
-                net,
-                pressed: HashSet::new(),
-            });
-        }
-        ACTIVE.store(false, Ordering::SeqCst);
-        let (tx, rx) = std_mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("rapport-keyboard".into())
-            .spawn(move || hook_thread(&tx))
+        ROOT.store(root.0 as isize, Ordering::SeqCst);
+        VIDEO.store(video.0 as isize, Ordering::SeqCst);
+        let exe = std::env::current_exe()
+            .inspect_err(|e| tracing::warn!("keyboard helper not started: {e}"))
             .ok()?;
-        match rx.recv() {
-            Ok(Some(thread_id)) => Some({
-                HOOK_THREAD.store(thread_id, Ordering::SeqCst);
-                Self {
-                    thread_id,
-                    thread: Some(thread),
-                }
-            }),
-            _ => {
-                let _ = thread.join();
-                None
-            }
+        let mut child = Command::new(exe)
+            .arg(HELPER_ARG)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .inspect_err(|e| tracing::warn!("keyboard helper not started: {e}"))
+            .ok()?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        if let Ok(mut h) = HELPER_IN.lock() {
+            *h = Some(stdin);
         }
+        let reader = std::thread::Builder::new()
+            .name("rapport-keyboard".into())
+            .spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    match parse_key_line(&line) {
+                        Some((hid, down)) => {
+                            let _ = net.send(ToNet::Key { hid, down });
+                        }
+                        None => tracing::warn!("keyboard helper: unexpected message ignored"),
+                    }
+                }
+            })
+            .ok();
+        tracing::debug!("keyboard helper started");
+        Some(Self { child, reader })
     }
 }
 
 impl Drop for KeyboardHook {
     fn drop(&mut self) {
-        ACTIVE.store(false, Ordering::SeqCst);
-        HOOK_THREAD.store(0, Ordering::SeqCst);
-        // SAFETY: asking our own hook thread to leave its message loop.
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        // Closing its input makes the helper exit; kill covers a stuck one.
+        if let Ok(mut h) = HELPER_IN.lock() {
+            *h = None;
         }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(r) = self.reader.take() {
+            let _ = r.join();
         }
-        if let Ok(mut s) = SHARED.lock() {
-            *s = None;
-        }
+        tracing::debug!("keyboard helper stopped");
     }
 }
 
 /// Called by the video window on WM_SETFOCUS / WM_KILLFOCUS.
 pub fn set_active(active: bool) {
     tracing::debug!("keyboard capture {}", if active { "on" } else { "off" });
-    ACTIVE.store(active, Ordering::SeqCst);
-    let thread = HOOK_THREAD.load(Ordering::SeqCst);
-    if active && std::env::var_os("RAPPORT_KEYBOARD_SELFTEST").is_some() {
-        std::thread::spawn(self_test);
-    }
-    if active && thread != 0 {
-        // SAFETY: posting to our own hook thread.
-        unsafe {
-            let _ = PostThreadMessageW(thread, WM_REHOOK, WPARAM(0), LPARAM(0));
-        }
-    }
-    if !active
-        && let Ok(mut s) = SHARED.lock()
-        && let Some(s) = s.as_mut()
+    let line = if active {
+        format!(
+            "on {} {}\n",
+            ROOT.load(Ordering::SeqCst),
+            VIDEO.load(Ordering::SeqCst)
+        )
+    } else {
+        String::from("off\n")
+    };
+    if let Ok(mut h) = HELPER_IN.lock()
+        && let Some(stdin) = h.as_mut()
+        && let Err(e) = stdin.write_all(line.as_bytes())
     {
-        s.pressed.clear();
+        tracing::warn!("keyboard helper unreachable: {e}");
     }
 }
 
-fn hook_thread(ready: &std_mpsc::Sender<Option<u32>>) {
+fn parse_key_line(line: &str) -> Option<(u32, bool)> {
+    if line.len() > MAX_LINE {
+        return None;
+    }
+    let mut it = line.split(' ');
+    if it.next()? != "k" {
+        return None;
+    }
+    let hid: u32 = it.next()?.parse().ok()?;
+    let down = match it.next()? {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    (it.next().is_none() && hid <= 0xFFFF).then_some((hid, down))
+}
+
+// -------------------------------------------------------------- helper side
+
+/// True while the video window has keyboard focus (helper process).
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// HID usages currently held down: drops local auto-repeat and detects the
+/// release shortcut (helper process).
+static PRESSED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+/// Test events (injected F24) seen by the hook; see `self_test`.
+static SELF_TEST_SEEN: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Control {
+    On { root: isize, video: isize },
+    Off,
+}
+
+fn parse_control(line: &str) -> Option<Control> {
+    if line.len() > MAX_LINE {
+        return None;
+    }
+    let mut it = line.split(' ');
+    let c = match it.next()? {
+        "on" => Control::On {
+            root: it.next()?.parse().ok()?,
+            video: it.next()?.parse().ok()?,
+        },
+        "off" => Control::Off,
+        _ => return None,
+    };
+    it.next().is_none().then_some(c)
+}
+
+/// Entry point of the helper process. Returns the process exit code.
+pub fn run_helper() -> i32 {
     // SAFETY: installs a hook implemented in this module on this thread and
     // runs the message loop Windows needs to call it; the hook is removed
-    // before the thread ends.
+    // before returning.
     unsafe {
         let mut msg = MSG::default();
         // Create this thread's message queue before anyone posts to it.
         let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
         let Ok(inst) = GetModuleHandleW(None) else {
-            let _ = ready.send(None);
-            return;
+            return 1;
         };
-        let mut hook =
-            match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(inst.into()), 0) {
-                Ok(h) => h,
-                Err(e) => {
-                    tracing::warn!("keyboard hook not installed: {e}");
-                    let _ = ready.send(None);
-                    return;
-                }
-            };
-        tracing::debug!("keyboard hook installed");
-        let _ = ready.send(Some(GetCurrentThreadId()));
-        // Thread timer (no window): arrives as WM_TIMER with a null hwnd.
-        let _ = SetTimer(None, 0, REHOOK_INTERVAL_MS, None);
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let rehook = match msg.message {
-                WM_REHOOK => true,
-                WM_TIMER if msg.hwnd.0.is_null() => ACTIVE.load(Ordering::SeqCst),
-                _ => {
-                    DispatchMessageW(&msg);
-                    false
-                }
-            };
-            if rehook {
-                // Install the new hook before removing the old one, so no
-                // key slips through in between.
-                match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(inst.into()), 0) {
-                    Ok(h) => {
-                        let _ = UnhookWindowsHookEx(hook);
-                        hook = h;
-                        if msg.message == WM_REHOOK {
-                            tracing::debug!("keyboard hook moved to the front");
-                        }
-                    }
-                    Err(e) => tracing::warn!("keyboard hook not reinstalled: {e}"),
-                }
+        let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(inst.into()), 0) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!("keyboard hook not installed: {e}");
+                return 1;
             }
+        };
+        tracing::debug!("keyboard hook installed (helper process)");
+        let main_thread = GetCurrentThreadId();
+        std::thread::spawn(move || {
+            read_controls();
+            // Asking this process's hook thread to leave its loop (inside
+            // the outer unsafe block).
+            let _ = PostThreadMessageW(main_thread, WM_QUIT, WPARAM(0), LPARAM(0));
+        });
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg);
         }
         let _ = UnhookWindowsHookEx(hook);
         tracing::debug!("keyboard hook removed");
     }
+    0
+}
+
+/// Reads `on` / `off` from the main process until its pipe closes.
+fn read_controls() {
+    let selftest = std::env::var_os("RAPPORT_KEYBOARD_SELFTEST").is_some();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let control = parse_control(&line);
+        if let Ok(mut p) = PRESSED.lock() {
+            *p = Some(HashSet::new());
+        }
+        match control {
+            Some(Control::On { root, video }) => {
+                ROOT.store(root, Ordering::SeqCst);
+                VIDEO.store(video, Ordering::SeqCst);
+                ACTIVE.store(true, Ordering::SeqCst);
+                if selftest {
+                    std::thread::spawn(self_test);
+                }
+            }
+            Some(Control::Off) => ACTIVE.store(false, Ordering::SeqCst),
+            None => tracing::warn!("keyboard helper: unexpected control ignored"),
+        }
+    }
+    ACTIVE.store(false, Ordering::SeqCst);
 }
 
 /// Maps a scancode (+ extended flag) and virtual key to a HID usage.
@@ -250,18 +318,9 @@ extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         // SAFETY: for WH_KEYBOARD_LL with HC_ACTION, lParam points to a
         // valid KBDLLHOOKSTRUCT for the duration of the call.
         let kb = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
-        // Diagnostics: direction and how long Windows took to call us (it
-        // skips hooks that are too slow). Never which key.
         if kb.vkCode == u32::from(VK_F24.0) && kb.flags.0 & LLKHF_INJECTED.0 != 0 {
             SELF_TEST_SEEN.fetch_add(1, Ordering::SeqCst);
         }
-        let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        // SAFETY: plain query.
-        let delay_ms = unsafe { GetTickCount() }.wrapping_sub(kb.time);
-        tracing::debug!(
-            "hook: called for a key {}, {delay_ms} ms after the event",
-            if down { "press" } else { "release" }
-        );
         if handle_key(kb, wp.0 as u32) {
             return LRESULT(1);
         }
@@ -272,36 +331,26 @@ extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 /// Returns true to swallow the event.
 fn handle_key(kb: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
-    // Diagnostics never say which key (session content, AGENTS.md section 6).
     if !ACTIVE.load(Ordering::SeqCst) {
-        tracing::debug!("hook: capture off, passed on");
         return false;
     }
     // Synthetic input (on-screen keyboard, automation) keeps its normal
     // path and reaches the window as WM_KEYDOWN.
     if kb.flags.0 & LLKHF_INJECTED.0 != 0 {
-        tracing::debug!("hook: injected event (flags {:#x}), passed on", kb.flags.0);
         return false;
     }
-    let Ok(mut guard) = SHARED.try_lock() else {
-        tracing::debug!("hook: state busy, passed on");
-        return false;
-    };
-    let Some(s) = guard.as_mut() else {
-        tracing::debug!("hook: no session, passed on");
-        return false;
-    };
     // The focus flag can lag behind activation changes; only act while our
     // window is really in front.
     // SAFETY: plain query.
     let fg = unsafe { GetForegroundWindow() }.0 as isize;
-    if fg != s.root {
-        tracing::debug!(
-            "hook: foreground {fg:#x} is not ours {:#x}, passed on",
-            s.root
-        );
+    if fg != ROOT.load(Ordering::SeqCst) {
+        tracing::debug!("hook: another window is in front, passed on");
         return false;
     }
+    let Ok(mut guard) = PRESSED.try_lock() else {
+        return false;
+    };
+    let pressed = guard.get_or_insert_with(HashSet::new);
     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     let vk = kb.vkCode as u16;
     let hid = key_to_hid(
@@ -309,33 +358,28 @@ fn handle_key(kb: &KBDLLHOOKSTRUCT, msg: u32) -> bool {
         kb.flags.0 & LLKHF_EXTENDED.0 != 0,
         vk,
     );
-    // Never log which key (session content, AGENTS.md section 6).
-    let action = classify(&mut s.pressed, hid, vk, down);
-    tracing::debug!(
-        "hook: {}",
-        match action {
-            HookAction::Pass => "unmapped, passed on",
-            HookAction::Drop => "repeat dropped",
-            HookAction::Send(..) => "sent to remote",
-            HookAction::Release => "release shortcut",
-        }
-    );
-    match action {
+    match classify(pressed, hid, vk, down) {
         HookAction::Pass => false,
         HookAction::Drop => true,
         HookAction::Send(hid, down) => {
-            let _ = s.net.send(ToNet::Key { hid, down });
+            let mut out = std::io::stdout().lock();
+            let sent = writeln!(out, "k {hid} {}", u8::from(down)).and_then(|()| out.flush());
+            if sent.is_err() {
+                // The main process is gone; stop taking keys.
+                ACTIVE.store(false, Ordering::SeqCst);
+                return false;
+            }
             true
         }
         HookAction::Release => {
             ACTIVE.store(false, Ordering::SeqCst);
-            s.pressed.clear();
-            let _ = s.net.send(ToNet::ReleaseAll);
-            // SAFETY: posting to our own video window; it moves focus on
-            // the UI thread.
+            pressed.clear();
+            // SAFETY: posting to the main process's video window; it moves
+            // focus on its UI thread (and tells the remote side to release
+            // all keys when it loses focus).
             unsafe {
                 let _ = PostMessageW(
-                    Some(HWND(s.video as *mut core::ffi::c_void)),
+                    Some(HWND(VIDEO.load(Ordering::SeqCst) as *mut core::ffi::c_void)),
                     WM_RELEASE_KEYBOARD,
                     WPARAM(0),
                     LPARAM(0),
@@ -372,11 +416,7 @@ fn self_test() {
     // SAFETY: the array outlives the call and the size is that of INPUT.
     let sent = unsafe { SendInput(&[key(false), key(true)], size_of::<INPUT>() as i32) };
     std::thread::sleep(std::time::Duration::from_millis(300));
-    let root = SHARED
-        .lock()
-        .ok()
-        .and_then(|s| s.as_ref().map(|s| s.root))
-        .unwrap_or(0);
+    let root = ROOT.load(Ordering::SeqCst);
     // SAFETY: plain query.
     let fg = unsafe { GetForegroundWindow() }.0 as isize;
     tracing::info!(
@@ -459,5 +499,40 @@ mod tests {
         assert_eq!(key_to_hid(0x45, false, VK_PAUSE.0), Some(special::PAUSE));
         assert_eq!(key_to_hid(0x45, true, VK_NUMLOCK.0), Some(hid::NUM_LOCK));
         assert_eq!(key_to_hid(0x1E, false, 0x41), Some(A));
+    }
+
+    #[test]
+    fn helper_messages_round_trip() {
+        assert_eq!(parse_key_line("k 227 1"), Some((0xE3, true)));
+        assert_eq!(parse_key_line("k 4 0"), Some((4, false)));
+        assert_eq!(
+            parse_control("on 1234 5678"),
+            Some(Control::On {
+                root: 1234,
+                video: 5678
+            })
+        );
+        assert_eq!(parse_control("off"), Some(Control::Off));
+    }
+
+    #[test]
+    fn malformed_helper_messages_are_rejected() {
+        for bad in [
+            "",
+            "k",
+            "k 4",
+            "k 4 2",
+            "k x 1",
+            "k 4 1 extra",
+            "k 70000 1",
+            "x 4 1",
+        ] {
+            assert_eq!(parse_key_line(bad), None, "{bad:?}");
+        }
+        for bad in ["", "on", "on 1", "on a b", "on 1 2 3", "off now", "of"] {
+            assert_eq!(parse_control(bad), None, "{bad:?}");
+        }
+        let long = format!("k 4 1{}", " ".repeat(100));
+        assert_eq!(parse_key_line(&long), None);
     }
 }
