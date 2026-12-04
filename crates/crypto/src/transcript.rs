@@ -46,6 +46,7 @@ impl fmt::Debug for TranscriptHash {
 pub struct Transcript {
     session_id: SessionId,
     hash: TranscriptHash,
+    absorbed: u32,
 }
 
 impl Transcript {
@@ -64,6 +65,7 @@ impl Transcript {
         Ok(Self {
             session_id: *session_id,
             hash: TranscriptHash(h.finalize().into()),
+            absorbed: 0,
         })
     }
 
@@ -74,12 +76,28 @@ impl Transcript {
         h.update(self.hash.0);
         update_lp(&mut h, message)?;
         self.hash = TranscriptHash(h.finalize().into());
+        self.absorbed = self.absorbed.saturating_add(1);
         Ok(())
     }
 
     /// The current transcript hash.
     pub fn hash(&self) -> TranscriptHash {
         self.hash
+    }
+
+    /// How many messages were absorbed after `TH0`. Authentication methods
+    /// check that they start from `TH0` (0).
+    pub fn absorbed_count(&self) -> u32 {
+        self.absorbed
+    }
+
+    /// Fails unless nothing was absorbed yet.
+    pub(crate) fn require_th0(&self) -> Result<()> {
+        if self.absorbed == 0 {
+            Ok(())
+        } else {
+            Err(CryptoError::TranscriptNotAtStart)
+        }
     }
 
     /// The session ID bound into `TH0`.

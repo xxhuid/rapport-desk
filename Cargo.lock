@@ -3062,7 +3062,6 @@ version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ded22991b43cd15561b62b2e1cf9ace1344a8534eebec96202d5c96a77a6616a"
 dependencies = [
- "argon2",
  "curve25519-dalek 4.1.3",
  "derive-where",
  "digest 0.10.7",

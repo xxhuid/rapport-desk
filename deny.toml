@@ -10,6 +10,9 @@ all-features = true
 unmaintained = "workspace"
 # Each ignored advisory says why it does not affect us (owner-approved,
 # 2026-12-04). On every opaque-ke upgrade, try removing these first.
+# Ignores apply to the whole graph: whenever Cargo.lock changes, check that
+# `cargo tree -i crypto-bigint@0.5.5` and `cargo tree -i curve25519-dalek@4.1.3`
+# still lead only through opaque-ke / voprf.
 ignore = [
     # crypto-bigint 0.5.5 timing issues. Only a fixed dependency of
     # elliptic-curve 0.13 (via opaque-ke 4 / voprf 0.5), which pins ^0.5. Our

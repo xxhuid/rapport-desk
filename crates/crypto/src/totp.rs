@@ -4,21 +4,28 @@
 //!   either side, so it works with common authenticator apps.
 //! - A code is accepted at most once: the verifier remembers the last time
 //!   step it accepted and rejects that step and every earlier one.
-//! - Ten one-time recovery codes; A stores only their SHA-256.
+//! - Ten one-time recovery codes. A stores only keyed hashes
+//!   `HMAC-SHA256(k_rc, "rapport/v1/recovery-code" ‖ code)` with
+//!   `k_rc = HMAC-SHA256(totp_secret, "rapport/v1/recovery-code-key")`, so the
+//!   stored hashes alone cannot be brute-forced offline (50-bit codes). Keep
+//!   them in the same protected store as the TOTP secret, and generate new
+//!   codes whenever the TOTP secret changes.
 //!
-//! The secret and the step state live on A; callers persist
-//! [`TotpVerifier::last_used_step`] after every accepted code. A rejected code
-//! counts as a failed authentication (§4.4).
+//! The secret and the step state live on A. After an accepted code, callers
+//! must persist [`TotpVerifier::last_used_step`] (and the remaining recovery
+//! codes) *before* letting the session in: otherwise a crash in between lets
+//! the same code work again after restart. A rejected TOTP or recovery code
+//! counts as a failed authentication, with its own stricter limit (§4.4).
 
 use std::fmt;
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
-use sha2::{Digest, Sha256};
 use subtle::{ConditionallySelectable, ConstantTimeEq, ConstantTimeGreater};
 use zeroize::Zeroizing;
 
 use crate::error::{CryptoError, Result, fixed};
+use crate::schedule::hmac_sha256;
 
 /// Length of a TOTP secret (160 bits, as RFC 4226 recommends for SHA-1).
 pub const TOTP_SECRET_LEN: usize = 20;
@@ -203,16 +210,20 @@ const RECOVERY_CODE_CHARS: usize = 10;
 /// Same alphabet as temporary passwords: no 0/O, no 1/I (`security.md` §4.3).
 const RECOVERY_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const RECOVERY_LABEL: &[u8] = b"rapport/v1/recovery-code";
+const RECOVERY_KEY_LABEL: &[u8] = b"rapport/v1/recovery-code-key";
 const RECOVERY_HASH_LEN: usize = 32;
 
-/// The SHA-256 hashes of the unused recovery codes, as A stores them.
-#[derive(Clone, PartialEq, Eq)]
+/// The keyed hashes of the unused recovery codes, as A stores them. Not
+/// secret by themselves, but store them with the TOTP secret.
+#[derive(Clone)]
 pub struct RecoveryCodeHashes(Vec<[u8; RECOVERY_HASH_LEN]>);
 
 impl RecoveryCodeHashes {
-    /// Generates [`RECOVERY_CODE_COUNT`] codes. Returns the codes to show the
-    /// user once (format `XXXXX-XXXXX`) and the hashes to store.
-    pub fn generate() -> Result<(Vec<Zeroizing<String>>, Self)> {
+    /// Generates [`RECOVERY_CODE_COUNT`] codes bound to `secret`. Returns the
+    /// codes to show the user once (format `XXXXX-XXXXX`) and the hashes to
+    /// store.
+    pub fn generate(secret: &TotpSecret) -> Result<(Vec<Zeroizing<String>>, Self)> {
+        let key = recovery_key(secret);
         let mut codes = Vec::with_capacity(RECOVERY_CODE_COUNT);
         let mut hashes = Vec::with_capacity(RECOVERY_CODE_COUNT);
         while codes.len() < RECOVERY_CODE_COUNT {
@@ -223,7 +234,7 @@ impl RecoveryCodeHashes {
             for (c, r) in chars.iter_mut().zip(random.iter()) {
                 *c = RECOVERY_ALPHABET[usize::from(r & 0x1f)];
             }
-            let hash = recovery_hash(chars.as_ref());
+            let hash = recovery_hash(&key, chars.as_ref());
             if hashes.contains(&hash) {
                 continue;
             }
@@ -271,9 +282,11 @@ impl RecoveryCodeHashes {
     }
 
     /// Redeems a code: if it matches an unused one, removes it (persist the
-    /// result) and succeeds. Case, spaces and dashes in the input are ignored.
-    /// Every stored hash is compared in constant time.
-    pub fn redeem(&mut self, input: &str) -> Result<()> {
+    /// result before letting the session in) and succeeds. Case, spaces and
+    /// dashes in the input are ignored. Every stored hash is compared in
+    /// constant time. `secret` must be the TOTP secret the codes were
+    /// generated with.
+    pub fn redeem(&mut self, secret: &TotpSecret, input: &str) -> Result<()> {
         let mut chars = Zeroizing::new(Vec::with_capacity(RECOVERY_CODE_CHARS));
         for b in input.bytes() {
             if b == b'-' || b == b' ' {
@@ -288,7 +301,7 @@ impl RecoveryCodeHashes {
         if chars.len() != RECOVERY_CODE_CHARS {
             return Err(CryptoError::RecoveryCodeInvalid);
         }
-        let hash = recovery_hash(&chars);
+        let hash = recovery_hash(&recovery_key(secret), &chars);
         let mut found = subtle::Choice::from(0);
         let mut index = 0u64;
         for (i, stored) in (0u64..).zip(self.0.iter()) {
@@ -313,11 +326,13 @@ impl fmt::Debug for RecoveryCodeHashes {
     }
 }
 
-fn recovery_hash(chars: &[u8]) -> [u8; RECOVERY_HASH_LEN] {
-    let mut h = Sha256::new();
-    h.update(RECOVERY_LABEL);
-    h.update(chars);
-    h.finalize().into()
+/// `k_rc`: the recovery-code hashing key, derived from the TOTP secret.
+fn recovery_key(secret: &TotpSecret) -> Zeroizing<[u8; 32]> {
+    hmac_sha256(secret.0.as_ref(), &[RECOVERY_KEY_LABEL])
+}
+
+fn recovery_hash(key: &[u8; 32], chars: &[u8]) -> [u8; RECOVERY_HASH_LEN] {
+    *hmac_sha256(key, &[RECOVERY_LABEL, chars])
 }
 
 #[cfg(test)]
@@ -471,7 +486,7 @@ mod tests {
 
     #[test]
     fn recovery_codes_are_one_time() -> Result<()> {
-        let (codes, mut hashes) = RecoveryCodeHashes::generate()?;
+        let (codes, mut hashes) = RecoveryCodeHashes::generate(&rfc_secret())?;
         assert_eq!(codes.len(), RECOVERY_CODE_COUNT);
         assert_eq!(hashes.remaining(), RECOVERY_CODE_COUNT);
         for c in &codes {
@@ -481,18 +496,18 @@ mod tests {
 
         // Lower case, spaces and a missing dash are accepted.
         let sloppy = codes[3].to_lowercase().replace('-', " ");
-        hashes.redeem(&sloppy)?;
+        hashes.redeem(&rfc_secret(), &sloppy)?;
         assert_eq!(hashes.remaining(), RECOVERY_CODE_COUNT - 1);
         assert_eq!(
-            hashes.redeem(&codes[3]),
+            hashes.redeem(&rfc_secret(), &codes[3]),
             Err(CryptoError::RecoveryCodeInvalid)
         );
 
         // Survives storage; the others still work.
         let mut loaded = RecoveryCodeHashes::from_bytes(&hashes.to_bytes())?;
-        assert_eq!(loaded, hashes);
+        assert_eq!(loaded.to_bytes(), hashes.to_bytes());
         for c in codes.iter().enumerate().filter(|(i, _)| *i != 3) {
-            loaded.redeem(c.1)?;
+            loaded.redeem(&rfc_secret(), c.1)?;
         }
         assert_eq!(loaded.remaining(), 0);
         Ok(())
@@ -500,7 +515,7 @@ mod tests {
 
     #[test]
     fn recovery_rejects_bad_input() -> Result<()> {
-        let (codes, mut hashes) = RecoveryCodeHashes::generate()?;
+        let (codes, mut hashes) = RecoveryCodeHashes::generate(&rfc_secret())?;
         let mut wrong = codes[0].to_string();
         // Change one character to another in the alphabet.
         let last = wrong.pop().expect("non-empty");
@@ -514,13 +529,44 @@ mod tests {
             "ÄBCDE-FGHJK",
         ] {
             assert_eq!(
-                hashes.redeem(bad),
+                hashes.redeem(&rfc_secret(), bad),
                 Err(CryptoError::RecoveryCodeInvalid),
                 "{bad:?}"
             );
         }
         assert_eq!(hashes.remaining(), RECOVERY_CODE_COUNT);
         Ok(())
+    }
+
+    #[test]
+    fn recovery_codes_need_the_totp_secret() -> Result<()> {
+        // Hashes are keyed by the TOTP secret: with another secret (or after
+        // the TOTP secret was reset) no code matches.
+        let (codes, mut hashes) = RecoveryCodeHashes::generate(&rfc_secret())?;
+        let other = TotpSecret::generate()?;
+        assert_eq!(
+            hashes.redeem(&other, &codes[0]),
+            Err(CryptoError::RecoveryCodeInvalid)
+        );
+        // The keyed hash is not the plain SHA-256 of label and code.
+        use sha2::{Digest, Sha256};
+        let code = codes[0].replace('-', "");
+        let mut plain = Sha256::new();
+        plain.update(RECOVERY_LABEL);
+        plain.update(code.as_bytes());
+        let plain: [u8; 32] = plain.finalize().into();
+        assert!(!hashes.to_bytes().chunks(32).any(|h| h == plain));
+        hashes.redeem(&rfc_secret(), &codes[0])?;
+        Ok(())
+    }
+
+    #[test]
+    fn totp_secret_rejects_wrong_length() {
+        assert!(matches!(
+            TotpSecret::from_bytes(&[0u8; 19]),
+            Err(CryptoError::BadLength { .. })
+        ));
+        assert!(TotpSecret::from_bytes(&[0u8; 21]).is_err());
     }
 
     #[test]

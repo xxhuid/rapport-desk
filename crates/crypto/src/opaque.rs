@@ -10,11 +10,21 @@
 //!   KE2 enter the transcript; KE3 does not. The 64-byte OPAQUE session key is
 //!   `K` for [`SessionKeys::derive`].
 //!
+//! **Failure counting (A).** C learns whether the password was right as soon
+//! as it processes KE2, so a wrong guess never has to send KE3. A must count
+//! one failed attempt *before* sending KE2 and withdraw it only after KE3,
+//! TOTP and the controller proof have all passed (`docs/protocol.md` §6.7,
+//! `docs/security.md` §4.4). Counting only on a bad KE3 would leave online
+//! guessing unlimited.
+//!
 //! `opaque-ke` is built on the previous RustCrypto generation, which cannot
 //! zeroize its hash states. Only bytes cross into and out of it: secrets we
 //! hold (the password, the record, `K`) live in zeroizing buffers on our side,
 //! and the library's own state types zeroize on drop. Intermediate values
-//! inside the library (hash states, the OPRF output) are a known residue.
+//! inside the library (hash states, the OPRF output, the KSF output, its
+//! Blake2b states inside `argon2`) and stack copies left by moves of its result
+//! structs are a known residue. Never format `opaque-ke`'s `ServerSetup` with
+//! `{:?}`: its derived `Debug` prints the private key and OPRF seed.
 
 use std::fmt;
 
@@ -59,16 +69,18 @@ pub const KE1_LEN: usize = <CredentialRequestLen<Suite> as Unsigned>::USIZE;
 pub const KE2_LEN: usize = <CredentialResponseLen<Suite> as Unsigned>::USIZE;
 pub const KE3_LEN: usize = <CredentialFinalizationLen<Suite> as Unsigned>::USIZE;
 
-/// Version of the [`PasswordRecord`] encoding. A record of another version is
-/// rejected, so a future change of suite or KSF parameters means setting the
-/// password again on A.
+/// Version of the [`PasswordRecord`] encoding:
+/// `version (1) ‖ agent_pk (32) ‖ ServerSetup ‖ ServerRegistration`.
+/// A record of another version is rejected, so a future change of suite or
+/// KSF parameters means setting the password again on A.
 const RECORD_VERSION: u8 = 1;
+const AGENT_PK_LEN: usize = 32;
 /// `ServerSetup` = OPRF seed (64) ‖ server private key (32) ‖ dummy public
 /// key (32). `opaque-ke` does not export its length type; `register` checks it.
 const SETUP_LEN: usize = 128;
 const REGISTRATION_LEN: usize = <ServerRegistrationLen<Suite> as Unsigned>::USIZE;
 /// Serialized size of a [`PasswordRecord`].
-pub const RECORD_LEN: usize = 1 + SETUP_LEN + REGISTRATION_LEN;
+pub const RECORD_LEN: usize = 1 + AGENT_PK_LEN + SETUP_LEN + REGISTRATION_LEN;
 
 /// The OPAQUE cipher suite of protocol v1.
 pub struct Suite;
@@ -156,9 +168,9 @@ fn take_session_key(key: &mut GenericArray<u8, impl ArrayLength<u8>>) -> Zeroizi
     out
 }
 
-/// A's stored password verifier: the OPAQUE server setup (including its
-/// private key) and the registration record. Secret: store it like the
-/// device key, never log it. `Debug` is redacted.
+/// A's stored password verifier: the device key it was made for, the OPAQUE
+/// server setup (including its private key) and the registration record.
+/// Secret: store it like the device key, never log it. `Debug` is redacted.
 pub struct PasswordRecord(Zeroizing<Vec<u8>>);
 
 impl PasswordRecord {
@@ -190,6 +202,7 @@ impl PasswordRecord {
 
         let mut bytes = Zeroizing::new(Vec::with_capacity(RECORD_LEN));
         bytes.push(RECORD_VERSION);
+        bytes.extend_from_slice(&agent_pk);
         let mut setup_bytes = setup.serialize();
         bytes.extend_from_slice(&setup_bytes);
         setup_bytes.as_mut_slice().zeroize();
@@ -215,12 +228,18 @@ impl PasswordRecord {
         self.0.clone()
     }
 
+    /// Whether this record was made for `agent_pk`. If not (the device key
+    /// changed), the password must be set again on this device.
+    pub fn is_for(&self, agent_pk: &PublicKey) -> bool {
+        self.0.get(1..1 + AGENT_PK_LEN) == Some(agent_pk.to_bytes().as_slice())
+    }
+
     fn parts(&self) -> Result<(ServerSetup<Suite>, ServerRegistration<Suite>)> {
         let (version, rest) = self.0.split_first().ok_or(CryptoError::MalformedRecord)?;
-        if *version != RECORD_VERSION || rest.len() != SETUP_LEN + REGISTRATION_LEN {
+        if *version != RECORD_VERSION || rest.len() != AGENT_PK_LEN + SETUP_LEN + REGISTRATION_LEN {
             return Err(CryptoError::MalformedRecord);
         }
-        let (setup, registration) = rest.split_at(SETUP_LEN);
+        let (setup, registration) = rest[AGENT_PK_LEN..].split_at(SETUP_LEN);
         let setup =
             ServerSetup::<Suite>::deserialize(setup).map_err(|_| CryptoError::MalformedRecord)?;
         let registration = ServerRegistration::<Suite>::deserialize(registration)
@@ -248,6 +267,7 @@ impl ControllerLogin {
     /// in the transcript.
     pub fn start(password: &[u8], transcript: Transcript) -> Result<(Self, Vec<u8>)> {
         check_password(password)?;
+        transcript.require_th0()?;
         let start =
             ClientLogin::<Suite>::start(&mut OsRng, password).map_err(|_| CryptoError::Opaque)?;
         let ke1 = start.message.serialize().to_vec();
@@ -325,16 +345,29 @@ impl AgentLogin {
     /// Answers C's `opaque_ke1`. `transcript` must be at `TH0`. Returns the
     /// state and the `opaque_ke2` bytes to send; KE1 and KE2 are already in
     /// the transcript.
+    ///
+    /// **Count one failed attempt before sending KE2** (see the module docs);
+    /// withdraw it only when the whole authentication has succeeded.
+    ///
+    /// Errors: anything caused by the peer's message is
+    /// [`CryptoError::AuthFailed`]. [`CryptoError::RecordKeyMismatch`],
+    /// [`CryptoError::MalformedRecord`], [`CryptoError::TranscriptNotAtStart`]
+    /// and [`CryptoError::Rng`] are local faults; still answer the peer with
+    /// `Hangup{AUTH_FAILED}` only.
     pub fn start(
         record: &PasswordRecord,
         agent_pk: &PublicKey,
         transcript: Transcript,
         ke1: &[u8],
     ) -> Result<(Self, Vec<u8>)> {
-        check_len("OPAQUE KE1", ke1, KE1_LEN)?;
-        let request = CredentialRequest::<Suite>::deserialize(ke1)
-            .map_err(|_| CryptoError::MalformedMessage("OPAQUE KE1"))?;
+        transcript.require_th0()?;
+        if !record.is_for(agent_pk) {
+            return Err(CryptoError::RecordKeyMismatch);
+        }
         let (setup, registration) = record.parts()?;
+        check_len("OPAQUE KE1", ke1, KE1_LEN).map_err(|_| CryptoError::AuthFailed)?;
+        let request =
+            CredentialRequest::<Suite>::deserialize(ke1).map_err(|_| CryptoError::AuthFailed)?;
         let th0 = transcript.hash();
         let agent_pk = agent_pk.to_bytes();
         let start = ServerLogin::start(
@@ -348,7 +381,7 @@ impl AgentLogin {
                 identifiers: identifiers(&agent_pk),
             },
         )
-        .map_err(|_| CryptoError::Opaque)?;
+        .map_err(login_error)?;
         let ke2 = start.message.serialize().to_vec();
         let mut transcript = transcript;
         transcript.absorb(ke1)?;
@@ -364,12 +397,12 @@ impl AgentLogin {
         ))
     }
 
-    /// Checks C's `opaque_ke3` and returns the session keys. Any failure is a
-    /// failed authentication (`docs/security.md` §4.4).
+    /// Checks C's `opaque_ke3` and returns the session keys. Every error is
+    /// [`CryptoError::AuthFailed`] and the attempt stays counted as failed.
     pub fn finish(self, ke3: &[u8]) -> Result<SessionKeys> {
-        check_len("OPAQUE KE3", ke3, KE3_LEN)?;
+        check_len("OPAQUE KE3", ke3, KE3_LEN).map_err(|_| CryptoError::AuthFailed)?;
         let finalization = CredentialFinalization::<Suite>::deserialize(ke3)
-            .map_err(|_| CryptoError::MalformedMessage("OPAQUE KE3"))?;
+            .map_err(|_| CryptoError::AuthFailed)?;
         let result = self
             .state
             .finish(
@@ -392,8 +425,8 @@ impl fmt::Debug for AgentLogin {
     }
 }
 
-/// Maps a login failure. Every cause looks the same to the caller: the peer
-/// learns nothing about why, and A counts it as one failed attempt.
+/// Maps a login failure. Every cause looks the same: the peer learns nothing
+/// about why.
 fn login_error(_: ProtocolError) -> CryptoError {
     CryptoError::AuthFailed
 }
@@ -583,10 +616,11 @@ mod tests {
         let record = PasswordRecord::register(PASSWORD, &agent())?;
         let (c, mut ke1) = ControllerLogin::start(PASSWORD, th0(b"r"))?;
         ke1.push(0);
-        assert!(matches!(
-            AgentLogin::start(&record, &agent(), th0(b"r"), &ke1),
-            Err(CryptoError::BadLength { .. })
-        ));
+        // A reports every peer-caused error as AuthFailed.
+        assert_eq!(
+            AgentLogin::start(&record, &agent(), th0(b"r"), &ke1).map(|_| ()),
+            Err(CryptoError::AuthFailed)
+        );
         ke1.pop();
         let (a, mut ke2) = AgentLogin::start(&record, &agent(), th0(b"r"), &ke1)?;
         ke2.pop();
@@ -594,20 +628,68 @@ mod tests {
             c.finish(PASSWORD, &agent(), &ke2),
             Err(CryptoError::BadLength { .. })
         ));
-        assert!(matches!(
-            a.finish(&[0u8; KE3_LEN + 1]),
-            Err(CryptoError::BadLength { .. })
-        ));
+        assert_eq!(
+            a.finish(&[0u8; KE3_LEN + 1]).map(|_| ()),
+            Err(CryptoError::AuthFailed)
+        );
         Ok(())
     }
 
     #[test]
-    fn garbage_ke1_is_malformed() -> Result<()> {
+    fn garbage_ke1_is_an_auth_failure() -> Result<()> {
         let record = PasswordRecord::register(PASSWORD, &agent())?;
         // 0xff.. is not a valid ristretto255 encoding.
         assert_eq!(
             AgentLogin::start(&record, &agent(), th0(b"r"), &[0xffu8; KE1_LEN]).map(|_| ()),
-            Err(CryptoError::MalformedMessage("OPAQUE KE1"))
+            Err(CryptoError::AuthFailed)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn substituted_ke1_fails() -> Result<()> {
+        // Replace C's blinded element with a valid one from another login: A
+        // answers, but C cannot finish.
+        let record = PasswordRecord::register(PASSWORD, &agent())?;
+        let (c, ke1) = ControllerLogin::start(PASSWORD, th0(b"r"))?;
+        let (_, other) = ControllerLogin::start(PASSWORD, th0(b"r"))?;
+        let mut mixed = other[..32].to_vec();
+        mixed.extend_from_slice(&ke1[32..]);
+        let (_, ke2) = AgentLogin::start(&record, &agent(), th0(b"r"), &mixed)?;
+        assert_eq!(
+            c.finish(PASSWORD, &agent(), &ke2).map(|_| ()),
+            Err(CryptoError::AuthFailed)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn transcript_must_be_at_th0() -> Result<()> {
+        let record = PasswordRecord::register(PASSWORD, &agent())?;
+        let mut moved = th0(b"r");
+        moved.absorb(b"something")?;
+        assert_eq!(
+            ControllerLogin::start(PASSWORD, moved.clone()).map(|_| ()),
+            Err(CryptoError::TranscriptNotAtStart)
+        );
+        let (_, ke1) = ControllerLogin::start(PASSWORD, th0(b"r"))?;
+        assert_eq!(
+            AgentLogin::start(&record, &agent(), moved, &ke1).map(|_| ()),
+            Err(CryptoError::TranscriptNotAtStart)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn record_for_another_device_key_is_a_local_error() -> Result<()> {
+        // The device key changed after the password was set.
+        let record = PasswordRecord::register(PASSWORD, &agent())?;
+        assert!(record.is_for(&agent()));
+        assert!(!record.is_for(&other_agent()));
+        let (_, ke1) = ControllerLogin::start(PASSWORD, th0(b"r"))?;
+        assert_eq!(
+            AgentLogin::start(&record, &other_agent(), th0(b"r"), &ke1).map(|_| ()),
+            Err(CryptoError::RecordKeyMismatch)
         );
         Ok(())
     }
@@ -631,6 +713,30 @@ mod tests {
             PasswordRecord::from_bytes(&bytes[..RECORD_LEN - 1]),
             Err(CryptoError::BadLength { .. })
         ));
+
+        // A flipped byte in the server setup or the registration record must
+        // never let a login succeed.
+        for i in [
+            1 + AGENT_PK_LEN + 10,
+            1 + AGENT_PK_LEN + 70,
+            RECORD_LEN - 40,
+            RECORD_LEN - 1,
+        ] {
+            let mut corrupt = bytes.to_vec();
+            corrupt[i] ^= 1;
+            let Ok(corrupt) = PasswordRecord::from_bytes(&corrupt) else {
+                continue;
+            };
+            let run = login(&corrupt, PASSWORD, &agent(), th0(b"r"), th0(b"r"), None);
+            let ok = matches!(
+                run,
+                Ok(Run {
+                    a_keys: Some(Ok(_)),
+                    ..
+                })
+            );
+            assert!(!ok, "byte {i}");
+        }
         Ok(())
     }
 
@@ -662,6 +768,9 @@ mod tests {
         assert_eq!(format!("{record:?}"), "PasswordRecord([REDACTED])");
         let (c, _) = ControllerLogin::start(PASSWORD, th0(b"r"))?;
         assert_eq!(format!("{c:?}"), "ControllerLogin([REDACTED])");
+        let (_, ke1) = ControllerLogin::start(PASSWORD, th0(b"r"))?;
+        let (a, _) = AgentLogin::start(&record, &agent(), th0(b"r"), &ke1)?;
+        assert_eq!(format!("{a:?}"), "AgentLogin([REDACTED])");
         Ok(())
     }
 }
