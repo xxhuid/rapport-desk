@@ -12,9 +12,10 @@
 //!
 //! **Failure counting (A).** C learns whether the password was right as soon
 //! as it processes KE2, so a wrong guess never has to send KE3. A must count
-//! one failed attempt *before* sending KE2 and withdraw it only after KE3,
-//! TOTP and the controller proof have all passed (`docs/protocol.md` §6.7,
-//! `docs/security.md` §4.4). Counting only on a bad KE3 would leave online
+//! one failed attempt when KE1 arrives, before calling [`AgentLogin::start`]
+//! (so a malformed KE1 counts too, and always before KE2 goes out), and
+//! withdraw it only after KE3, TOTP and the controller proof have all passed
+//! (`docs/protocol.md` §6.7, `docs/security.md` §4.4). Counting only on a bad KE3 would leave online
 //! guessing unlimited.
 //!
 //! `opaque-ke` is built on the previous RustCrypto generation, which cannot
@@ -346,7 +347,7 @@ impl AgentLogin {
     /// state and the `opaque_ke2` bytes to send; KE1 and KE2 are already in
     /// the transcript.
     ///
-    /// **Count one failed attempt before sending KE2** (see the module docs);
+    /// **Count one failed attempt before calling this** (see the module docs);
     /// withdraw it only when the whole authentication has succeeded.
     ///
     /// Errors: anything caused by the peer's message is
