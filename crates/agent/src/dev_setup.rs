@@ -20,7 +20,7 @@ use rapport_keystore::{FileStore, SecretStore};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::auth_store::{self, StoredSecondFactor};
+use crate::auth_store;
 use crate::paths::AgentPaths;
 use crate::signal::DeviceIdStore;
 use crate::state::AgentState;
@@ -101,11 +101,11 @@ pub fn run(args: &[String]) -> Res<()> {
             for c in &codes {
                 println!("  {}", c.as_str());
             }
-            println!("Restart the agent to require the code.");
+            println!("The agent asks for the code from the next connection on.");
         }
         Command::TotpOff => {
             auth_store::disable_totp(&*store)?;
-            println!("TOTP turned off. Restart the agent.");
+            println!("TOTP turned off.");
         }
         Command::Show => {
             let state = AgentState::load(&paths.state_file(), &agent_pk.to_bytes())?;
@@ -121,11 +121,8 @@ pub fn run(args: &[String]) -> Res<()> {
                 "password:      {}",
                 if password { "set" } else { "not set" }
             );
-            match StoredSecondFactor::load(store)? {
-                Some(sf) => println!(
-                    "TOTP:          on, {} recovery codes left",
-                    sf.recovery_codes_left()
-                ),
+            match auth_store::totp_status(&*store)? {
+                Some(left) => println!("TOTP:          on, {left} recovery codes left"),
                 None => println!("TOTP:          off"),
             }
         }

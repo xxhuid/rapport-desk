@@ -8,12 +8,17 @@
 //! set the password and TOTP.
 //! Stage 3 makes the agent a system service.
 
-// Used by `dev-setup` now and by the session manager from step 4 on.
-#[cfg_attr(not(feature = "dev-setup"), allow(dead_code))]
+// Partly used by `dev-setup` now; the session manager uses the rest from
+// step 4 on.
+#[allow(dead_code)]
 mod auth_store;
 mod config;
 #[cfg(feature = "dev-setup")]
 mod dev_setup;
+// Design §10 decision 3: the developer commands never ship (security
+// review L5). Release builds with the feature do not compile.
+#[cfg(all(feature = "dev-setup", not(debug_assertions)))]
+compile_error!("the dev-setup feature is for debug builds only");
 mod identity;
 #[cfg(all(windows, feature = "dev-lan"))]
 mod lan;

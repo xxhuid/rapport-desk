@@ -33,20 +33,18 @@ pub enum SecretName {
     DeviceKey,
     /// OPAQUE registration record and server key (`PasswordRecord`).
     PasswordRecord,
-    /// TOTP secret.
-    TotpSecret,
-    /// Last used TOTP time step and recovery code hashes.
-    TotpState,
+    /// TOTP secret, last used time step and recovery code hashes: one
+    /// record, so they are always replaced together.
+    Totp,
     /// Controller key (Ed25519 secret key), per OS user.
     ControllerKey,
 }
 
 impl SecretName {
-    pub const ALL: [SecretName; 5] = [
+    pub const ALL: [SecretName; 4] = [
         SecretName::DeviceKey,
         SecretName::PasswordRecord,
-        SecretName::TotpSecret,
-        SecretName::TotpState,
+        SecretName::Totp,
         SecretName::ControllerKey,
     ];
 
@@ -55,8 +53,7 @@ impl SecretName {
         match self {
             SecretName::DeviceKey => "device-key",
             SecretName::PasswordRecord => "password",
-            SecretName::TotpSecret => "totp",
-            SecretName::TotpState => "totp-state",
+            SecretName::Totp => "totp",
             SecretName::ControllerKey => "controller-key",
         }
     }
@@ -304,15 +301,12 @@ mod tests {
         assert!(store.load(SecretName::DeviceKey).unwrap().is_none());
         store.store(SecretName::DeviceKey, b"first").unwrap();
         store.store(SecretName::DeviceKey, b"second").unwrap();
-        store.store(SecretName::TotpSecret, b"totp").unwrap();
+        store.store(SecretName::Totp, b"totp").unwrap();
         assert_eq!(
             &**store.load(SecretName::DeviceKey).unwrap().unwrap(),
             b"second"
         );
-        assert_eq!(
-            &**store.load(SecretName::TotpSecret).unwrap().unwrap(),
-            b"totp"
-        );
+        assert_eq!(&**store.load(SecretName::Totp).unwrap().unwrap(), b"totp");
         store.delete(SecretName::DeviceKey).unwrap();
         store.delete(SecretName::DeviceKey).unwrap();
         assert!(store.load(SecretName::DeviceKey).unwrap().is_none());
@@ -355,16 +349,16 @@ mod tests {
     fn corrupt_header_and_wrong_scope_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let store = file_store(dir.path(), 9);
-        store.store(SecretName::TotpState, b"state").unwrap();
+        store.store(SecretName::ControllerKey, b"state").unwrap();
         let other = file_store(dir.path(), 8);
         assert!(matches!(
-            other.load(SecretName::TotpState),
-            Err(KeystoreError::WrongScope("totp-state", 9, 8))
+            other.load(SecretName::ControllerKey),
+            Err(KeystoreError::WrongScope("controller-key", 9, 8))
         ));
         for bad in [&b""[..], b"RPS", b"XXXX\x01\x09abc", b"RPS1\x02\x09abc"] {
-            fs::write(store.path(SecretName::TotpState), bad).unwrap();
+            fs::write(store.path(SecretName::ControllerKey), bad).unwrap();
             assert!(matches!(
-                store.load(SecretName::TotpState),
+                store.load(SecretName::ControllerKey),
                 Err(KeystoreError::Corrupt(_))
             ));
         }

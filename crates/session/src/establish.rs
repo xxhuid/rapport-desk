@@ -22,8 +22,9 @@
 //! * the transcript uses the raw `ConnectRequest`/`ConnectAccept` bytes as
 //!   sent (§7.1).
 //!
-//! Errors returned to the peer are coarse on purpose (`AUTH_FAILED`); the
-//! `reason` strings are for local logs only and never contain secrets.
+//! Errors returned to the peer are coarse on purpose (`AUTH_FAILED`; local
+//! faults `INTERNAL`); the [`FailureKind`] and `reason` stay local (rate
+//! limiting, logs) and never contain secrets.
 
 use std::time::{Duration, Instant};
 
@@ -38,7 +39,7 @@ use rapport_protocol::v1::{
     AuthMethod, ConnectAccept, ConnectRequest, ControllerProof, ErrorCode, Sealed, SealedPayload,
     SessionDescription, TotpProof, VersionInfo, sealed_payload,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// A drops an attempt that has not authenticated within this time
 /// (`docs/protocol.md` §4.5); it leaves room to type a password and a TOTP.
@@ -48,21 +49,52 @@ pub const FINGERPRINT_LEN: usize = 32;
 /// An SDP is a few KiB; anything near the sealed payload limit is suspect.
 pub const MAX_SDP_LEN: usize = 16 * 1024;
 
+/// What kind of check failed. Local only: the rate limiter counts
+/// second-factor failures separately (`docs/security.md` §4.4), and local
+/// faults must not count against the user at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// Malformed, out of order, unexpected or undecryptable messages.
+    Protocol,
+    /// OPAQUE failed: wrong password or a tampered handshake.
+    Password,
+    /// `ControllerProof` did not verify.
+    Proof,
+    /// The TOTP or recovery code was missing, wrong or already used.
+    SecondFactor,
+    /// No authentication within [`AUTH_TIMEOUT`].
+    Timeout,
+    /// A fault on this side (storage, randomness); not the peer's doing.
+    Local,
+}
+
 /// Why establishment failed. `code` goes to the peer (`Hangup`/
-/// `ConnectReject`); `reason` only to the local log.
+/// `ConnectReject`); `kind` and `reason` stay local.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     pub code: ErrorCode,
+    pub kind: FailureKind,
     pub reason: &'static str,
 }
 
 impl Failure {
-    fn new(code: ErrorCode, reason: &'static str) -> Self {
-        Self { code, reason }
+    fn new(code: ErrorCode, kind: FailureKind, reason: &'static str) -> Self {
+        Self { code, kind, reason }
     }
 
-    fn auth(reason: &'static str) -> Self {
-        Self::new(ErrorCode::AuthFailed, reason)
+    /// A malformed or out-of-place message.
+    fn protocol(code: ErrorCode, reason: &'static str) -> Self {
+        Self::new(code, FailureKind::Protocol, reason)
+    }
+
+    /// An authentication check failed: `AUTH_FAILED` to the peer.
+    fn auth(kind: FailureKind, reason: &'static str) -> Self {
+        Self::new(ErrorCode::AuthFailed, kind, reason)
+    }
+
+    /// A local fault: `INTERNAL` to the peer (protocol §6.7).
+    fn local(reason: &'static str) -> Self {
+        Self::new(ErrorCode::Internal, FailureKind::Local, reason)
     }
 }
 
@@ -96,7 +128,8 @@ pub trait SecondFactor: Send {
 pub enum SecondFactorError {
     /// Wrong, reused or expired code.
     Invalid,
-    /// The used state could not be saved; refuse rather than allow reuse.
+    /// The used state could not be read or saved; refuse rather than allow
+    /// reuse. Reported as `INTERNAL`, not counted as a wrong code.
     LocalFault,
 }
 
@@ -125,8 +158,13 @@ impl SealedChannel {
     }
 
     /// Seals one payload under the next sequence number.
+    /// A `TotpProof` code in `body` is zeroized once encoded.
     pub fn seal(&mut self, body: sealed_payload::Body) -> std::result::Result<Sealed, CryptoError> {
-        let plain = Zeroizing::new(SealedPayload { body: Some(body) }.encode_to_vec());
+        let mut payload = SealedPayload { body: Some(body) };
+        let plain = Zeroizing::new(payload.encode_to_vec());
+        if let Some(sealed_payload::Body::Totp(t)) = &mut payload.body {
+            t.code.zeroize();
+        }
         let m = self.sealer.seal(&plain)?;
         Ok(Sealed {
             seq: m.seq,
@@ -138,7 +176,7 @@ impl SealedChannel {
     /// accepts nothing afterwards (`docs/protocol.md` §7.3).
     pub fn open(&mut self, sealed: &Sealed) -> Result<sealed_payload::Body> {
         if self.dead {
-            return Err(Failure::new(
+            return Err(Failure::protocol(
                 ErrorCode::SealedDecryptFailed,
                 "sealed channel closed",
             ));
@@ -154,11 +192,13 @@ impl SealedChannel {
         let plain = self
             .opener
             .open(sealed.seq, &sealed.ciphertext)
-            .map_err(|_| Failure::new(ErrorCode::SealedDecryptFailed, "sealed message rejected"))?;
+            .map_err(|_| {
+                Failure::protocol(ErrorCode::SealedDecryptFailed, "sealed message rejected")
+            })?;
         let payload = SealedPayload::decode(plain.as_slice()).map_err(|_| {
-            Failure::new(ErrorCode::SealedDecryptFailed, "malformed sealed payload")
+            Failure::protocol(ErrorCode::SealedDecryptFailed, "malformed sealed payload")
         })?;
-        payload.body.ok_or(Failure::new(
+        payload.body.ok_or(Failure::protocol(
             ErrorCode::SealedDecryptFailed,
             "empty or unknown sealed payload",
         ))
@@ -167,9 +207,9 @@ impl SealedChannel {
 
 fn decode<M: Message + Default>(bytes: &[u8], what: &'static str) -> Result<M> {
     if bytes.len() > MAX_MESSAGE_BYTES {
-        return Err(Failure::new(ErrorCode::MalformedMessage, what));
+        return Err(Failure::protocol(ErrorCode::MalformedMessage, what));
     }
-    M::decode(bytes).map_err(|_| Failure::new(ErrorCode::MalformedMessage, what))
+    M::decode(bytes).map_err(|_| Failure::protocol(ErrorCode::MalformedMessage, what))
 }
 
 /// Checks an `Offer`/`Answer` before it is used. Whether the fingerprint
@@ -177,13 +217,13 @@ fn decode<M: Message + Default>(bytes: &[u8], what: &'static str) -> Result<M> {
 /// (`docs/stage2-agent-design.md` §6.3).
 pub fn check_description(d: &SessionDescription) -> Result<()> {
     if d.dtls_fingerprint_sha256.len() != FINGERPRINT_LEN {
-        return Err(Failure::new(
+        return Err(Failure::protocol(
             ErrorCode::FingerprintMismatch,
             "fingerprint is not 32 bytes",
         ));
     }
     if d.sdp.is_empty() || d.sdp.len() > MAX_SDP_LEN {
-        return Err(Failure::new(
+        return Err(Failure::protocol(
             ErrorCode::MalformedMessage,
             "SDP missing or too long",
         ));
@@ -273,23 +313,35 @@ pub struct IncomingRequest {
 }
 
 impl IncomingRequest {
-    /// Parses the `connect_request` bytes of an envelope. Protocol §6.2
-    /// step 1 (major version) is checked here; the rest is policy.
-    pub fn parse(session_id: &[u8], raw: &[u8], my_major: u32) -> Result<Self> {
-        let session_id = SessionId::from_bytes(session_id)
-            .map_err(|_| Failure::new(ErrorCode::MalformedMessage, "session ID is not 16 bytes"))?;
+    /// Parses the `connect_request` bytes of an envelope addressed to
+    /// `my_device_id`. Protocol §6.2 step 1 (major version) comes first,
+    /// then the request's own fields; the rest is policy.
+    ///
+    /// The target ID is checked here too although the signaling server
+    /// routes by it: the server is not trusted (defence in depth).
+    pub fn parse(session_id: &[u8], raw: &[u8], my_major: u32, my_device_id: &str) -> Result<Self> {
+        let session_id = SessionId::from_bytes(session_id).map_err(|_| {
+            Failure::protocol(ErrorCode::MalformedMessage, "session ID is not 16 bytes")
+        })?;
         let request: ConnectRequest = decode(raw, "ConnectRequest")?;
-        let controller_pk = PublicKey::from_bytes(&request.controller_pk)
-            .map_err(|_| Failure::new(ErrorCode::MalformedMessage, "invalid controller key"))?;
         match &request.version {
             Some(v) if v.protocol_major == my_major => {}
             _ => {
-                return Err(Failure::new(
+                return Err(Failure::protocol(
                     ErrorCode::ProtocolUnsupported,
                     "protocol major differs",
                 ));
             }
         }
+        if request.target_device_id != my_device_id {
+            return Err(Failure::protocol(
+                ErrorCode::NotAllowed,
+                "request is for another device",
+            ));
+        }
+        let controller_pk = PublicKey::from_bytes(&request.controller_pk).map_err(|_| {
+            Failure::protocol(ErrorCode::MalformedMessage, "invalid controller key")
+        })?;
         Ok(Self {
             session_id,
             request,
@@ -305,6 +357,9 @@ impl AgentEstablish {
     /// into the transcript.
     ///
     /// `second_factor_required`: A has TOTP enabled (§6.3).
+    ///
+    /// A controller that lists methods without OPAQUE is refused with
+    /// `AUTH_METHOD_UNAVAILABLE` (an empty list accepts any).
     pub fn accept(
         now: Instant,
         req: &IncomingRequest,
@@ -312,6 +367,13 @@ impl AgentEstablish {
         version: VersionInfo,
         second_factor_required: bool,
     ) -> Result<(Self, Vec<u8>)> {
+        let preferred = &req.request.preferred_auth;
+        if !preferred.is_empty() && !preferred.contains(&AuthMethod::AuthOpaque.into()) {
+            return Err(Failure::protocol(
+                ErrorCode::AuthMethodUnavailable,
+                "controller does not offer OPAQUE",
+            ));
+        }
         let accept = ConnectAccept {
             agent_pk: agent_pk.to_bytes().to_vec(),
             version: Some(version),
@@ -319,7 +381,7 @@ impl AgentEstablish {
         }
         .encode_to_vec();
         let transcript = Transcript::new(&req.session_id, &req.raw, &accept)
-            .map_err(|_| Failure::new(ErrorCode::Internal, "transcript"))?;
+            .map_err(|_| Failure::local("transcript"))?;
         Ok((
             Self {
                 session_id: req.session_id,
@@ -349,7 +411,10 @@ impl AgentEstablish {
             return self.status();
         }
         if now >= self.deadline {
-            return Err(self.fail(Failure::auth("authentication timed out")));
+            return Err(self.fail(Failure::auth(
+                FailureKind::Timeout,
+                "authentication timed out",
+            )));
         }
         Ok(())
     }
@@ -374,7 +439,7 @@ impl AgentEstablish {
         if let AState::Failed(first) = &self.state {
             return first.clone();
         }
-        self.fail(Failure::auth(what))
+        self.fail(Failure::auth(FailureKind::Protocol, what))
     }
 
     /// Handles `opaque_ke1`. `attempt` proves a failure was counted first.
@@ -400,8 +465,10 @@ impl AgentEstablish {
                 Ok(ke2)
             }
             // The attempt is dropped: the failure stays counted.
-            Err(CryptoError::AuthFailed) => Err(self.fail(Failure::auth("KE1 rejected"))),
-            Err(_) => Err(self.fail(Failure::auth("local password record unusable"))),
+            Err(CryptoError::AuthFailed) => {
+                Err(self.fail(Failure::auth(FailureKind::Protocol, "KE1 rejected")))
+            }
+            Err(_) => Err(self.fail(Failure::local("local password record unusable"))),
         }
     }
 
@@ -426,7 +493,7 @@ impl AgentEstablish {
                 };
                 Ok(())
             }
-            Err(_) => Err(self.fail(Failure::auth("KE3 rejected"))),
+            Err(_) => Err(self.fail(Failure::auth(FailureKind::Password, "KE3 rejected"))),
         }
     }
 
@@ -451,9 +518,10 @@ impl AgentEstablish {
                     Err(f) => return Err(self.fail(f)),
                 };
                 let sealed_payload::Body::ControllerProof(proof) = body else {
-                    return Err(
-                        self.fail(Failure::auth("first sealed message is not ControllerProof"))
-                    );
+                    return Err(self.fail(Failure::auth(
+                        FailureKind::Protocol,
+                        "first sealed message is not ControllerProof",
+                    )));
                 };
                 let valid = Signature::from_bytes(&proof.signature).is_ok_and(|sig| {
                     verify_transcript(
@@ -465,7 +533,10 @@ impl AgentEstablish {
                     .is_ok()
                 });
                 if !valid {
-                    return Err(self.fail(Failure::auth("ControllerProof does not verify")));
+                    return Err(self.fail(Failure::auth(
+                        FailureKind::Proof,
+                        "ControllerProof does not verify",
+                    )));
                 }
                 self.state = if self.second_factor_required {
                     AState::AwaitSecondFactor { channel, attempt }
@@ -483,28 +554,31 @@ impl AgentEstablish {
                     Err(f) => return Err(self.fail(f)),
                 };
                 let sealed_payload::Body::Totp(TotpProof { code }) = body else {
-                    return Err(self.fail(Failure::auth("second factor missing")));
+                    return Err(self.fail(Failure::auth(
+                        FailureKind::SecondFactor,
+                        "second factor missing",
+                    )));
                 };
                 let code = Zeroizing::new(code);
                 let Some(sf) = second_factor else {
-                    return Err(self.fail(Failure::new(
-                        ErrorCode::Internal,
-                        "second factor required but not available",
-                    )));
+                    return Err(
+                        self.fail(Failure::local("second factor required but not available"))
+                    );
                 };
                 match sf.verify(&code, now_s) {
                     Ok(()) => {
                         self.state = AState::AwaitOffer { channel, attempt };
                         Ok(AgentProgress::NeedMore)
                     }
-                    Err(SecondFactorError::Invalid) => {
-                        Err(self.fail(Failure::auth("second factor invalid")))
-                    }
-                    // Still AUTH_FAILED to the peer (§6.7: local faults are
-                    // not reported in detail).
-                    Err(SecondFactorError::LocalFault) => {
-                        Err(self.fail(Failure::auth("second factor state could not be saved")))
-                    }
+                    Err(SecondFactorError::Invalid) => Err(self.fail(Failure::auth(
+                        FailureKind::SecondFactor,
+                        "second factor invalid",
+                    ))),
+                    // INTERNAL (protocol §6.7, design §4.3), and not a wrong
+                    // code: it must not count against the TOTP limit.
+                    Err(SecondFactorError::LocalFault) => Err(self.fail(Failure::local(
+                        "second factor state could not be read or saved",
+                    ))),
                 }
             }
             AState::AwaitOffer {
@@ -516,7 +590,7 @@ impl AgentEstablish {
                     Err(f) => return Err(self.fail(f)),
                 };
                 let sealed_payload::Body::Offer(offer) = body else {
-                    return Err(self.fail(Failure::auth("expected Offer")));
+                    return Err(self.fail(Failure::auth(FailureKind::Protocol, "expected Offer")));
                 };
                 if let Err(f) = check_description(&offer) {
                     return Err(self.fail(f));
@@ -559,7 +633,10 @@ enum CState {
     Failed(Failure),
 }
 
-/// What C learned from `ConnectAccept`.
+/// What C learned from `ConnectAccept`. `agent_pk` is **not proven** yet:
+/// a new device's key goes into the address book only from
+/// [`ControllerAuthenticated::agent_pk`] (protocol §2.4), otherwise a
+/// relay that swapped it would poison the address book.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Accepted {
     pub agent_pk: PublicKey,
@@ -579,6 +656,9 @@ pub enum ControllerFailure {
 
 /// C's result once KE2 checked out.
 pub struct ControllerAuthenticated {
+    /// The agent key OPAQUE was bound to; record it in the address book now
+    /// (first connection) and not earlier.
+    pub agent_pk: PublicKey,
     /// `opaque_ke3`, sent with `sealed` as `piggyback_sealed`.
     pub ke3: Vec<u8>,
     /// `ControllerProof`, optional `TotpProof`, `Offer`, in order.
@@ -589,6 +669,7 @@ pub struct ControllerAuthenticated {
 impl std::fmt::Debug for ControllerAuthenticated {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ControllerAuthenticated")
+            .field("agent_pk", &self.agent_pk)
             .field("sealed", &self.sealed.len())
             .finish_non_exhaustive()
     }
@@ -617,8 +698,7 @@ impl ControllerEstablish {
         target_device_id: &str,
         version: VersionInfo,
     ) -> Result<(Self, Vec<u8>)> {
-        let session_id = SessionId::random()
-            .map_err(|_| Failure::new(ErrorCode::Internal, "random session ID"))?;
+        let session_id = SessionId::random().map_err(|_| Failure::local("random session ID"))?;
         let request = ConnectRequest {
             target_device_id: target_device_id.to_owned(),
             controller_pk: controller_pk.to_bytes().to_vec(),
@@ -655,20 +735,23 @@ impl ControllerEstablish {
         my_major: u32,
     ) -> std::result::Result<Accepted, ControllerFailure> {
         if !matches!(self.state, CState::AwaitAccept) {
-            return Err(self.fail(Failure::auth("ConnectAccept out of order")));
+            return Err(self.fail(Failure::auth(
+                FailureKind::Protocol,
+                "ConnectAccept out of order",
+            )));
         }
         let accept: ConnectAccept = match decode(raw, "ConnectAccept") {
             Ok(a) => a,
             Err(f) => return Err(self.fail(f)),
         };
         let Ok(agent_pk) = PublicKey::from_bytes(&accept.agent_pk) else {
-            return Err(self.fail(Failure::new(
+            return Err(self.fail(Failure::protocol(
                 ErrorCode::MalformedMessage,
                 "invalid agent key",
             )));
         };
         if pinned.is_some_and(|p| *p != agent_pk) {
-            self.state = CState::Failed(Failure::new(
+            self.state = CState::Failed(Failure::protocol(
                 ErrorCode::IdentityChanged,
                 "agent key changed",
             ));
@@ -677,21 +760,21 @@ impl ControllerEstablish {
             });
         }
         if accept.version.as_ref().map(|v| v.protocol_major) != Some(my_major) {
-            return Err(self.fail(Failure::new(
+            return Err(self.fail(Failure::protocol(
                 ErrorCode::ProtocolUnsupported,
                 "protocol major differs",
             )));
         }
         let method = accept.auth_method();
         if method != AuthMethod::AuthOpaque {
-            return Err(self.fail(Failure::new(
+            return Err(self.fail(Failure::protocol(
                 ErrorCode::AuthMethodUnavailable,
                 "agent chose a method this build does not support",
             )));
         }
         let transcript = match Transcript::new(&self.session_id, &self.request, raw) {
             Ok(t) => t,
-            Err(_) => return Err(self.fail(Failure::new(ErrorCode::Internal, "transcript"))),
+            Err(_) => return Err(self.fail(Failure::local("transcript"))),
         };
         self.state = CState::Accepted {
             transcript,
@@ -706,7 +789,7 @@ impl ControllerEstablish {
             if let CState::Failed(f) = &self.state {
                 return Err(f.clone());
             }
-            let f = Failure::auth("password before ConnectAccept");
+            let f = Failure::auth(FailureKind::Protocol, "password before ConnectAccept");
             self.state = CState::Failed(f.clone());
             return Err(f);
         };
@@ -726,7 +809,7 @@ impl ControllerEstablish {
                 Ok(ke1)
             }
             Err(_) => {
-                let f = Failure::auth("password rejected locally");
+                let f = Failure::local("password rejected locally");
                 self.state = CState::Failed(f.clone());
                 Err(f)
             }
@@ -757,6 +840,7 @@ impl ControllerEstablish {
                     signature: proof.to_bytes().to_vec(),
                 })];
                 if let Some(code) = &second_factor {
+                    // This copy is zeroized by `SealedChannel::seal`.
                     bodies.push(sealed_payload::Body::Totp(TotpProof {
                         code: code.as_str().to_owned(),
                     }));
@@ -781,7 +865,7 @@ impl ControllerEstablish {
             if let CState::Failed(f) = &self.state {
                 return Err(f.clone());
             }
-            let f = Failure::auth("KE2 out of order");
+            let f = Failure::auth(FailureKind::Protocol, "KE2 out of order");
             self.state = CState::Failed(f.clone());
             return Err(f);
         };
@@ -798,7 +882,7 @@ impl ControllerEstablish {
             Err(_) => {
                 return Err(fail(
                     &mut self.state,
-                    Failure::auth("wrong password or tampered KE2"),
+                    Failure::auth(FailureKind::Password, "wrong password or tampered KE2"),
                 ));
             }
         };
@@ -809,20 +893,24 @@ impl ControllerEstablish {
             &th,
         );
         let mut channel = SealedChannel::new(keys.into_channel(Role::Controller));
-        let bodies = bodies(proof, &th);
+        let mut bodies = bodies(proof, &th).into_iter();
         let mut sealed = Vec::with_capacity(bodies.len());
-        for b in bodies {
+        while let Some(b) = bodies.next() {
             match channel.seal(b) {
                 Ok(s) => sealed.push(s),
                 Err(_) => {
-                    return Err(fail(
-                        &mut self.state,
-                        Failure::new(ErrorCode::Internal, "seal"),
-                    ));
+                    // Wipe a code that was not sealed yet.
+                    for mut rest in bodies {
+                        if let sealed_payload::Body::Totp(t) = &mut rest {
+                            t.code.zeroize();
+                        }
+                    }
+                    return Err(fail(&mut self.state, Failure::local("seal")));
                 }
             }
         }
         Ok(ControllerAuthenticated {
+            agent_pk,
             ke3,
             sealed,
             channel,

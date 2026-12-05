@@ -10,6 +10,7 @@ use rapport_protocol::PROTOCOL_MAJOR;
 
 const PASSWORD: &[u8] = b"correct horse battery staple";
 const NOW_S: u64 = 1_800_000_000;
+const DEVICE_ID: &str = "12345678903";
 
 /// Registering a password runs Argon2id (64 MiB); do it once.
 fn fixture() -> &'static (Vec<u8>, Vec<u8>) {
@@ -103,9 +104,10 @@ fn connect(totp: bool) -> Pair {
     let now = Instant::now();
     let ctl_key = IdentityKey::generate().unwrap();
     let (mut ctl, req) =
-        ControllerEstablish::new(&ctl_key.public_key(), "12345678903", version()).unwrap();
+        ControllerEstablish::new(&ctl_key.public_key(), DEVICE_ID, version()).unwrap();
     let incoming =
-        IncomingRequest::parse(ctl.session_id().as_bytes(), &req, PROTOCOL_MAJOR).unwrap();
+        IncomingRequest::parse(ctl.session_id().as_bytes(), &req, PROTOCOL_MAJOR, DEVICE_ID)
+            .unwrap();
     assert_eq!(incoming.controller_pk, ctl_key.public_key());
     let (agent, accept) =
         AgentEstablish::accept(now, &incoming, &agent_key().public_key(), version(), totp).unwrap();
@@ -165,6 +167,38 @@ fn auth_failed(r: Result<impl std::fmt::Debug>) {
     }
 }
 
+/// AUTH_FAILED of the given kind.
+fn failed_as(r: Result<impl std::fmt::Debug>, kind: FailureKind) {
+    match r {
+        Err(f) => {
+            assert_eq!(f.code, ErrorCode::AuthFailed, "{f}");
+            assert_eq!(f.kind, kind, "{f}");
+        }
+        Ok(v) => panic!("expected AUTH_FAILED ({kind:?}), got {v:?}"),
+    }
+}
+
+fn totp(good: &'static str) -> FakeTotp {
+    FakeTotp {
+        good,
+        used: false,
+        fault: false,
+    }
+}
+
+/// Runs a full successful handshake without TOTP; returns the pair after
+/// `Authenticated` and C's result.
+fn authenticated_pair() -> (Pair, ControllerAuthenticated) {
+    let mut p = connect(false);
+    let ke2 = p.ke1(PASSWORD);
+    let c = p
+        .ctl
+        .on_ke2(&ke2, PASSWORD, &p.ctl_key, None, offer())
+        .unwrap();
+    authenticated(p.finish(&c.ke3, &c.sealed, None));
+    (p, c)
+}
+
 #[test]
 fn success_without_second_factor() {
     let mut p = connect(false);
@@ -222,13 +256,14 @@ fn wrong_password_fails_at_the_controller_and_stays_counted() {
         .agent
         .on_ke1(p.now, &record(), &ke1, p.counter.begin())
         .unwrap();
-    auth_failed(
+    failed_as(
         p.ctl
             .on_ke2(&ke2, b"wrong password!!", &p.ctl_key, None, offer()),
+        FailureKind::Password,
     );
     // C hangs up; A never sees KE3 and the attempt times out, still counted.
     let later = p.now + AUTH_TIMEOUT;
-    auth_failed(p.agent.check_timeout(later));
+    failed_as(p.agent.check_timeout(later), FailureKind::Timeout);
     assert_eq!(p.counter.get(), (1, 0));
 }
 
@@ -263,7 +298,7 @@ fn tampered_ke3_fails() {
         .on_ke2(&ke2, PASSWORD, &p.ctl_key, None, offer())
         .unwrap();
     c.ke3[0] ^= 1;
-    auth_failed(p.finish(&c.ke3, &c.sealed, None));
+    failed_as(p.finish(&c.ke3, &c.sealed, None), FailureKind::Password);
     assert_eq!(p.counter.get(), (1, 0));
 }
 
@@ -272,9 +307,10 @@ fn tampered_accept_bytes_break_the_transcript() {
     let now = Instant::now();
     let ctl_key = IdentityKey::generate().unwrap();
     let (mut ctl, req) =
-        ControllerEstablish::new(&ctl_key.public_key(), "12345678903", version()).unwrap();
+        ControllerEstablish::new(&ctl_key.public_key(), DEVICE_ID, version()).unwrap();
     let incoming =
-        IncomingRequest::parse(ctl.session_id().as_bytes(), &req, PROTOCOL_MAJOR).unwrap();
+        IncomingRequest::parse(ctl.session_id().as_bytes(), &req, PROTOCOL_MAJOR, DEVICE_ID)
+            .unwrap();
     let (mut agent, accept) =
         AgentEstablish::accept(now, &incoming, &agent_key().public_key(), version(), false)
             .unwrap();
@@ -325,7 +361,7 @@ fn proof_from_another_key_fails() {
         let sig = sign_transcript(&other, TranscriptSignature::ControllerPossession, th);
         vec![proof(sig), sealed_payload::Body::Offer(offer())]
     });
-    auth_failed(p.finish(&c.ke3, &c.sealed, None));
+    failed_as(p.finish(&c.ke3, &c.sealed, None), FailureKind::Proof);
 }
 
 #[test]
@@ -374,7 +410,10 @@ fn missing_second_factor_fails() {
         used: false,
         fault: false,
     };
-    auth_failed(p.finish(&c.ke3, &c.sealed, Some(&mut totp)));
+    failed_as(
+        p.finish(&c.ke3, &c.sealed, Some(&mut totp)),
+        FailureKind::SecondFactor,
+    );
     assert_eq!(p.counter.get(), (1, 0));
 }
 
@@ -392,7 +431,10 @@ fn wrong_or_reused_second_factor_fails() {
             used,
             fault: false,
         };
-        auth_failed(p.finish(&c.ke3, &c.sealed, Some(&mut totp)));
+        failed_as(
+            p.finish(&c.ke3, &c.sealed, Some(&mut totp)),
+            FailureKind::SecondFactor,
+        );
         assert_eq!(p.counter.get(), (1, 0));
     }
 }
@@ -410,7 +452,16 @@ fn second_factor_save_failure_refuses() {
         used: false,
         fault: true,
     };
-    auth_failed(p.finish(&c.ke3, &c.sealed, Some(&mut totp)));
+    // INTERNAL, not a wrong code: it must not count against the TOTP limit.
+    let f = p.finish(&c.ke3, &c.sealed, Some(&mut totp)).unwrap_err();
+    assert_eq!((f.code, f.kind), (ErrorCode::Internal, FailureKind::Local));
+    // Still a counted attempt, and final.
+    assert_eq!(p.counter.get(), (1, 0));
+    assert!(
+        p.agent
+            .on_sealed(p.now, NOW_S, &c.sealed[2], Some(&mut totp))
+            .is_err()
+    );
 }
 
 #[test]
@@ -421,8 +472,8 @@ fn second_factor_required_but_unavailable_is_internal() {
         .ctl
         .on_ke2(&ke2, PASSWORD, &p.ctl_key, Some("123456"), offer())
         .unwrap();
-    let r = p.finish(&c.ke3, &c.sealed, None);
-    assert_eq!(r.unwrap_err().code, ErrorCode::Internal);
+    let f = p.finish(&c.ke3, &c.sealed, None).unwrap_err();
+    assert_eq!((f.code, f.kind), (ErrorCode::Internal, FailureKind::Local));
 }
 
 #[test]
@@ -474,10 +525,12 @@ fn bad_offer_fingerprint_fails() {
 #[test]
 fn out_of_order_messages_fail() {
     let mut p = connect(false);
-    auth_failed(p.agent.on_ke3(p.now, &[0; 64]));
-    // Once failed, KE1 is refused as well, and no attempt is consumed.
+    failed_as(p.agent.on_ke3(p.now, &[0; 64]), FailureKind::Protocol);
+    // Once failed, KE1 is refused as well. The caller counted an attempt
+    // before calling; it stays counted.
     let ke1 = p.ctl.start_password(PASSWORD).unwrap();
     auth_failed(p.agent.on_ke1(p.now, &record(), &ke1, p.counter.begin()));
+    assert_eq!(p.counter.get(), (1, 0));
 
     let mut p = connect(false);
     let s = Sealed {
@@ -496,10 +549,32 @@ fn timeout_ends_the_attempt() {
             .is_ok()
     );
     let ke1 = p.ctl.start_password(PASSWORD).unwrap();
-    auth_failed(
+    failed_as(
         p.agent
             .on_ke1(p.now + AUTH_TIMEOUT, &record(), &ke1, p.counter.begin()),
+        FailureKind::Timeout,
     );
+    assert_eq!(p.counter.get(), (1, 0));
+}
+
+#[test]
+fn timeout_during_the_sealed_phase_keeps_the_count() {
+    let mut p = connect(true);
+    let ke2 = p.ke1(PASSWORD);
+    let c = p
+        .ctl
+        .on_ke2(&ke2, PASSWORD, &p.ctl_key, Some("123456"), offer())
+        .unwrap();
+    p.agent.on_ke3(p.now, &c.ke3).unwrap();
+    p.agent.on_sealed(p.now, NOW_S, &c.sealed[0], None).unwrap();
+    let late = p.now + AUTH_TIMEOUT;
+    let mut sf = totp("123456");
+    failed_as(
+        p.agent.on_sealed(late, NOW_S, &c.sealed[1], Some(&mut sf)),
+        FailureKind::Timeout,
+    );
+    assert!(!sf.used, "the code is not checked after the timeout");
+    assert_eq!(p.counter.get(), (1, 0));
 }
 
 #[test]
@@ -507,9 +582,10 @@ fn identity_change_stops_the_controller() {
     let now = Instant::now();
     let ctl_key = IdentityKey::generate().unwrap();
     let (mut ctl, req) =
-        ControllerEstablish::new(&ctl_key.public_key(), "12345678903", version()).unwrap();
+        ControllerEstablish::new(&ctl_key.public_key(), DEVICE_ID, version()).unwrap();
     let incoming =
-        IncomingRequest::parse(ctl.session_id().as_bytes(), &req, PROTOCOL_MAJOR).unwrap();
+        IncomingRequest::parse(ctl.session_id().as_bytes(), &req, PROTOCOL_MAJOR, DEVICE_ID)
+            .unwrap();
     let (_agent, accept) =
         AgentEstablish::accept(now, &incoming, &agent_key().public_key(), version(), false)
             .unwrap();
@@ -548,7 +624,7 @@ fn accept_with_other_method_or_version_is_refused() {
         },
     ] {
         let (mut ctl, _) =
-            ControllerEstablish::new(&ctl_key.public_key(), "12345678903", version()).unwrap();
+            ControllerEstablish::new(&ctl_key.public_key(), DEVICE_ID, version()).unwrap();
         assert!(matches!(
             ctl.on_accept(&accept.encode_to_vec(), None, PROTOCOL_MAJOR),
             Err(ControllerFailure::Other(_))
@@ -559,28 +635,245 @@ fn accept_with_other_method_or_version_is_refused() {
 #[test]
 fn incoming_request_checks() {
     let ctl_key = IdentityKey::generate().unwrap();
-    let (_, req) =
-        ControllerEstablish::new(&ctl_key.public_key(), "12345678903", version()).unwrap();
-    assert!(IncomingRequest::parse(&[1; 16], &req, PROTOCOL_MAJOR).is_ok());
+    let (_, req) = ControllerEstablish::new(&ctl_key.public_key(), DEVICE_ID, version()).unwrap();
+    let parse = |sid: &[u8], raw: &[u8], major, id| IncomingRequest::parse(sid, raw, major, id);
+    assert!(parse(&[1; 16], &req, PROTOCOL_MAJOR, DEVICE_ID).is_ok());
+    let code = |r: Result<IncomingRequest>| r.unwrap_err().code;
     assert_eq!(
-        IncomingRequest::parse(&[1; 15], &req, PROTOCOL_MAJOR)
-            .unwrap_err()
-            .code,
+        code(parse(&[1; 15], &req, PROTOCOL_MAJOR, DEVICE_ID)),
         ErrorCode::MalformedMessage
     );
     assert_eq!(
-        IncomingRequest::parse(&[1; 16], &req, PROTOCOL_MAJOR + 1)
-            .unwrap_err()
-            .code,
+        code(parse(&[1; 16], &req, PROTOCOL_MAJOR + 1, DEVICE_ID)),
         ErrorCode::ProtocolUnsupported
     );
-    assert!(IncomingRequest::parse(&[1; 16], &[0xff, 0xff], PROTOCOL_MAJOR).is_err());
+    // A request routed to the wrong agent (the server is not trusted).
+    assert_eq!(
+        code(parse(&[1; 16], &req, PROTOCOL_MAJOR, "98765432109")),
+        ErrorCode::NotAllowed
+    );
+    assert!(parse(&[1; 16], &[0xff, 0xff], PROTOCOL_MAJOR, DEVICE_ID).is_err());
     let bad_key = ConnectRequest {
+        target_device_id: DEVICE_ID.into(),
         controller_pk: vec![0; 32],
         version: Some(version()),
         ..Default::default()
     };
-    assert!(IncomingRequest::parse(&[1; 16], &bad_key.encode_to_vec(), PROTOCOL_MAJOR).is_err());
+    assert_eq!(
+        code(parse(
+            &[1; 16],
+            &bad_key.encode_to_vec(),
+            PROTOCOL_MAJOR,
+            DEVICE_ID
+        )),
+        ErrorCode::MalformedMessage
+    );
+    // The version is checked before anything else in the request.
+    let bad_both = ConnectRequest {
+        version: Some(VersionInfo {
+            protocol_major: PROTOCOL_MAJOR + 1,
+            ..version()
+        }),
+        ..bad_key
+    };
+    assert_eq!(
+        code(parse(
+            &[1; 16],
+            &bad_both.encode_to_vec(),
+            PROTOCOL_MAJOR,
+            DEVICE_ID
+        )),
+        ErrorCode::ProtocolUnsupported
+    );
+}
+
+#[test]
+fn controller_without_opaque_is_refused() {
+    let ctl_key = IdentityKey::generate().unwrap();
+    for (methods, ok) in [
+        (vec![], true),
+        (
+            vec![AuthMethod::AuthSpake2.into(), AuthMethod::AuthOpaque.into()],
+            true,
+        ),
+        (vec![AuthMethod::AuthSpake2.into()], false),
+    ] {
+        let req = ConnectRequest {
+            target_device_id: DEVICE_ID.into(),
+            controller_pk: ctl_key.public_key().to_bytes().to_vec(),
+            version: Some(version()),
+            preferred_auth: methods,
+            ..Default::default()
+        };
+        let incoming =
+            IncomingRequest::parse(&[1; 16], &req.encode_to_vec(), PROTOCOL_MAJOR, DEVICE_ID)
+                .unwrap();
+        let r = AgentEstablish::accept(
+            Instant::now(),
+            &incoming,
+            &agent_key().public_key(),
+            version(),
+            false,
+        );
+        match r {
+            Ok(_) => assert!(ok),
+            Err(f) => {
+                assert!(!ok);
+                assert_eq!(f.code, ErrorCode::AuthMethodUnavailable);
+            }
+        }
+    }
+}
+
+#[test]
+fn controller_learns_the_agent_key_with_the_result() {
+    let (p, c) = authenticated_pair();
+    assert_eq!(c.agent_pk, agent_key().public_key());
+    drop(p);
+}
+
+#[test]
+fn sealed_message_before_ke3_fails() {
+    let mut p = connect(false);
+    let ke2 = p.ke1(PASSWORD);
+    let c = p
+        .ctl
+        .on_ke2(&ke2, PASSWORD, &p.ctl_key, None, offer())
+        .unwrap();
+    failed_as(
+        p.agent.on_sealed(p.now, NOW_S, &c.sealed[0], None),
+        FailureKind::Protocol,
+    );
+    // KE3 is no longer accepted either.
+    auth_failed(p.agent.on_ke3(p.now, &c.ke3));
+    assert_eq!(p.counter.get(), (1, 0));
+}
+
+#[test]
+fn unrequested_second_factor_fails() {
+    let mut p = connect(false);
+    let ke2 = p.ke1(PASSWORD);
+    let c = p
+        .ctl
+        .on_ke2(&ke2, PASSWORD, &p.ctl_key, Some("123456"), offer())
+        .unwrap();
+    failed_as(p.finish(&c.ke3, &c.sealed, None), FailureKind::Protocol);
+    assert_eq!(p.counter.get(), (1, 0));
+}
+
+#[test]
+fn second_factor_before_proof_fails() {
+    let (mut p, c) = crafted(true, |sig, _| {
+        vec![
+            sealed_payload::Body::Totp(TotpProof {
+                code: "123456".into(),
+            }),
+            proof(sig),
+            sealed_payload::Body::Offer(offer()),
+        ]
+    });
+    let mut sf = totp("123456");
+    failed_as(
+        p.finish(&c.ke3, &c.sealed, Some(&mut sf)),
+        FailureKind::Protocol,
+    );
+    assert!(!sf.used);
+    assert_eq!(p.counter.get(), (1, 0));
+}
+
+#[test]
+fn repeated_ke1_and_ke3_fail() {
+    let mut p = connect(false);
+    let ke1 = p.ctl.start_password(PASSWORD).unwrap();
+    p.agent
+        .on_ke1(p.now, &record(), &ke1, p.counter.begin())
+        .unwrap();
+    failed_as(
+        p.agent.on_ke1(p.now, &record(), &ke1, p.counter.begin()),
+        FailureKind::Protocol,
+    );
+    assert_eq!(p.counter.get(), (2, 0));
+
+    let mut p = connect(false);
+    let ke2 = p.ke1(PASSWORD);
+    let c = p
+        .ctl
+        .on_ke2(&ke2, PASSWORD, &p.ctl_key, None, offer())
+        .unwrap();
+    p.agent.on_ke3(p.now, &c.ke3).unwrap();
+    failed_as(p.agent.on_ke3(p.now, &c.ke3), FailureKind::Protocol);
+    assert_eq!(p.counter.get(), (1, 0));
+}
+
+#[test]
+fn nothing_is_accepted_after_authentication() {
+    let (mut p, c) = authenticated_pair();
+    assert_eq!(p.counter.get(), (1, 1));
+    auth_failed(p.agent.on_ke3(p.now, &c.ke3));
+    assert!(p.agent.on_sealed(p.now, NOW_S, &c.sealed[1], None).is_err());
+    let ke1 = vec![0; 8];
+    assert!(
+        p.agent
+            .on_ke1(p.now, &record(), &ke1, p.counter.begin())
+            .is_err()
+    );
+    // The successful attempt stays withdrawn.
+    assert_eq!(p.counter.get(), (2, 1));
+}
+
+#[test]
+fn controller_rejects_tampered_repeated_or_late_ke2() {
+    // Tampered.
+    let mut p = connect(false);
+    let mut ke2 = p.ke1(PASSWORD);
+    ke2[10] ^= 1;
+    failed_as(
+        p.ctl.on_ke2(&ke2, PASSWORD, &p.ctl_key, None, offer()),
+        FailureKind::Password,
+    );
+    // Failed is final: the genuine KE2 is refused too.
+    let mut ke2_ok = ke2;
+    ke2_ok[10] ^= 1;
+    assert!(
+        p.ctl
+            .on_ke2(&ke2_ok, PASSWORD, &p.ctl_key, None, offer())
+            .is_err()
+    );
+
+    // Repeated after success.
+    let mut p = connect(false);
+    let ke2 = p.ke1(PASSWORD);
+    p.ctl
+        .on_ke2(&ke2, PASSWORD, &p.ctl_key, None, offer())
+        .unwrap();
+    failed_as(
+        p.ctl.on_ke2(&ke2, PASSWORD, &p.ctl_key, None, offer()),
+        FailureKind::Protocol,
+    );
+
+    // Before KE1 was sent.
+    let ctl_key = IdentityKey::generate().unwrap();
+    let (mut ctl, _) =
+        ControllerEstablish::new(&ctl_key.public_key(), DEVICE_ID, version()).unwrap();
+    failed_as(
+        ctl.on_ke2(&[0; 32], PASSWORD, &ctl_key, None, offer()),
+        FailureKind::Protocol,
+    );
+}
+
+#[test]
+fn sealing_wipes_the_totp_code() {
+    // The payload is encoded and then the code inside it is zeroized; this
+    // checks the plaintext still carries the code (it decrypts on A).
+    let mut p = connect(true);
+    let ke2 = p.ke1(PASSWORD);
+    let c = p
+        .ctl
+        .on_ke2(&ke2, PASSWORD, &p.ctl_key, Some("123456"), offer())
+        .unwrap();
+    let mut sf = totp("123456");
+    authenticated(p.finish(&c.ke3, &c.sealed, Some(&mut sf)));
+    assert!(sf.used);
 }
 
 #[test]

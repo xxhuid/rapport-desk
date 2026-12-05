@@ -55,6 +55,7 @@ jobs:
       - run: cargo test --workspace --locked
       # Development-only features (stage 1 LAN mode, agent dev-setup); lint them too.
       - run: cargo clippy -p rapport-agent -p rapport-client --all-targets --locked --features rapport-agent/dev-lan,rapport-agent/dev-setup,rapport-client/dev-lan -- -D warnings
+      - run: cargo test -p rapport-agent --locked --features dev-setup
       - name: Release build of binaries
         run: cargo build --workspace --release --locked --bins
 
