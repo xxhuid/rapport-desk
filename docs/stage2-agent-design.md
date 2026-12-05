@@ -1,6 +1,6 @@
 # 阶段 2 任务 2.4 设计：被控端常驻进程与信令客户端
 
-> 状态：**草案，待负责人确认**（第 10 节列出要确认的事项）。
+> 状态：**负责人 2026-12-04 确认**（第 10 节的决定全部按建议采用）。
 > 依据：`docs/milestones.md` 5.2、2.4；协议第 2、4、6、7、9 节和 6.9；`security.md` 第 5 节。
 > 本文只管被控端 A（`crates/agent`）以及它要用到的公共部分。控制端（2.6）、IPC（2.5）、无人值守设置界面（2.7）、限流（2.8）、受信任设备（2.9）、审计（2.10）、ICE 选路（2.14）、断线恢复（2.15）各有任务，本文只写 2.4 给它们留的接口。
 
@@ -57,7 +57,7 @@ rapport-agent（当前用户，阶段 2）
 | 内容 | 位置 | 说明 |
 |---|---|---|
 | 认证握手状态机（A 端和 C 端各一个） | `crates/session` 新模块 `establish` | 无 I/O，喂消息、出动作，和现有的 `AgentSession` 写法一致。2.6 直接用 C 端那个 |
-| `SecretStore` 接口 + Windows DPAPI 实现 | **新 crate `crates/keystore`（`rapport-keystore`）**（待确认，第 10 节 1） | A 和控制端（2.6、2.11）都要用 |
+| `SecretStore` 接口 + Windows DPAPI 实现 | **新 crate `crates/keystore`（`rapport-keystore`）**（第 10 节 1） | A 和控制端（2.6、2.11）都要用 |
 | 信令客户端 | `crates/agent/src/signal/` | 阶段 2 只有 agent 连信令，控制端经 IPC 借用这条连接（协议 2.1） |
 | 会话管理、控制权、输入仲裁 | `crates/agent/src/sessions/` | 控制权和仲裁写成纯逻辑，单独测试 |
 | 画面管线 | `crates/agent/src/media/` | 从 `lan.rs` 拆出来；`dev-lan` 改为也用它，直到 2.19 删除 |
@@ -115,7 +115,7 @@ pub trait SecretStore: Send + Sync {
 ### 5.1 地址与连接
 
 - `agent.toml` 里的 `signal_urls` 是一个列表，**按顺序尝试**（协议 3.1；`milestones.md` 5.6 第 2 条：多信令地址）。
-- 只接受 `wss://`。例外：主机是回环地址（`127.0.0.1`、`::1`、`localhost`）时允许 `ws://`，供本机开发和测试（待确认，第 10 节 5）。
+- 只接受 `wss://`。例外：主机是回环地址（`127.0.0.1`、`::1`、`localhost`）时允许 `ws://`，供本机开发和测试（第 10 节 5）。
 - TLS：rustls，证书按操作系统的信任库校验（`rustls-platform-verifier`）。证书公钥固定留作以后的可选项。
 - WebSocket：`tokio-tungstenite`；子协议 `rapport.v1`；只收发二进制帧；单帧 ≤ 64 KiB，超过就断开。
 
@@ -134,7 +134,7 @@ Disconnected ──连接──▶ Handshaking ──ServerHello/ClientHello─�
 **注册与登录**
 - `state.toml` 里没有设备 ID → `Register`，收到 `Registered` 后写入 `state.toml`。
 - 有设备 ID → `Login`。
-- 登录被拒（`DEVICE_UNKNOWN`，协议 10：ID 不存在和公钥不匹配对外是同一个码）：**用同一把设备密钥自动重新注册**（待确认，第 10 节 6）。
+- 登录被拒（`DEVICE_UNKNOWN`，协议 10：ID 不存在和公钥不匹配对外是同一个码）：**用同一把设备密钥自动重新注册**（第 10 节 6）。
   - 信令按公钥识别设备，库还在就会还回原来的 ID（2.3 已实现）；库丢了就分配新 ID。
   - ID 变了时，在托盘和日志里提示。身份是公钥，ID 只是门牌号，所以这样做不影响安全。
 - `DEVICE_REVOKED`：停止重连，托盘提示。
@@ -405,7 +405,7 @@ pub struct Subscription {
 
 ### 8.4 开发用的密码设置（2.7 之前）
 
-长期密码和 TOTP 的设置界面在 2.7。在那之前提供命令行子命令，只在 `dev-setup` feature 下编译，release 不带（待确认，第 10 节 3）：
+长期密码和 TOTP 的设置界面在 2.7。在那之前提供命令行子命令，只在 `dev-setup` feature 下编译，release 不带（第 10 节 3）：
 
 ```
 rapport-agent dev-setup password    # 从控制台读两遍密码（不回显），OPAQUE 本机注册
@@ -482,11 +482,11 @@ rapport-agent dev-setup show-id
 - 提示窗：会话中一直显示，点"断开"后控制端收到"对方已断开"；提示窗不出现在控制端画面里。
 - 本机信令 + 两台电脑跑通一次完整连接。正式的 T2-x 测试要等 2.6、2.13 完成后才能做。
 
-## 10. 待负责人确认
+## 10. 决定（负责人 2026-12-04 确认，全部按建议）
 
-| # | 事项 | 建议 | 理由 |
+| # | 事项 | 决定 | 理由 |
 |---|---|---|---|
-| 1 | `SecretStore` 放在新 crate `crates/keystore`（`rapport-keystore`） | 采用；同时更新 AGENTS.md 第 2 节（允许放平台代码的 crate 加上 `keystore`）和第 4 节（目录结构） | A 和控制端都要用 DPAPI；放进 `agent` 的话，控制端就得依赖整个 agent |
+| 1 | `SecretStore` 放在新 crate `crates/keystore`（`rapport-keystore`） | 采用；AGENTS.md 第 2 节（允许放平台代码的 crate）和第 4 节（目录结构）已同步更新 | A 和控制端都要用 DPAPI；放进 `agent` 的话，控制端就得依赖整个 agent |
 | 2 | 认证握手状态机放在 `crates/session` 的 `establish` 模块，A、C 两端都在 2.4 实现 | 采用 | `session` 本来就负责"会话状态机"；C 端写一次，2.4 的测试和 2.6 共用 |
 | 3 | 2.7 之前用 `dev-setup` 命令行设置密码和 TOTP，release 构建不带 | 采用 | 2.4 要能独立测试认证，不必等界面 |
 | 4 | 新增依赖：`tokio-tungstenite`（客户端 + rustls）、`rustls-platform-verifier`、`tray-icon`、`tracing-appender`；`windows-sys` 加 DPAPI、注册表、窗口相关的 feature | 采用 | 都是 MIT/Apache-2.0，维护活跃；实现时由 `cargo deny` 复核 |
