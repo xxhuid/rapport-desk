@@ -16,7 +16,6 @@ workspace = true
 dev-lan = [
     "rapport-session/dev-lan",
     "dep:rapport-encoder",
-    "dep:rapport-input",
     "dep:rapport-transport",
 ]
 # Developer commands to set the password and TOTP before the client's
@@ -26,7 +25,7 @@ dev-setup = ["dep:subtle"]
 
 [dependencies]
 rapport-encoder = { version = "0.2.0", path = "../encoder", optional = true }
-rapport-input = { version = "0.2.0", path = "../input", optional = true }
+rapport-input = { version = "0.2.0", path = "../input" }
 futures-util = "0.3.34"
 getrandom = "0.4.3"
 prost = "0.14.6"
