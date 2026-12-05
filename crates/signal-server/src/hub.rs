@@ -466,6 +466,25 @@ impl Hub {
         };
         env.from_device_id = me.to_owned();
         env.peer_context = None;
+        // Piggybacked sealed messages belong after the last authentication
+        // message (§4.5, `PeerEnvelope.piggyback_sealed`) or with `Sealed`.
+        // On anything else they are dropped, so e.g. a Hangup, which is
+        // exempt from the pre-auth budget and forwarded in every phase,
+        // cannot carry a payload past it.
+        if !matches!(
+            body,
+            peer_envelope::Body::OpaqueKe1(_)
+                | peer_envelope::Body::OpaqueKe2(_)
+                | peer_envelope::Body::OpaqueKe3(_)
+                | peer_envelope::Body::Spake2Msg(_)
+                | peer_envelope::Body::Spake2Confirm(_)
+                | peer_envelope::Body::DeviceAuth1(_)
+                | peer_envelope::Body::DeviceAuth2(_)
+                | peer_envelope::Body::DeviceAuth3(_)
+                | peer_envelope::Body::Sealed(_)
+        ) {
+            env.piggyback_sealed.clear();
+        }
 
         if let peer_envelope::Body::ConnectRequest(raw) = body {
             let request = ConnectRequest::decode(raw.as_slice())
@@ -1499,5 +1518,64 @@ mod tests {
         let v6 = |s: &str| s.parse::<IpAddr>().expect("ip");
         assert!(h.check_connect_source(v6("2001:db8::1"), now).is_ok());
         assert!(h.check_connect_source(v6("2001:db8::2"), now).is_err());
+    }
+
+    fn with_piggyback(mut e: PeerEnvelope) -> PeerEnvelope {
+        e.piggyback_sealed = vec![
+            Sealed {
+                seq: 1,
+                ciphertext: vec![5; 60 * 1024],
+            };
+            1
+        ];
+        e
+    }
+
+    #[test]
+    fn piggyback_is_stripped_outside_auth_and_sealed() {
+        let h = hub();
+        let now = Instant::now();
+        let mut c = online(&h, C, 1);
+        let mut a = online(&h, A, 2);
+        // Pending: a Hangup cannot smuggle a payload to the agent.
+        h.route(C, ip(), with_piggyback(request(1, A)), false, now)
+            .expect("routed");
+        assert!(peer(&mut a).piggyback_sealed.is_empty());
+        h.route(C, ip(), with_piggyback(env(1, A, hangup())), false, now)
+            .expect("hangup");
+        assert!(peer(&mut a).piggyback_sealed.is_empty());
+
+        // Accepted, budget used up: same for a Hangup.
+        h.route(C, ip(), request(2, A), false, now).expect("routed");
+        peer(&mut a);
+        h.route(A, ip(), with_piggyback(env(2, C, accept())), false, now)
+            .expect("accept");
+        assert!(peer(&mut c).piggyback_sealed.is_empty());
+        while h
+            .route(C, ip(), env(2, A, big_sealed()), false, now)
+            .is_ok()
+        {}
+        while a.try_recv().is_ok() {}
+        h.route(C, ip(), with_piggyback(env(2, A, hangup())), false, now)
+            .expect("hangup");
+        let got = peer(&mut a);
+        assert!(matches!(got.body, Some(peer_envelope::Body::Hangup(_))));
+        assert!(got.piggyback_sealed.is_empty());
+    }
+
+    #[test]
+    fn piggyback_on_auth_message_counts_against_the_budget() {
+        let h = hub();
+        let now = Instant::now();
+        let (_c, mut a) = accepted(&h, now);
+        let ke3 = |sid| env(sid, A, peer_envelope::Body::OpaqueKe3(vec![1; 64]));
+        // Kept, and counted: 60 KiB fits once, not twice.
+        h.route(C, ip(), with_piggyback(ke3(1)), false, now)
+            .expect("first");
+        assert_eq!(peer(&mut a).piggyback_sealed.len(), 1);
+        let err = h
+            .route(C, ip(), with_piggyback(ke3(1)), false, now)
+            .expect_err("over budget");
+        assert_eq!(err.code, ErrorCode::RateLimited);
     }
 }
