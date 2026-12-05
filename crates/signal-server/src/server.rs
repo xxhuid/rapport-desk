@@ -3,7 +3,8 @@
 //! TLS is terminated by the reverse proxy in front (Caddy). The client IP is
 //! the TCP peer, or the `X-Forwarded-For` entry added by a configured trusted
 //! proxy; a header from anyone else is ignored so it cannot be used to dodge
-//! per-IP limits.
+//! per-IP limits. Per-IP limits count IPv4 addresses and IPv6 /64s
+//! ([`crate::net::limit_key`]).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use tokio::net::TcpListener;
 use crate::config::Config;
 use crate::conn::{self, unix_now_s};
 use crate::hub::Hub;
+use crate::net::{IpNet, canonical};
 use crate::store::{Store, run_blocking};
 
 /// WebSocket subprotocol (§3.1).
@@ -33,22 +35,28 @@ pub fn router(hub: Arc<Hub>) -> Router {
 }
 
 /// The client address: walk `X-Forwarded-For` from the right while the hop
-/// is a trusted proxy.
-pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr]) -> IpAddr {
-    if !trusted.contains(&peer) {
-        return peer;
+/// is a trusted proxy. An entry that does not parse ends the walk at the
+/// last trusted hop, so a mangled entry never lets a client-written one
+/// further left be used.
+pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> IpAddr {
+    let is_trusted = |ip: IpAddr| trusted.iter().any(|n| n.contains(ip));
+    let mut ip = canonical(peer);
+    if !is_trusted(ip) {
+        return ip;
     }
-    let hops: Vec<IpAddr> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .filter_map(|s| s.trim().parse().ok())
-        .collect();
-    let mut ip = peer;
+    let mut hops: Vec<&str> = Vec::new();
+    for value in headers.get_all("x-forwarded-for") {
+        let Ok(v) = value.to_str() else {
+            return ip;
+        };
+        hops.extend(v.split(','));
+    }
     for hop in hops.into_iter().rev() {
-        ip = hop;
-        if !trusted.contains(&hop) {
+        let Ok(hop) = hop.trim().parse::<IpAddr>() else {
+            break;
+        };
+        ip = canonical(hop);
+        if !is_trusted(ip) {
             break;
         }
     }
@@ -66,9 +74,12 @@ async fn upgrade(
     if ws.selected_protocol().is_none() {
         return (StatusCode::BAD_REQUEST, "subprotocol rapport.v1 required").into_response();
     }
-    let Some(guard) = hub.admit(ip) else {
-        tracing::info!(ip = %ip, "too many connections from this IP");
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    let guard = match hub.admit(ip, Instant::now()) {
+        Ok(guard) => guard,
+        Err(why) => {
+            tracing::info!(ip = %ip, reason = why, "connection refused");
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
     };
     ws.max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
@@ -125,6 +136,10 @@ mod tests {
         s.parse().expect("ip")
     }
 
+    fn nets(list: &[&str]) -> Vec<IpNet> {
+        list.iter().map(|s| s.parse().expect("net")).collect()
+    }
+
     #[test]
     fn forwarded_header_is_trusted_only_from_proxies() {
         let mut h = HeaderMap::new();
@@ -133,14 +148,35 @@ mod tests {
             HeaderValue::from_static("1.1.1.1, 2.2.2.2"),
         );
         let proxy = ip("127.0.0.1");
+        let one = nets(&["127.0.0.1"]);
         // Untrusted peer: header ignored.
-        assert_eq!(client_ip(ip("9.9.9.9"), &h, &[proxy]), ip("9.9.9.9"));
+        assert_eq!(client_ip(ip("9.9.9.9"), &h, &one), ip("9.9.9.9"));
         // Trusted proxy: rightmost hop it saw. "1.1.1.1" may be forged by
         // the client, so it is not used.
-        assert_eq!(client_ip(proxy, &h, &[proxy]), ip("2.2.2.2"));
+        assert_eq!(client_ip(proxy, &h, &one), ip("2.2.2.2"));
         // Chained trusted proxies are skipped.
-        assert_eq!(client_ip(proxy, &h, &[proxy, ip("2.2.2.2")]), ip("1.1.1.1"));
+        assert_eq!(
+            client_ip(proxy, &h, &nets(&["127.0.0.1", "2.2.2.0/24"])),
+            ip("1.1.1.1")
+        );
         // No header from a proxy: the proxy itself.
-        assert_eq!(client_ip(proxy, &HeaderMap::new(), &[proxy]), proxy);
+        assert_eq!(client_ip(proxy, &HeaderMap::new(), &one), proxy);
+        // A dual-stack listener sees the proxy as ::ffff:127.0.0.1.
+        assert_eq!(client_ip(ip("::ffff:127.0.0.1"), &h, &one), ip("2.2.2.2"));
+        // ... and reports untrusted IPv4 peers in canonical form.
+        assert_eq!(client_ip(ip("::ffff:9.9.9.9"), &h, &one), ip("9.9.9.9"));
+    }
+
+    #[test]
+    fn unparsable_forwarded_entry_stops_the_walk() {
+        let mut h = HeaderMap::new();
+        // The proxy's own entry is mangled (here: has a port); the forged
+        // entry to its left must not be used.
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("6.6.6.6, 2.2.2.2:443"),
+        );
+        let proxy = ip("127.0.0.1");
+        assert_eq!(client_ip(proxy, &h, &nets(&["127.0.0.1"])), proxy);
     }
 }

@@ -50,8 +50,9 @@ pub trait Store: Send + Sync + 'static {
     /// Records that `a` and `b` had an accepted connection at `now_s`.
     fn record_accept(&self, a: &str, b: &str, now_s: u64) -> StoreResult<()>;
 
-    /// Whether `a` and `b` had an accepted connection at or after `since_s`.
-    fn accepted_since(&self, a: &str, b: &str, since_s: u64) -> StoreResult<bool>;
+    /// When `a` and `b` last completed an authenticated session, if ever
+    /// (and not yet pruned).
+    fn last_accept(&self, a: &str, b: &str) -> StoreResult<Option<u64>>;
 
     /// Deletes accept records older than `before_s`.
     fn prune_accepts(&self, before_s: u64) -> StoreResult<()>;
@@ -179,19 +180,17 @@ impl Store for SqliteStore {
         Ok(())
     }
 
-    fn accepted_since(&self, a: &str, b: &str, since_s: u64) -> StoreResult<bool> {
+    fn last_accept(&self, a: &str, b: &str) -> StoreResult<Option<u64>> {
         let (a, b) = ordered(a, b);
-        let since = i64::try_from(since_s).unwrap_or(i64::MAX);
         let found: Option<i64> = self
             .lock()
             .query_row(
-                "SELECT 1 FROM accepted_pairs
-                 WHERE device_a = ?1 AND device_b = ?2 AND accepted_at >= ?3",
-                params![a, b, since],
+                "SELECT accepted_at FROM accepted_pairs WHERE device_a = ?1 AND device_b = ?2",
+                params![a, b],
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(found.is_some())
+        Ok(found.map(|t| u64::try_from(t).unwrap_or(0)))
     }
 
     fn prune_accepts(&self, before_s: u64) -> StoreResult<()> {
@@ -254,12 +253,11 @@ mod tests {
     fn accepted_pairs_are_symmetric_and_expire() -> StoreResult<()> {
         let s = SqliteStore::in_memory()?;
         s.record_accept("b", "a", 100)?;
-        assert!(s.accepted_since("a", "b", 50)?);
-        assert!(s.accepted_since("b", "a", 100)?);
-        assert!(!s.accepted_since("a", "b", 101)?);
-        assert!(!s.accepted_since("a", "c", 0)?);
+        assert_eq!(s.last_accept("a", "b")?, Some(100));
+        assert_eq!(s.last_accept("b", "a")?, Some(100));
+        assert_eq!(s.last_accept("a", "c")?, None);
         s.prune_accepts(101)?;
-        assert!(!s.accepted_since("a", "b", 0)?);
+        assert_eq!(s.last_accept("a", "b")?, None);
         Ok(())
     }
 

@@ -4,7 +4,8 @@
 # Plain HTTP on loopback; Caddy in front terminates TLS on 443 and forwards
 # wss://<domain>/v1/ws here.
 listen = "127.0.0.1:8080"
-# Only these peers may set X-Forwarded-For (the reverse proxy).
+# Only these peers may set X-Forwarded-For (the reverse proxy). Addresses
+# or CIDR ranges, e.g. "172.16.0.0/12" for a Docker network.
 trusted_proxies = ["127.0.0.1"]
 database = "/var/lib/rapport/signal.db"
 server_id = "sig-1"
@@ -30,6 +31,7 @@ handshake_timeout_s = 10
 heartbeat_interval_s = 30
 session_ttl_s = 90
 max_connections_per_ip = 20
+new_connections_per_ip_per_min = 60
 messages_per_s = 20
 message_burst = 50
 registrations_per_ip_per_hour = 5
@@ -37,4 +39,6 @@ connect_requests_per_ip_per_min = 30
 connect_requests_per_target_per_min = 20
 max_watches = 20
 max_sessions_per_device = 16
+max_pending_per_target = 8
+max_pending_per_pair = 2
 turn_ttl_s = 600

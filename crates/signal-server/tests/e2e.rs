@@ -8,9 +8,9 @@ use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use rapport_crypto::identity::{IdentityKey, sign_login, sign_register};
 use rapport_protocol::v1::{
-    ClientHello, ConnectAccept, ConnectRequest, ErrorCode, Heartbeat, Login, PeerEnvelope,
-    Register, Sealed, SignalMessage, TurnRefresh, VersionInfo, WatchPresence, peer_envelope,
-    signal_message::Body,
+    ClientHello, ConnectAccept, ConnectRequest, Error as ErrorMsg, ErrorCode, Heartbeat, Login,
+    PeerEnvelope, Register, Sealed, SessionEstablished, SignalMessage, TurnRefresh, VersionInfo,
+    WatchPresence, peer_envelope, signal_message::Body,
 };
 use rapport_signal_server::config::{Config, FileConfig, Limits, TurnSecret};
 use rapport_signal_server::server::{self, SUBPROTOCOL};
@@ -354,6 +354,29 @@ async fn presence_watch_needs_a_recent_accepted_session() {
         Some(Body::TurnCredentials(_))
     ));
 
+    // An accept alone (before any password check) does not allow watching.
+    send(&mut c.ws, watch(&a.id)).await;
+    expect_error(&mut c.ws, ErrorCode::NotAllowed).await;
+
+    // A reports a completed authentication; S consumes it.
+    send(
+        &mut a.ws,
+        envelope(
+            1,
+            &c.id,
+            peer_envelope::Body::SessionEstablished(SessionEstablished {}),
+        ),
+    )
+    .await;
+    // Once A's heartbeat is answered, its previous message was handled.
+    send(&mut a.ws, Body::Heartbeat(Heartbeat {})).await;
+    loop {
+        match recv(&mut a.ws).await {
+            Some(Body::HeartbeatAck(_)) => break,
+            Some(Body::TurnCredentials(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
     send(&mut c.ws, watch(&a.id)).await;
     let Some(Body::Presence(p)) = recv(&mut c.ws).await else {
         panic!("expected Presence");
@@ -419,10 +442,19 @@ async fn unknown_id_and_wrong_key_look_the_same() {
     let other = IdentityKey::generate().expect("key");
     // Valid signature by another key for d's ID.
     let mut ws = login(addr, &other, &d.id).await;
-    expect_error(&mut ws, ErrorCode::DeviceUnknown).await;
+    let wrong_key = recv(&mut ws).await;
     // A well-formed ID nobody registered.
     let mut ws = login(addr, &other, "34567890123").await;
-    expect_error(&mut ws, ErrorCode::DeviceUnknown).await;
+    let unknown = recv(&mut ws).await;
+    // The whole message is identical, debug text included.
+    assert_eq!(wrong_key, unknown);
+    assert_eq!(
+        unknown,
+        Some(Body::Error(ErrorMsg {
+            code: ErrorCode::DeviceUnknown.into(),
+            ..Default::default()
+        }))
+    );
 }
 
 #[tokio::test]
@@ -590,4 +622,54 @@ async fn idle_connection_is_closed_and_goes_offline() {
     expect_closed(&mut a.ws).await;
     send(&mut c.ws, envelope(1, &a.id, connect_request(&a.id))).await;
     expect_error(&mut c.ws, ErrorCode::PeerOffline).await;
+}
+
+#[tokio::test]
+async fn a_device_that_stops_reading_is_disconnected() {
+    let addr = start(|l| {
+        l.messages_per_s = 10_000;
+        l.message_burst = 10_000;
+    })
+    .await;
+    let mut x = register(addr).await;
+    let mut y = register(addr).await;
+    send(&mut x.ws, envelope(1, &y.id, connect_request(&y.id))).await;
+    // Y answers, then never reads again.
+    peer(&mut y.ws).await;
+    send(&mut y.ws, envelope(1, &x.id, accept())).await;
+    peer(&mut x.ws).await;
+    let filler = envelope(
+        1,
+        &y.id,
+        peer_envelope::Body::Sealed(Sealed {
+            seq: 0,
+            ciphertext: vec![0xab; 60 * 1024],
+        }),
+    );
+    let started = tokio::time::Instant::now();
+    let mut sent = 0u32;
+    loop {
+        send(&mut x.ws, filler.clone()).await;
+        sent += 1;
+        // Poll X's inbox without blocking.
+        if let Ok(Some(Ok(Message::Binary(b)))) =
+            tokio::time::timeout(Duration::from_millis(1), x.ws.next()).await
+        {
+            match SignalMessage::decode(b).expect("valid").body {
+                Some(Body::Error(e)) if e.code() == ErrorCode::PeerOffline => break,
+                Some(Body::TurnCredentials(_)) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "Y was never dropped ({sent} frames sent)"
+        );
+    }
+    // Y's connection was closed by the server: draining it ends.
+    let drained = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(_)) = y.ws.next().await {}
+    })
+    .await;
+    assert!(drained.is_ok(), "Y's connection is still open");
 }

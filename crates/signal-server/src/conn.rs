@@ -14,19 +14,25 @@ use prost::Message as _;
 use rapport_crypto::identity::{self, PublicKey, Signature};
 use rapport_protocol::v1::{
     ClientHello, Error as ErrorMsg, ErrorCode, HeartbeatAck, LoggedIn, Login, Register, Registered,
-    ServerHello, SignalMessage, signal_message::Body,
+    ServerHello, SignalMessage, peer_envelope, signal_message::Body,
 };
 use rapport_protocol::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
-use tokio::sync::mpsc;
-use tokio::time::{sleep_until, timeout_at};
+use tokio::time::{sleep_until, timeout, timeout_at};
 
 use crate::config::Version;
-use crate::hub::{Hub, Outbound, Outbox, Reject, canonical_device_id};
+use crate::hub::{Hub, Inbox, Outbound, Outbox, Reject, canonical_device_id};
 use crate::ids;
 use crate::limits::TokenBucket;
-use crate::store::{StoreError, run_blocking};
+use crate::net::limit_key;
+use crate::store::{Store, StoreError, run_blocking};
 
 const NONCE_LEN: usize = 32;
+/// A frame the client has not taken within this time ends the connection,
+/// so a client that stops reading cannot pin memory (`docs/security.md` §6.1).
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a completed session lets the pair watch each other's presence
+/// and skip the per-target limits (§4.4).
+const KNOWN_PAIR_WINDOW_S: u64 = 24 * 3600;
 
 pub fn unix_now_s() -> u64 {
     SystemTime::now()
@@ -45,12 +51,20 @@ enum End {
     Silent(&'static str),
 }
 
+/// The `Error` sent to the client. The English `debug` text goes out only
+/// for mistakes in the client's own input; for everything else it could tell
+/// cases apart that the code deliberately merges (e.g. unknown ID vs. key
+/// mismatch at login), so it stays in the server log.
 fn error_message(r: &Reject) -> SignalMessage {
+    let debug = match r.code {
+        ErrorCode::MalformedMessage | ErrorCode::UnexpectedMessage => r.debug,
+        _ => "",
+    };
     SignalMessage {
         body: Some(Body::Error(ErrorMsg {
             code: r.code.into(),
             args: Default::default(),
-            debug: r.debug.into(),
+            debug: debug.into(),
             retry_after_s: r.retry_after_s,
             session_id: r.session_id.clone(),
         })),
@@ -88,16 +102,18 @@ struct Conn {
     ip: IpAddr,
     conn_id: u64,
     out: Outbox,
-    rx: mpsc::Receiver<Outbound>,
-    kill: Arc<tokio::sync::Notify>,
+    inbox: Inbox,
     rate: TokenBucket,
     last_seen: Instant,
-    watching: Vec<String>,
+    /// Watched targets and when each permission lapses.
+    watching: Vec<(String, Instant)>,
+    /// Set once a send failed; no further sends are attempted.
+    broken: Option<&'static str>,
 }
 
 /// Serves one upgraded WebSocket until it closes.
 pub async fn serve(hub: Arc<Hub>, socket: WebSocket, ip: IpAddr) {
-    let (out, rx, kill) = Outbox::new();
+    let (out, inbox) = Outbox::new();
     let limits = &hub.config.limits;
     let now = Instant::now();
     let rate = TokenBucket::new(
@@ -113,17 +129,17 @@ pub async fn serve(hub: Arc<Hub>, socket: WebSocket, ip: IpAddr) {
         ip,
         conn_id,
         out,
-        rx,
-        kill,
+        inbox,
         rate,
         last_seen: now,
         watching: Vec::new(),
+        broken: None,
     };
     let mut device = None;
     let end = conn.run(&mut device).await;
     if let Some(id) = &device {
-        conn.hub.go_offline(id, conn_id);
-        for target in std::mem::take(&mut conn.watching) {
+        conn.hub.go_offline(id, conn_id, Instant::now());
+        for (target, _) in std::mem::take(&mut conn.watching) {
             conn.hub.unwatch(conn_id, &target);
         }
     }
@@ -165,7 +181,7 @@ impl Conn {
             })),
         };
         if self.send(&hello).await.is_err() {
-            return End::Gone;
+            return self.failed();
         }
 
         // Handshake: ClientHello, then Register or Login, within the limit.
@@ -182,7 +198,8 @@ impl Conn {
                     .await;
             }
         };
-        self.hub.go_online(&id, self.conn_id, self.out.clone());
+        self.hub
+            .go_online(&id, self.conn_id, self.out.clone(), Instant::now());
         *device = Some(id.clone());
         self.online(&id).await
     }
@@ -191,14 +208,15 @@ impl Conn {
     /// upgrade config), rate and decoding. `Ok(None)` means: ignore.
     async fn read(&mut self) -> Result<Option<SignalMessage>, End> {
         loop {
+            let kill = Arc::clone(&self.inbox.kill);
             let frame = tokio::select! {
                 f = self.socket.next() => f,
-                () = self.kill.notified() => return Err(End::Silent("outbox full")),
-                item = self.rx.recv() => {
+                () = kill.notified() => return Err(End::Silent("outbox full")),
+                item = self.inbox.recv() => {
                     match item {
                         Some(Outbound::Message(m)) => {
                             if self.send(&m).await.is_err() {
-                                return Err(End::Gone);
+                                return Err(self.failed());
                             }
                             continue;
                         }
@@ -209,19 +227,28 @@ impl Conn {
                     }
                 }
             };
-            let Some(Ok(frame)) = frame else {
-                return Err(End::Gone);
+            let frame = match frame {
+                Some(Ok(frame)) => frame,
+                // Oversize frames (over 64 KiB) and WebSocket protocol
+                // violations end up here, as do resets.
+                Some(Err(e)) => {
+                    tracing::info!(ip = %self.ip, error = %e, "read failed");
+                    return Err(End::Silent("read error"));
+                }
+                None => return Err(End::Gone),
             };
-            let now = Instant::now();
-            self.last_seen = now;
             let data = match frame {
                 Message::Binary(data) => data,
                 Message::Text(_) => {
                     return Err(self.close_silently("text frame").await);
                 }
+                // Ping/Pong do not count as activity: liveness is the
+                // `Heartbeat` message (§4.3).
                 Message::Ping(_) | Message::Pong(_) => continue,
                 Message::Close(_) => return Err(End::Gone),
             };
+            let now = Instant::now();
+            self.last_seen = now;
             if self.rate.try_take(now).is_err() {
                 return Err(self
                     .close_with(&Reject::fatal(ErrorCode::RateLimited, "message rate"))
@@ -294,7 +321,7 @@ impl Conn {
     async fn register(&mut self, msg: Register, nonce: &[u8]) -> Result<String, Reject> {
         self.hub
             .register_limit
-            .check(&self.ip, Instant::now())
+            .check(&limit_key(self.ip), Instant::now())
             .map_err(|s| {
                 let mut r = Reject::fatal(ErrorCode::RateLimited, "registration rate");
                 r.retry_after_s = s;
@@ -414,7 +441,7 @@ impl Conn {
                     return self.close_with(&r).await;
                 }
                 if self.send(&error_message(&r)).await.is_err() {
-                    return End::Gone;
+                    return self.failed();
                 }
             }
         }
@@ -432,25 +459,35 @@ impl Conn {
                 .map_err(|()| Reject::fatal(ErrorCode::Internal, "send")),
             Body::WatchPresence(w) => self.watch(me, &w.device_id).await,
             Body::UnwatchPresence(w) => {
-                if let Some(pos) = self.watching.iter().position(|t| *t == w.device_id) {
-                    let target = self.watching.swap_remove(pos);
+                if let Some(pos) = self.watching.iter().position(|(t, _)| *t == w.device_id) {
+                    let (target, _) = self.watching.swap_remove(pos);
                     self.hub.unwatch(self.conn_id, &target);
                 }
                 Ok(())
             }
             Body::Peer(env) => {
                 let session = hex(&env.session_id);
-                let routed = self.hub.route(me, self.ip, env, Instant::now())?;
+                let known = match (&env.body, canonical_device_id(&env.to_device_id)) {
+                    (Some(peer_envelope::Body::ConnectRequest(_)), Some(to)) => {
+                        known_until(Arc::clone(&self.hub.store), me.to_owned(), to)
+                            .await
+                            .is_some()
+                    }
+                    _ => false,
+                };
+                let routed = self.hub.route(me, self.ip, env, known, Instant::now())?;
                 if let Some((controller, agent, sid)) = routed.accepted {
-                    let (c, a) = (controller.clone(), agent.clone());
+                    self.hub.issue_turn(&controller, &agent, &sid, unix_now_s());
+                    tracing::info!(device = me, session = %session, "session accepted");
+                }
+                if let Some((c, a)) = routed.established {
                     let now_s = unix_now_s();
                     if let Err(e) =
                         run_blocking(&self.hub.store, move |s| s.record_accept(&c, &a, now_s)).await
                     {
                         tracing::error!(error = %e, "record_accept failed");
                     }
-                    self.hub.issue_turn(&controller, &agent, &sid, now_s);
-                    tracing::info!(device = me, session = %session, "session accepted");
+                    tracing::info!(device = me, session = %session, "session established");
                 }
                 Ok(())
             }
@@ -469,10 +506,14 @@ impl Conn {
         }
     }
 
+    /// `WatchPresence` (§4.4): only for a device `me` completed a session
+    /// with in the last 24 hours, and only until that window closes.
     async fn watch(&mut self, me: &str, target: &str) -> Result<(), Reject> {
         let not_allowed = || Reject::new(ErrorCode::NotAllowed, "watch not allowed");
         let target = canonical_device_id(target).ok_or_else(not_allowed)?;
-        if self.watching.contains(&target) {
+        let now = Instant::now();
+        self.watching.retain(|(_, until)| *until > now);
+        if self.watching.iter().any(|(t, _)| *t == target) {
             return self
                 .send_presence(&target, self.hub.is_online(&target))
                 .await;
@@ -480,19 +521,11 @@ impl Conn {
         if self.watching.len() >= self.hub.config.limits.max_watches {
             return Err(Reject::new(ErrorCode::RateLimited, "too many watches"));
         }
-        let (a, b) = (me.to_owned(), target.clone());
-        let since = unix_now_s().saturating_sub(24 * 3600);
-        let allowed = run_blocking(&self.hub.store, move |s| s.accepted_since(&a, &b, since))
+        let until = known_until(Arc::clone(&self.hub.store), me.to_owned(), target.clone())
             .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "accepted_since failed");
-                Reject::new(ErrorCode::Internal, "storage")
-            })?;
-        if !allowed {
-            return Err(not_allowed());
-        }
-        let online = self.hub.watch(self.conn_id, &self.out, &target);
-        self.watching.push(target.clone());
+            .ok_or_else(not_allowed)?;
+        let online = self.hub.watch(self.conn_id, &self.out, &target, until);
+        self.watching.push((target.clone(), until));
         self.send_presence(&target, online).await
     }
 
@@ -507,33 +540,74 @@ impl Conn {
         .map_err(|()| Reject::fatal(ErrorCode::Internal, "send"))
     }
 
-    async fn send(&mut self, msg: &SignalMessage) -> Result<(), ()> {
-        self.socket
-            .send(Message::Binary(msg.encode_to_vec().into()))
-            .await
-            .map_err(|_| ())
+    /// Sends one frame. Fails if the socket errors, the client does not
+    /// take the frame within [`SEND_TIMEOUT`], or the connection's outbox
+    /// overflowed meanwhile; after a failure nothing more is sent.
+    async fn send_frame(&mut self, frame: Message) -> Result<(), ()> {
+        if self.broken.is_some() {
+            return Err(());
+        }
+        let kill = Arc::clone(&self.inbox.kill);
+        let result = tokio::select! {
+            r = timeout(SEND_TIMEOUT, self.socket.send(frame)) => match r {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) => Err("send failed"),
+                Err(_) => Err("send timeout"),
+            },
+            () = kill.notified() => Err("outbox full"),
+        };
+        result.map_err(|why| self.broken = Some(why))
     }
 
-    async fn close_with(&mut self, r: &Reject) -> End {
-        let _ = self.send(&error_message(r)).await;
+    async fn send(&mut self, msg: &SignalMessage) -> Result<(), ()> {
+        self.send_frame(Message::Binary(msg.encode_to_vec().into()))
+            .await
+    }
+
+    /// How the connection ended after a failed send.
+    fn failed(&self) -> End {
+        match self.broken {
+            Some("send failed") | None => End::Gone,
+            Some(why) => End::Silent(why),
+        }
+    }
+
+    async fn close_frame(&mut self) {
         let _ = self
-            .socket
-            .send(Message::Close(Some(CloseFrame {
+            .send_frame(Message::Close(Some(CloseFrame {
                 code: close_code::POLICY,
                 reason: "".into(),
             })))
             .await;
+    }
+
+    async fn close_with(&mut self, r: &Reject) -> End {
+        if self.broken.is_some() {
+            return self.failed();
+        }
+        let _ = self.send(&error_message(r)).await;
+        self.close_frame().await;
         End::Error(r.code, r.debug)
     }
 
     async fn close_silently(&mut self, why: &'static str) -> End {
-        let _ = self
-            .socket
-            .send(Message::Close(Some(CloseFrame {
-                code: close_code::POLICY,
-                reason: "".into(),
-            })))
-            .await;
+        self.close_frame().await;
         End::Silent(why)
     }
+}
+
+/// If `a` and `b` completed a session in the last 24 hours, when that
+/// window closes. Storage errors count as "no".
+async fn known_until(store: Arc<dyn Store>, a: String, b: String) -> Option<Instant> {
+    let last = match run_blocking(&store, move |s| s.last_accept(&a, &b)).await {
+        Ok(last) => last?,
+        Err(e) => {
+            tracing::error!(error = %e, "last_accept failed");
+            return None;
+        }
+    };
+    let left = last
+        .saturating_add(KNOWN_PAIR_WINDOW_S)
+        .saturating_sub(unix_now_s());
+    (left > 0).then(|| Instant::now() + Duration::from_secs(left))
 }

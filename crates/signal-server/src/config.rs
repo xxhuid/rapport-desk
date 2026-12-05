@@ -2,12 +2,14 @@
 //! separate files and never logged (`docs/milestones.md` 2.3, decision 7).
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
 use zeroize::Zeroizing;
+
+use crate::net::IpNet;
 
 /// Raw configuration as written in the TOML file.
 #[derive(Debug, Clone, Deserialize)]
@@ -17,10 +19,11 @@ pub struct FileConfig {
     /// so this should be a loopback or private address.
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
-    /// Reverse proxies whose `X-Forwarded-For` header is trusted. Requests
+    /// Reverse proxies whose `X-Forwarded-For` header is trusted, as
+    /// addresses or CIDR ranges (`"127.0.0.1"`, `"172.16.0.0/12"`). Requests
     /// from any other address use the TCP peer address as the client IP.
     #[serde(default)]
-    pub trusted_proxies: Vec<IpAddr>,
+    pub trusted_proxies: Vec<IpNet>,
     /// SQLite database file.
     pub database: PathBuf,
     /// Identifier sent in `ServerHello` (e.g. the host name).
@@ -62,6 +65,7 @@ pub struct Limits {
     pub heartbeat_interval_s: u32,
     pub session_ttl_s: u32,
     pub max_connections_per_ip: u32,
+    pub new_connections_per_ip_per_min: u32,
     pub messages_per_s: u32,
     pub message_burst: u32,
     pub registrations_per_ip_per_hour: u32,
@@ -69,6 +73,10 @@ pub struct Limits {
     pub connect_requests_per_target_per_min: u32,
     pub max_watches: usize,
     pub max_sessions_per_device: usize,
+    /// Of those, at most this many not yet answered by the agent.
+    pub max_pending_per_target: usize,
+    /// Unanswered sessions one controller may hold towards one target.
+    pub max_pending_per_pair: usize,
     pub turn_ttl_s: u64,
 }
 
@@ -79,6 +87,7 @@ impl Default for Limits {
             heartbeat_interval_s: 30,
             session_ttl_s: 90,
             max_connections_per_ip: 20,
+            new_connections_per_ip_per_min: 60,
             messages_per_s: 20,
             message_burst: 50,
             registrations_per_ip_per_hour: 5,
@@ -86,6 +95,8 @@ impl Default for Limits {
             connect_requests_per_target_per_min: 20,
             max_watches: 20,
             max_sessions_per_device: 16,
+            max_pending_per_target: 8,
+            max_pending_per_pair: 2,
             turn_ttl_s: 600,
         }
     }
@@ -98,6 +109,76 @@ impl Limits {
 
     pub fn session_ttl(&self) -> Duration {
         Duration::from_secs(u64::from(self.session_ttl_s))
+    }
+
+    /// Rejects values that would leave the server unusable or unprotected.
+    fn validate(&self) -> Result<(), ConfigError> {
+        let positive = [
+            ("handshake_timeout_s", self.handshake_timeout_s),
+            ("heartbeat_interval_s", u64::from(self.heartbeat_interval_s)),
+            (
+                "max_connections_per_ip",
+                u64::from(self.max_connections_per_ip),
+            ),
+            (
+                "new_connections_per_ip_per_min",
+                u64::from(self.new_connections_per_ip_per_min),
+            ),
+            ("messages_per_s", u64::from(self.messages_per_s)),
+            (
+                "registrations_per_ip_per_hour",
+                u64::from(self.registrations_per_ip_per_hour),
+            ),
+            (
+                "connect_requests_per_ip_per_min",
+                u64::from(self.connect_requests_per_ip_per_min),
+            ),
+            (
+                "connect_requests_per_target_per_min",
+                u64::from(self.connect_requests_per_target_per_min),
+            ),
+            ("max_pending_per_pair", self.max_pending_per_pair as u64),
+            ("turn_ttl_s", self.turn_ttl_s),
+        ];
+        for (name, v) in positive {
+            if v == 0 {
+                return Err(ConfigError::BadLimit(name, "must be at least 1"));
+            }
+        }
+        if self.handshake_timeout_s > 300 {
+            return Err(ConfigError::BadLimit("handshake_timeout_s", "at most 300"));
+        }
+        if self.message_burst < self.messages_per_s {
+            return Err(ConfigError::BadLimit(
+                "message_burst",
+                "must be at least messages_per_s",
+            ));
+        }
+        // Two missed heartbeats must still fit in the TTL (§4.3).
+        if u64::from(self.session_ttl_s) < 2 * u64::from(self.heartbeat_interval_s) {
+            return Err(ConfigError::BadLimit(
+                "session_ttl_s",
+                "must be at least twice heartbeat_interval_s",
+            ));
+        }
+        if self.max_pending_per_target == 0
+            || self.max_pending_per_target > self.max_sessions_per_device
+        {
+            return Err(ConfigError::BadLimit(
+                "max_pending_per_target",
+                "must be between 1 and max_sessions_per_device",
+            ));
+        }
+        if self.max_pending_per_pair > self.max_pending_per_target {
+            return Err(ConfigError::BadLimit(
+                "max_pending_per_pair",
+                "must not exceed max_pending_per_target",
+            ));
+        }
+        if !(60..=86_400).contains(&self.turn_ttl_s) {
+            return Err(ConfigError::BadLimit("turn_ttl_s", "between 60 and 86400"));
+        }
+        Ok(())
     }
 }
 
@@ -133,7 +214,7 @@ impl fmt::Debug for TurnSecret {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen: SocketAddr,
-    pub trusted_proxies: Vec<IpAddr>,
+    pub trusted_proxies: Vec<IpNet>,
     pub database: PathBuf,
     pub server_id: String,
     pub min_client_version: Version,
@@ -159,6 +240,12 @@ pub enum ConfigError {
     NoTurnSecret,
     #[error("TURN secret file {0} is empty")]
     EmptyTurnSecret(PathBuf),
+    #[error("server_id must not be empty")]
+    NoServerId,
+    #[error("TURN server {0} lists no URLs")]
+    NoTurnUrls(String),
+    #[error("limits.{0}: {1}")]
+    BadLimit(&'static str, &'static str),
 }
 
 impl Config {
@@ -174,6 +261,7 @@ impl Config {
             .secret_files
             .first()
             .ok_or(ConfigError::NoTurnSecret)?;
+        warn_if_readable_by_others(first);
         let raw = Zeroizing::new(std::fs::read(first).map_err(|source| ConfigError::Read {
             path: first.clone(),
             source,
@@ -188,6 +276,13 @@ impl Config {
 
     /// Builds a configuration from parsed values (also used by tests).
     pub fn from_file(file: FileConfig, turn_secret: TurnSecret) -> Result<Self, ConfigError> {
+        if file.server_id.trim().is_empty() {
+            return Err(ConfigError::NoServerId);
+        }
+        if let Some(s) = file.turn.servers.iter().find(|s| s.urls.is_empty()) {
+            return Err(ConfigError::NoTurnUrls(s.region.clone()));
+        }
+        file.limits.validate()?;
         Ok(Self {
             listen: file.listen,
             trusted_proxies: file.trusted_proxies,
@@ -202,6 +297,25 @@ impl Config {
         })
     }
 }
+
+/// `docs/security.md` §6.3: secret files should be `0400`/`0600`.
+#[cfg(unix)]
+fn warn_if_readable_by_others(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            tracing::warn!(
+                file = %path.display(),
+                mode = format!("{mode:o}"),
+                "TURN secret file is accessible to group or others; use 0400 or 0600"
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_readable_by_others(_path: &Path) {}
 
 /// A `major.minor.patch` version; pre-release and build suffixes are ignored
 /// for the minimum-version check.
@@ -258,6 +372,49 @@ mod tests {
         assert_eq!(cfg.limits.max_watches, 20);
         assert_eq!(cfg.turn_servers.len(), 1);
         assert!(!format!("{cfg:?}").contains("\"k\""));
+    }
+
+    fn limits(tweak: impl FnOnce(&mut Limits)) -> Result<(), ConfigError> {
+        let mut l = Limits::default();
+        tweak(&mut l);
+        l.validate()
+    }
+
+    #[test]
+    fn validates_limits() {
+        assert!(limits(|_| {}).is_ok());
+        assert!(limits(|l| l.messages_per_s = 0).is_err());
+        assert!(limits(|l| l.max_connections_per_ip = 0).is_err());
+        assert!(limits(|l| l.session_ttl_s = 45).is_err());
+        assert!(limits(|l| l.message_burst = 10).is_err());
+        assert!(limits(|l| l.max_pending_per_target = 17).is_err());
+        assert!(limits(|l| l.max_pending_per_pair = 9).is_err());
+        assert!(limits(|l| l.turn_ttl_s = 10).is_err());
+    }
+
+    #[test]
+    fn parses_proxy_ranges() {
+        let file: FileConfig = toml::from_str(
+            r#"
+            trusted_proxies = ["127.0.0.1", "172.16.0.0/12", "fd00::/8"]
+            database = "x"
+            server_id = "s"
+            [turn]
+            secret_files = ["k"]
+            "#,
+        )
+        .expect("valid");
+        assert_eq!(file.trusted_proxies.len(), 3);
+        let bad: Result<FileConfig, _> = toml::from_str(
+            r#"
+            trusted_proxies = ["10.0.0.0/40"]
+            database = "x"
+            server_id = "s"
+            [turn]
+            secret_files = ["k"]
+            "#,
+        );
+        assert!(bad.is_err());
     }
 
     #[test]
