@@ -545,7 +545,7 @@ FileCancel{ transfer_id, reason }
 | | 11 | `UPGRADE_REQUIRED` | 低于最低版本，提示升级，`args.download_url` 带下载地址 |
 | 设备 | 20 | `INVALID_SIGNATURE` | 注册/登录签名错误 |
 | | 21 | `DEVICE_UNKNOWN` | 设备 ID 不存在（本地 ID 失效，需重新注册） |
-| | 22 | `DEVICE_KEY_MISMATCH` | ID 与公钥不匹配 |
+| | 22 | `DEVICE_KEY_MISMATCH` | ID 与公钥不匹配（与 21 区分会让人用 `Login` 探测哪些 ID 存在，**信令对外统一返回 21**，22 只在内部日志使用） |
 | | 23 | `DEVICE_REVOKED` | 设备已吊销，不再自动重连 |
 | | 24 | `REPLACED_BY_NEW_LOGIN` | 同一 ID 在别处登录 |
 | | 25 | `ID_EXHAUSTED` | 分配 ID 失败 |

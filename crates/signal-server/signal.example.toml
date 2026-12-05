@@ -1,0 +1,40 @@
+# Example configuration for rapport-signal-server. Copy and adjust; do not
+# commit the real file. Run: rapport-signal-server signal.toml
+
+# Plain HTTP on loopback; Caddy in front terminates TLS on 443 and forwards
+# wss://<domain>/v1/ws here.
+listen = "127.0.0.1:8080"
+# Only these peers may set X-Forwarded-For (the reverse proxy).
+trusted_proxies = ["127.0.0.1"]
+database = "/var/lib/rapport/signal.db"
+server_id = "sig-1"
+min_client_version = "0.2.0"
+download_url = "https://example.com/rapport/download"
+
+[turn]
+# coturn static-auth-secret files (0400). The first signs new credentials;
+# during rotation coturn must accept both the new and the old secret.
+secret_files = ["/run/secrets/turn_secret"]
+
+[[turn.servers]]
+region = "usw"
+urls = [
+    "turn:turn.example.com:3478?transport=udp",
+    "turn:turn.example.com:3478?transport=tcp",
+    "turns:turn.example.com:443?transport=tcp",
+]
+
+# All optional; defaults follow docs/protocol.md §11 and docs/security.md §6.1.
+[limits]
+handshake_timeout_s = 10
+heartbeat_interval_s = 30
+session_ttl_s = 90
+max_connections_per_ip = 20
+messages_per_s = 20
+message_burst = 50
+registrations_per_ip_per_hour = 5
+connect_requests_per_ip_per_min = 30
+connect_requests_per_target_per_min = 20
+max_watches = 20
+max_sessions_per_device = 16
+turn_ttl_s = 600
