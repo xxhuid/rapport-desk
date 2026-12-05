@@ -629,7 +629,7 @@ FileCancel{ transfer_id, reason }
 | | 34 | `PEER_BUSY` | 对方已达最大并发会话数（信令） |
 | | 35 | `SESSION_UNKNOWN` | 会话不存在或已过期 |
 | | 36 | `CONNECT_TIMEOUT` | 建立阶段超时 |
-| | 37 | `IN_USE_BY_OTHER` | 对方正在被其他控制端操作（6.9 第 3 条），稍后手动重试。**待负责人确认后加入 `proto/`** |
+| | 37 | `IN_USE_BY_OTHER` | 对方正在被其他控制端操作（6.9 第 3 条），稍后手动重试 |
 | 认证 | 40 | `AUTH_FAILED` | 密码错误（不区分"密码错"和"没有设置密码"） |
 | | 41 | `AUTH_LOCKED` | 已锁定，带 `retry_after_s` |
 | | 42 | `TOTP_REQUIRED` | 需要二次验证码 |
@@ -645,7 +645,7 @@ FileCancel{ transfer_id, reason }
 | | 61 | `SESSION_TIMEOUT` | 会话心跳超时 |
 | | 62 | `ENDED_BY_PEER` | 对方主动断开 |
 | | 63 | `ENDED_BY_LOCAL_USER` | A 端用户点了断开 |
-| | 64 | `TAKEN_OVER` | 会话空闲，已被其他控制端接替（6.9 第 4 条），不自动重连。**待负责人确认后加入 `proto/`** |
+| | 64 | `TAKEN_OVER` | 会话空闲，已被其他控制端接替（6.9 第 4 条），不自动重连 |
 
 新增错误码只能追加；客户端遇到不认识的码显示本地语言的"未知错误（代码 N）"，并把 `debug` 写入日志。
 
@@ -719,6 +719,7 @@ enum ErrorCode {
   PEER_BUSY = 34;
   SESSION_UNKNOWN = 35;
   CONNECT_TIMEOUT = 36;
+  IN_USE_BY_OTHER = 37;
   AUTH_FAILED = 40;
   AUTH_LOCKED = 41;
   TOTP_REQUIRED = 42;
@@ -734,6 +735,7 @@ enum ErrorCode {
   SESSION_TIMEOUT = 61;
   ENDED_BY_PEER = 62;
   ENDED_BY_LOCAL_USER = 63;
+  TAKEN_OVER = 64;
 }
 
 message Error {
@@ -1045,6 +1047,9 @@ enum NoticeKind {
   PEER_SECURE_DESKTOP = 3;        // 对方处于登录界面 / UAC
   PEER_USER_CHANGED_PERMISSIONS = 4;
   PEER_DISPLAY_CHANGED = 5;
+  CONTROL_TAKEN_OVER = 6;
+  LOCAL_INPUT_ACTIVE = 7;
+  INPUT_HELD_BY_OTHER = 8;
 }
 message Notice { NoticeLevel level = 1; NoticeKind kind = 2; map<string, string> args = 3; }
 
@@ -1125,4 +1130,4 @@ message FileCancel { uint64 transfer_id = 1; ErrorCode reason = 2; }
 | 5 | 选路策略 `PATH_BEST_MEASURED` | 等 netprobe 数据后写 ADR |
 | 6 | 视频走 RTP 轨道还是数据通道 | 阶段 1 与"控制端解码位置"一起定 |
 | 7 | 临时密码 8 位字母数字 | 够用（配合限流），`security.md` 里给计算 |
-| 8 | 多个控制端同时连接同一台 A | 2026-12-04 负责人确认（6.9）：**被控端本机优先**，本机有人操作时远程只能看；**谁在操作输入权归谁**，持有者空闲 5 秒后才释放，正在操作的人不会被抢。阶段 2 只保留一个活动会话：现有会话操作中 → 新会话被拒（`IN_USE_BY_OTHER`）；空闲 → 被新会话接替（`TAKEN_OVER`）。早先草拟的"接管策略（允许 / 本机确认 / 拒绝）"作废。多人同时观看放到后期，届时取消"只保留一个"，不再踢人。**需新增（待确认后改 `proto/`）**：`ErrorCode.IN_USE_BY_OTHER = 37`、`ErrorCode.TAKEN_OVER = 64`；`NoticeKind.CONTROL_TAKEN_OVER`、`LOCAL_INPUT_ACTIVE`、`INPUT_HELD_BY_OTHER`（编号接在现有值之后） |
+| 8 | 多个控制端同时连接同一台 A | 2026-12-04 负责人确认（6.9）：**被控端本机优先**，本机有人操作时远程只能看；**谁在操作输入权归谁**，持有者空闲 5 秒后才释放，正在操作的人不会被抢。阶段 2 只保留一个活动会话：现有会话操作中 → 新会话被拒（`IN_USE_BY_OTHER`）；空闲 → 被新会话接替（`TAKEN_OVER`）。早先草拟的"接管策略（允许 / 本机确认 / 拒绝）"作废。多人同时观看放到后期，届时取消"只保留一个"，不再踢人。**已加入 `proto/`（2026-12-04 负责人确认）**：`ErrorCode.IN_USE_BY_OTHER = 37`、`ErrorCode.TAKEN_OVER = 64`；`NoticeKind.CONTROL_TAKEN_OVER = 6`、`LOCAL_INPUT_ACTIVE = 7`、`INPUT_HELD_BY_OTHER = 8` |
