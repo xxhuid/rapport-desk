@@ -1,0 +1,609 @@
+//! Signaling client (`docs/protocol.md` §3.1, §4; `docs/stage2-agent-design.md` §5).
+//!
+//! One task keeps the agent online: connect, `ServerHello`/`ClientHello`,
+//! register or log in, heartbeat, and reconnect with backoff. Messages for
+//! sessions come out as [`SignalEvent`]s; [`SignalHandle::send`] puts
+//! messages on the wire while online and fails fast otherwise (nothing is
+//! queued for a later connection, where it would arrive stale).
+
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt};
+use prost::Message as _;
+use rapport_crypto::IdentityKey;
+use rapport_crypto::identity::{sign_login, sign_register};
+use rapport_protocol::MAX_MESSAGE_BYTES;
+use rapport_protocol::device_id::DeviceId;
+use rapport_protocol::v1::{
+    ClientHello, ErrorCode, Heartbeat, Login, PeerEnvelope, Presence, Register, SignalMessage,
+    TurnCredentials, VersionInfo, signal_message::Body,
+};
+use thiserror::Error;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
+
+use super::backoff::{self, Backoff};
+use super::url::Endpoint;
+
+pub const SUBPROTOCOL: &str = "rapport.v1";
+/// Clock skew above this is shown to the user (`docs/protocol.md` §4.1).
+pub const CLOCK_SKEW_WARN_S: i64 = 5 * 60;
+const DEFAULT_HEARTBEAT_S: u32 = 30;
+const OUTGOING_QUEUE: usize = 256;
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Where the device ID is kept (`state.toml` in the agent).
+pub trait DeviceIdStore: Send + Sync {
+    fn device_id(&self) -> Option<String>;
+    fn set_device_id(&self, id: Option<String>) -> std::io::Result<()>;
+}
+
+#[derive(Debug, Clone)]
+pub struct Timing {
+    pub connect: Duration,
+    /// For `ServerHello` and for the answer to `Register`/`Login`.
+    pub handshake: Duration,
+    /// A connection that stayed up this long resets the backoff.
+    pub stable_after: Duration,
+    /// Retry interval after `UPGRADE_REQUIRED` / `PROTOCOL_UNSUPPORTED`.
+    pub upgrade_retry: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            handshake: Duration::from_secs(10),
+            stable_after: Duration::from_secs(60),
+            upgrade_retry: Duration::from_secs(30 * 60),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    pub endpoints: Vec<Endpoint>,
+    pub version: VersionInfo,
+    pub locale: String,
+    pub timing: Timing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    Connecting,
+    Online { device_id: String },
+    Offline(OfflineReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflineReason {
+    /// Will reconnect on its own.
+    Disconnected,
+    /// The server revoked this device; no more reconnects.
+    Revoked,
+    /// This version is too old for the server; retried rarely.
+    UpgradeRequired,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SignalEvent {
+    Envelope(PeerEnvelope),
+    TurnCredentials(TurnCredentials),
+    Presence(Presence),
+    /// An `Error` about one session (it carries a `session_id`).
+    SessionError(rapport_protocol::v1::Error),
+    /// Local clock minus server clock, when beyond [`CLOCK_SKEW_WARN_S`].
+    ClockSkew {
+        seconds: i64,
+    },
+    /// The server assigned an ID (first registration, or again after it
+    /// forgot this device).
+    DeviceIdAssigned {
+        previous: Option<String>,
+        device_id: String,
+    },
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SendError {
+    #[error("not connected to the signaling server")]
+    Offline,
+    #[error("signaling send queue is full")]
+    Full,
+}
+
+#[derive(Debug, Clone)]
+pub struct SignalHandle {
+    out: mpsc::Sender<Body>,
+    status: watch::Receiver<Status>,
+}
+
+impl SignalHandle {
+    pub fn send(&self, body: Body) -> Result<(), SendError> {
+        if !matches!(*self.status.borrow(), Status::Online { .. }) {
+            return Err(SendError::Offline);
+        }
+        self.out.try_send(body).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => SendError::Full,
+            mpsc::error::TrySendError::Closed(_) => SendError::Offline,
+        })
+    }
+
+    pub fn status(&self) -> watch::Receiver<Status> {
+        self.status.clone()
+    }
+}
+
+/// Starts the client. It runs until every [`SignalHandle`] is dropped, the
+/// event receiver is dropped, or the device is revoked.
+pub fn spawn(
+    cfg: ClientConfig,
+    key: Arc<IdentityKey>,
+    ids: Arc<dyn DeviceIdStore>,
+    events: mpsc::Sender<SignalEvent>,
+) -> (SignalHandle, tokio::task::JoinHandle<()>) {
+    let (out_tx, out_rx) = mpsc::channel(OUTGOING_QUEUE);
+    let (status_tx, status_rx) = watch::channel(Status::Connecting);
+    let client = Client {
+        cfg,
+        key,
+        ids,
+        events,
+        out: out_rx,
+        status: status_tx,
+        previous_id: None,
+    };
+    let task = tokio::spawn(client.run());
+    (
+        SignalHandle {
+            out: out_tx,
+            status: status_rx,
+        },
+        task,
+    )
+}
+
+/// How one connection attempt ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    /// Never got online.
+    Failed(String),
+    /// Was online for this long.
+    Ended {
+        online_for: Duration,
+        why: String,
+    },
+    /// Login said the device is unknown: register again.
+    Reregister,
+    Revoked,
+    UpgradeRequired,
+    /// Another connection logged in with this device key.
+    Replaced,
+    Shutdown,
+}
+
+struct Client {
+    cfg: ClientConfig,
+    key: Arc<IdentityKey>,
+    ids: Arc<dyn DeviceIdStore>,
+    events: mpsc::Sender<SignalEvent>,
+    out: mpsc::Receiver<Body>,
+    status: watch::Sender<Status>,
+    /// The ID before a forced re-registration, to report a change.
+    previous_id: Option<String>,
+}
+
+impl Client {
+    async fn run(mut self) {
+        if self.cfg.endpoints.is_empty() {
+            tracing::warn!("no signaling address configured (signal_urls in agent.toml)");
+            self.status
+                .send_replace(Status::Offline(OfflineReason::Disconnected));
+            self.wait_for_shutdown(None).await;
+            return;
+        }
+        let mut backoff = Backoff::default();
+        let mut idx = 0;
+        let mut reregistered = false;
+        loop {
+            let ep = self.cfg.endpoints[idx].clone();
+            self.status.send_replace(Status::Connecting);
+            let outcome = self.connect_once(&ep).await;
+            // Drop whatever was queued for the connection that just ended.
+            while self.out.try_recv().is_ok() {}
+            let delay = match outcome {
+                Outcome::Shutdown => return,
+                Outcome::Revoked => {
+                    tracing::error!("signaling: this device was revoked; not reconnecting");
+                    self.status
+                        .send_replace(Status::Offline(OfflineReason::Revoked));
+                    self.wait_for_shutdown(None).await;
+                    return;
+                }
+                Outcome::UpgradeRequired => {
+                    tracing::warn!("signaling: {ep} requires a newer version");
+                    self.status
+                        .send_replace(Status::Offline(OfflineReason::UpgradeRequired));
+                    Some(self.cfg.timing.upgrade_retry)
+                }
+                Outcome::Reregister => {
+                    tracing::warn!("signaling: {ep} does not know this device; registering again");
+                    self.previous_id = self.ids.device_id();
+                    if let Err(e) = self.ids.set_device_id(None) {
+                        tracing::error!("cannot clear the device ID: {e}");
+                    }
+                    // Straight away the first time; a second refusal in a
+                    // row backs off like any other failure.
+                    let again = reregistered;
+                    reregistered = true;
+                    again.then(|| backoff.next(backoff::random_u32()))
+                }
+                Outcome::Replaced => {
+                    tracing::warn!("signaling: another connection logged in with this device key");
+                    self.status
+                        .send_replace(Status::Offline(OfflineReason::Disconnected));
+                    Some(backoff::jitter(backoff::MAX, backoff::random_u32()))
+                }
+                Outcome::Failed(why) => {
+                    tracing::info!("signaling: {ep}: {why}");
+                    self.status
+                        .send_replace(Status::Offline(OfflineReason::Disconnected));
+                    idx = (idx + 1) % self.cfg.endpoints.len();
+                    // Try every address once before waiting.
+                    (idx == 0).then(|| backoff.next(backoff::random_u32()))
+                }
+                Outcome::Ended { online_for, why } => {
+                    tracing::info!(
+                        "signaling: disconnected from {ep} after {} s: {why}",
+                        online_for.as_secs()
+                    );
+                    self.status
+                        .send_replace(Status::Offline(OfflineReason::Disconnected));
+                    reregistered = false;
+                    if online_for >= self.cfg.timing.stable_after {
+                        backoff.reset();
+                    }
+                    idx = 0;
+                    Some(backoff.next(backoff::random_u32()))
+                }
+            };
+            if let Some(d) = delay
+                && !self.wait_for_shutdown(Some(d)).await
+            {
+                return;
+            }
+        }
+    }
+
+    /// Discards outgoing messages until `delay` passes (`true`) or every
+    /// handle is dropped (`false`). `None` waits for the latter only.
+    async fn wait_for_shutdown(&mut self, delay: Option<Duration>) -> bool {
+        let sleep = async {
+            match delay {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                () = &mut sleep => return true,
+                msg = self.out.recv() => if msg.is_none() { return false },
+            }
+        }
+    }
+
+    async fn emit(&self, ev: SignalEvent) -> bool {
+        self.events.send(ev).await.is_ok()
+    }
+
+    async fn connect_once(&mut self, ep: &Endpoint) -> Outcome {
+        let mut ws = match tokio::time::timeout(self.cfg.timing.connect, open(ep)).await {
+            Ok(Ok(ws)) => ws,
+            Ok(Err(e)) => return Outcome::Failed(e),
+            Err(_) => return Outcome::Failed("connect timed out".into()),
+        };
+        let handshake = self.cfg.timing.handshake;
+        let (device_id, heartbeat) =
+            match tokio::time::timeout(handshake, self.handshake(&mut ws)).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(outcome)) => return outcome,
+                Err(_) => return Outcome::Failed("handshake timed out".into()),
+            };
+        tracing::info!("signaling: online at {ep} as {device_id}");
+        self.status.send_replace(Status::Online { device_id });
+        self.online(&mut ws, heartbeat).await
+    }
+
+    /// `ServerHello` → `ClientHello` → `Register`/`Login` (§4.1, §4.2).
+    /// Returns the device ID and the heartbeat interval.
+    async fn handshake(&mut self, ws: &mut Ws) -> Result<(String, Duration), Outcome> {
+        let hello = match recv(ws).await {
+            Ok(Body::ServerHello(h)) => h,
+            Ok(Body::Error(e)) => return Err(refusal(e.code())),
+            Ok(other) => {
+                return Err(Outcome::Failed(format!(
+                    "expected ServerHello, got {}",
+                    name(&other)
+                )));
+            }
+            Err(e) => return Err(Outcome::Failed(e)),
+        };
+        let skew = unix_now_s() - i64::try_from(hello.server_time_s).unwrap_or(i64::MAX);
+        if skew.abs() > CLOCK_SKEW_WARN_S {
+            tracing::warn!("local clock differs from the signaling server by {skew} s");
+            if !self.emit(SignalEvent::ClockSkew { seconds: skew }).await {
+                return Err(Outcome::Shutdown);
+            }
+        }
+        send(
+            ws,
+            Body::ClientHello(ClientHello {
+                version: Some(self.cfg.version.clone()),
+                locale: self.cfg.locale.clone(),
+            }),
+        )
+        .await
+        .map_err(Outcome::Failed)?;
+
+        let pk = self.key.public_key().to_bytes().to_vec();
+        let known = self.ids.device_id();
+        let request = match &known {
+            Some(id) => Body::Login(Login {
+                device_id: id.clone(),
+                device_pk: pk,
+                signature: sign_login(&self.key, &hello.nonce, id)
+                    .map_err(|e| Outcome::Failed(e.to_string()))?
+                    .to_bytes()
+                    .to_vec(),
+            }),
+            None => Body::Register(Register {
+                device_pk: pk,
+                signature: sign_register(&self.key, &hello.nonce)
+                    .map_err(|e| Outcome::Failed(e.to_string()))?
+                    .to_bytes()
+                    .to_vec(),
+            }),
+        };
+        send(ws, request).await.map_err(Outcome::Failed)?;
+
+        match recv(ws).await {
+            Ok(Body::LoggedIn(l)) if known.as_deref() == Some(l.device_id.as_str()) => {
+                let s = if l.heartbeat_interval_s == 0 {
+                    DEFAULT_HEARTBEAT_S
+                } else {
+                    l.heartbeat_interval_s
+                };
+                Ok((l.device_id, Duration::from_secs(u64::from(s))))
+            }
+            Ok(Body::Registered(r)) if known.is_none() => {
+                if DeviceId::parse(&r.device_id).is_err() {
+                    return Err(Outcome::Failed(
+                        "server assigned an invalid device ID".into(),
+                    ));
+                }
+                let previous = self.previous_id.take();
+                if let Err(e) = self.ids.set_device_id(Some(r.device_id.clone())) {
+                    // Without the ID saved the next start registers again and
+                    // gets the same ID back (same key), so carry on.
+                    tracing::error!("cannot save the device ID: {e}");
+                }
+                if previous.as_deref() != Some(r.device_id.as_str()) {
+                    if let Some(old) = &previous {
+                        tracing::warn!("device ID changed from {old} to {}", r.device_id);
+                    }
+                    let ev = SignalEvent::DeviceIdAssigned {
+                        previous,
+                        device_id: r.device_id.clone(),
+                    };
+                    if !self.emit(ev).await {
+                        return Err(Outcome::Shutdown);
+                    }
+                }
+                Ok((
+                    r.device_id,
+                    Duration::from_secs(u64::from(DEFAULT_HEARTBEAT_S)),
+                ))
+            }
+            Ok(Body::Error(e)) => Err(refusal(e.code())),
+            Ok(other) => Err(Outcome::Failed(format!("unexpected {}", name(&other)))),
+            Err(e) => Err(Outcome::Failed(e)),
+        }
+    }
+
+    async fn online(&mut self, ws: &mut Ws, interval: Duration) -> Outcome {
+        let since = Instant::now();
+        let ended = |why: String| Outcome::Ended {
+            online_for: since.elapsed(),
+            why,
+        };
+        let mut last_ack = Instant::now();
+        let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        loop {
+            tokio::select! {
+                frame = ws.next() => {
+                    let body = match frame_body(frame) {
+                        Ok(Some(b)) => b,
+                        Ok(None) => continue,
+                        Err(e) => return ended(e),
+                    };
+                    let ev = match body {
+                        Body::HeartbeatAck(_) => {
+                            last_ack = Instant::now();
+                            continue;
+                        }
+                        Body::Peer(env) => SignalEvent::Envelope(env),
+                        Body::TurnCredentials(t) => SignalEvent::TurnCredentials(t),
+                        Body::Presence(p) => SignalEvent::Presence(p),
+                        Body::Error(e) if !e.session_id.is_empty() => SignalEvent::SessionError(e),
+                        Body::Error(e) => match e.code() {
+                            ErrorCode::ReplacedByNewLogin => return Outcome::Replaced,
+                            ErrorCode::DeviceRevoked => return Outcome::Revoked,
+                            code => {
+                                tracing::warn!("signaling error {}", code.as_str_name());
+                                continue;
+                            }
+                        },
+                        other => {
+                            tracing::debug!("ignoring {} from the server", name(&other));
+                            continue;
+                        }
+                    };
+                    if !self.emit(ev).await {
+                        let _ = ws.close(None).await;
+                        return Outcome::Shutdown;
+                    }
+                }
+                _ = beat.tick() => {
+                    if last_ack.elapsed() >= interval * 2 {
+                        return ended("no heartbeat acknowledgement for two intervals".into());
+                    }
+                    if let Err(e) = send(ws, Body::Heartbeat(Heartbeat {})).await {
+                        return ended(e);
+                    }
+                }
+                msg = self.out.recv() => match msg {
+                    Some(body) => if let Err(e) = send(ws, body).await {
+                        return ended(e);
+                    },
+                    None => {
+                        let _ = ws.close(None).await;
+                        return Outcome::Shutdown;
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Maps a refusal during the handshake.
+fn refusal(code: ErrorCode) -> Outcome {
+    match code {
+        ErrorCode::DeviceUnknown | ErrorCode::DeviceKeyMismatch => Outcome::Reregister,
+        ErrorCode::DeviceRevoked => Outcome::Revoked,
+        ErrorCode::UpgradeRequired | ErrorCode::ProtocolUnsupported => Outcome::UpgradeRequired,
+        other => Outcome::Failed(format!("refused: {}", other.as_str_name())),
+    }
+}
+
+fn unix_now_s() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn name(body: &Body) -> &'static str {
+    match body {
+        Body::ServerHello(_) => "ServerHello",
+        Body::ClientHello(_) => "ClientHello",
+        Body::Register(_) => "Register",
+        Body::Registered(_) => "Registered",
+        Body::Login(_) => "Login",
+        Body::LoggedIn(_) => "LoggedIn",
+        Body::Heartbeat(_) => "Heartbeat",
+        Body::HeartbeatAck(_) => "HeartbeatAck",
+        Body::WatchPresence(_) => "WatchPresence",
+        Body::UnwatchPresence(_) => "UnwatchPresence",
+        Body::Presence(_) => "Presence",
+        Body::Peer(_) => "PeerEnvelope",
+        Body::TurnCredentials(_) => "TurnCredentials",
+        Body::TurnRefresh(_) => "TurnRefresh",
+        Body::Error(_) => "Error",
+    }
+}
+
+fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            use rustls_platform_verifier::BuilderVerifierExt;
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .and_then(|b| b.with_platform_verifier())
+                .map(|b| Arc::new(b.with_no_client_auth()))
+                .map_err(|e| format!("TLS setup: {e}"))
+        })
+        .clone()
+}
+
+async fn open(ep: &Endpoint) -> Result<Ws, String> {
+    let mut req = ep
+        .as_str()
+        .into_client_request()
+        .map_err(|e| e.to_string())?;
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        HeaderValue::from_static(SUBPROTOCOL),
+    );
+    let ws_cfg = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_MESSAGE_BYTES));
+    let connector = if ep.is_tls() {
+        Connector::Rustls(tls_config()?)
+    } else {
+        Connector::Plain
+    };
+    let (ws, resp) =
+        tokio_tungstenite::connect_async_tls_with_config(req, Some(ws_cfg), true, Some(connector))
+            .await
+            .map_err(|e| e.to_string())?;
+    let agreed = resp
+        .headers()
+        .get("sec-websocket-protocol")
+        .and_then(|v| v.to_str().ok());
+    if agreed != Some(SUBPROTOCOL) {
+        return Err("server did not accept the rapport.v1 subprotocol".into());
+    }
+    Ok(ws)
+}
+
+async fn send(ws: &mut Ws, body: Body) -> Result<(), String> {
+    let msg = SignalMessage { body: Some(body) }.encode_to_vec();
+    if msg.len() > MAX_MESSAGE_BYTES {
+        return Err(format!(
+            "outgoing message of {} bytes is too large",
+            msg.len()
+        ));
+    }
+    ws.send(Message::Binary(msg.into()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Decodes one frame: `Ok(None)` for control frames, an error for anything
+/// that ends the connection (text frames, oversized or malformed messages).
+fn frame_body(
+    frame: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+) -> Result<Option<Body>, String> {
+    match frame {
+        None => Err("connection closed".into()),
+        Some(Err(e)) => Err(e.to_string()),
+        Some(Ok(Message::Binary(b))) => {
+            if b.len() > MAX_MESSAGE_BYTES {
+                return Err("oversized message".into());
+            }
+            let msg = SignalMessage::decode(b).map_err(|e| format!("malformed message: {e}"))?;
+            // An empty or unknown body is ignored (protocol §3.4).
+            Ok(msg.body)
+        }
+        Some(Ok(Message::Text(_))) => Err("text frame (only binary frames are allowed)".into()),
+        Some(Ok(Message::Close(_))) => Err("server closed the connection".into()),
+        Some(Ok(_)) => Ok(None),
+    }
+}
+
+async fn recv(ws: &mut Ws) -> Result<Body, String> {
+    loop {
+        if let Some(b) = frame_body(ws.next().await)? {
+            return Ok(b);
+        }
+    }
+}

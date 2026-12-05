@@ -1,16 +1,30 @@
-//! Rapport agent (controlled side).
+//! Rapport agent (controlled side), `docs/stage2-agent-design.md`.
 //!
-//! Stage 1 only offers the LAN development mode (`--features dev-lan`):
-//! pair with a controller by IP + one-time code, then stream the screen and
-//! inject input. Stage 2 replaces it with signaling + PAKE; stage 3 makes
-//! the agent a system service.
+//! Stage 2 runs as the signed-in user: it registers with the signaling
+//! server, stays online and (in later steps of task 2.4) serves sessions.
+//! Builds with `--features dev-lan` keep the stage 1 LAN mode as the
+//! default; `rapport-agent signal ...` runs the signaling mode there.
+//! Stage 3 makes the agent a system service.
 
+mod config;
+mod identity;
 #[cfg(all(windows, feature = "dev-lan"))]
 mod lan;
+mod paths;
 mod process;
 // Used by the LAN mode; built everywhere so its tests run on every platform.
 #[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
 mod quality;
+// Parts of the router and the signal client are used from step 2 on.
+#[allow(dead_code)]
+mod router;
+mod run;
+#[allow(dead_code)]
+mod signal;
+mod state;
+
+#[cfg(test)]
+mod tests;
 
 fn version_line() -> String {
     format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
@@ -28,21 +42,23 @@ fn main() {
     tracing::info!("{}", version_line());
     process::init();
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(all(windows, feature = "dev-lan"))]
-    {
-        if let Err(e) = lan::run(std::env::args().skip(1).collect()) {
-            tracing::error!("{e}");
-            std::process::exit(1);
-        }
-    }
+    let result = match args.split_first() {
+        Some((first, rest)) if first == "signal" => run::run(rest),
+        _ => lan::run(args),
+    };
     #[cfg(not(all(windows, feature = "dev-lan")))]
-    tracing::warn!(
-        "no connection mode in this build: stage 1 needs `--features dev-lan` on Windows"
-    );
+    let result = run::run(&args);
+
+    if let Err(e) = result {
+        tracing::error!("{e}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
-mod tests {
+mod version_tests {
     #[test]
     fn version_line_names_the_package() {
         assert!(super::version_line().starts_with("rapport-"));

@@ -19,19 +19,36 @@ dev-lan = [
     "dep:rapport-input",
     "dep:rapport-session",
     "dep:rapport-transport",
-    "dep:tokio",
 ]
 
 [dependencies]
 rapport-encoder = { version = "0.2.0", path = "../encoder", optional = true }
 rapport-input = { version = "0.2.0", path = "../input", optional = true }
+futures-util = "0.3.34"
+getrandom = "0.4.3"
+prost = "0.14.6"
+rapport-crypto = { version = "0.2.0", path = "../crypto" }
+rapport-i18n = { version = "0.2.0", path = "../i18n" }
+rapport-keystore = { version = "0.2.0", path = "../keystore" }
 rapport-protocol = { version = "0.2.0", path = "../protocol" }
 rapport-session = { version = "0.2.0", path = "../session", optional = true }
 rapport-transport = { version = "0.2.0", path = "../transport", optional = true }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"], optional = true }
+# rustls with the ring provider (no C toolchain needed); certificates are
+# checked against the OS trust store (rustls-platform-verifier).
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-platform-verifier = "0.6"
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "signal"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
+toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [target."cfg(windows)".dependencies]
 rapport-capture = { version = "0.2.0", path = "../capture" }
 windows-sys = { version = "0.101", features = ["Win32_Media", "Win32_System_Threading"] }
+
+[dev-dependencies]
+rapport-signal-server = { version = "0.2.0", path = "../signal-server" }
+tempfile = "3"
