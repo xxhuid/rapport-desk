@@ -147,7 +147,7 @@ login_sig    = Ed25519.sign(device_sk, "rapport/v1/login"    ‖ server_nonce �
 用于"被控端重启后控制端自动重连"（第 9.3 节）。
 
 - C → S：`WatchPresence{device_id}`；S 立即回一次 `Presence{device_id, online}`，之后对方每次上线/下线都推送。
-- **限制**：只允许订阅"过去 24 小时内与自己发生过已接受连接的设备"，每个设备最多同时订阅 20 个；订阅随信令连接断开自动取消。目的是不让人用它探测任意 ID 是否在线。
+- **限制**：只允许订阅"过去 24 小时内与自己发生过已接受连接的设备"，每个设备最多同时订阅 20 个；订阅随信令连接断开自动取消。目的是不让人用它探测任意 ID 是否在线。"已接受连接"的记录由 S 持久化保存（不因 S 重启丢失，否则 9.3 的自动重连在 S 重启后失效）。不满足条件时回 `Error{NOT_ALLOWED}`。
 - 取消：`UnwatchPresence{device_id}`。
 
 ### 4.5 对端消息转发
@@ -159,7 +159,11 @@ PeerEnvelope{ session_id, from_device_id, to_device_id, body(oneof) }
 ```
 
 - **发送方**填写 `session_id`、`to_device_id`、`body`；`from_device_id` 由 **S 覆盖填写**（发送方填了也会被覆盖）。
-- S 只转发"已存在的会话"中、发给会话另一方的消息；会话由 `ConnectRequest` 创建、由 `Hangup` 或超时（建立阶段 60 秒无进展、`Hangup` 后 10 秒）销毁。
+- S 只转发"已存在的会话"中、发给会话另一方的消息；会话由 `ConnectRequest` 创建（`session_id` 已存在则拒绝），按下面的规则销毁（负责人 2026-12-04 确认）：
+  - A 尚未回 `ConnectAccept`/`ConnectReject`：**60 秒**无进展（没有任何转发的消息）即销毁；收到 `ConnectReject` 后 10 秒销毁。
+  - A 已接受：会话保留到以下任一情况——任一方发出 `Hangup`（之后再保留 **10 秒**，让双方最后的消息送达）；任一方离线连续 **10 分钟**；会话总时长满 **24 小时**。远控期间画面走 WebRTC、可能长时间不经过信令，所以接受之后不按"无进展"销毁，这样中途的 ICE 重启和 `TurnRefresh` 仍能用同一个会话。
+  - 每台设备（作为任一方）同时最多 **16** 个会话，超出回 `Error{RATE_LIMITED}`。
+- S 收到 `connect_request` 时解码其中的 `target_device_id`，必须与信封的 `to_device_id` 一致，否则回 `MALFORMED_MESSAGE`；转发仍用原始字节。
 - S 只读 `body` 的**分支类型**（用于状态跟踪和限流），不解释内容；`Sealed` 分支对它来说就是密文。
 - 目标离线：回 `Error{PEER_OFFLINE, session_id}`。
 
