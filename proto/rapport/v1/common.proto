@@ -42,6 +42,7 @@ enum ErrorCode {
   PEER_BUSY = 34;
   SESSION_UNKNOWN = 35;
   CONNECT_TIMEOUT = 36;
+  IN_USE_BY_OTHER = 37;           // 对方正在被其他控制端操作（协议 6.9）
   AUTH_FAILED = 40;
   AUTH_LOCKED = 41;
   TOTP_REQUIRED = 42;
@@ -57,6 +58,7 @@ enum ErrorCode {
   SESSION_TIMEOUT = 61;
   ENDED_BY_PEER = 62;
   ENDED_BY_LOCAL_USER = 63;
+  TAKEN_OVER = 64;                // 会话空闲，已被其他控制端接替（协议 6.9）
 }
 
 message Error {

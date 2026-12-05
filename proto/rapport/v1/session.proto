@@ -119,6 +119,9 @@ enum NoticeKind {
   PEER_SECURE_DESKTOP = 3;        // 对方处于登录界面 / UAC
   PEER_USER_CHANGED_PERMISSIONS = 4;
   PEER_DISPLAY_CHANGED = 5;
+  CONTROL_TAKEN_OVER = 6;         // 控制权已被其他控制端接替；args.peer（协议 6.9）
+  LOCAL_INPUT_ACTIVE = 7;         // 被控端本机正在操作，远程只能看（协议 6.9）
+  INPUT_HELD_BY_OTHER = 8;        // 输入权在其他控制端手里；args.peer（协议 6.9）
 }
 message Notice { NoticeLevel level = 1; NoticeKind kind = 2; map<string, string> args = 3; }
 

@@ -136,5 +136,15 @@ mod tests {
         assert_eq!(ErrorCode::AuthFailed as i32, 40);
         assert_eq!(ErrorCode::FingerprintMismatch as i32, 51);
         assert_eq!(ErrorCode::EndedByLocalUser as i32, 63);
+        assert_eq!(ErrorCode::InUseByOther as i32, 37);
+        assert_eq!(ErrorCode::TakenOver as i32, 64);
+    }
+
+    #[test]
+    fn notice_kind_values_are_stable() {
+        assert_eq!(NoticeKind::PeerDisplayChanged as i32, 5);
+        assert_eq!(NoticeKind::ControlTakenOver as i32, 6);
+        assert_eq!(NoticeKind::LocalInputActive as i32, 7);
+        assert_eq!(NoticeKind::InputHeldByOther as i32, 8);
     }
 }
