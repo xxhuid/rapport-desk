@@ -4,6 +4,11 @@
 //! `dev-setup` feature, never in release builds; the text is for developers
 //! and therefore not localized.
 //!
+//! Stop the agent before `totp on` / `totp off`: the agent's TOTP lock only
+//! covers its own process, so a check running at the same moment could
+//! write the old record back (security re-review R1). Step 4 moves these
+//! changes into the agent process.
+//!
 //! ```text
 //! rapport-agent dev-setup password  [--data-dir DIR]
 //! rapport-agent dev-setup totp on   [--data-dir DIR]
@@ -91,6 +96,7 @@ pub fn run(args: &[String]) -> Res<()> {
             println!("Password set. Restart the agent to use it.");
         }
         Command::TotpOn => {
+            println!("Make sure the agent is not running (it could undo this change).");
             let state = AgentState::load(&paths.state_file(), &agent_pk.to_bytes())?;
             let account = state.device_id().unwrap_or_else(|| "agent".into());
             let (secret, codes) = auth_store::enable_totp(&*store)?;
@@ -104,6 +110,7 @@ pub fn run(args: &[String]) -> Res<()> {
             println!("The agent asks for the code from the next connection on.");
         }
         Command::TotpOff => {
+            println!("Make sure the agent is not running (it could undo this change).");
             auth_store::disable_totp(&*store)?;
             println!("TOTP turned off.");
         }

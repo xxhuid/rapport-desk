@@ -862,9 +862,10 @@ fn controller_rejects_tampered_repeated_or_late_ke2() {
 }
 
 #[test]
-fn sealing_wipes_the_totp_code() {
-    // The payload is encoded and then the code inside it is zeroized; this
-    // checks the plaintext still carries the code (it decrypts on A).
+fn totp_code_survives_sealing() {
+    // `seal` zeroizes the code after encoding it. The wipe itself cannot be
+    // observed from outside; this checks it happens after encoding, so the
+    // sealed plaintext still carries the code and A accepts it.
     let mut p = connect(true);
     let ke2 = p.ke1(PASSWORD);
     let c = p
