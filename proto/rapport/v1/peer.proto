@@ -29,6 +29,9 @@ message PeerEnvelope {
     bytes device_auth3 = 27;        // DeviceAuth3
     Sealed sealed = 30;
     Hangup hangup = 31;
+    // A → S：认证全部通过后发一次，信令据此记录"连过"（4.4）；信令消费，不转发。
+    // 负责人 2026-12-04 确认新增（只增分支，向后兼容）。
+    SessionEstablished session_established = 32;
   }
   // 认证消息的最后一条可以与随后的几条密封消息同包发送（按 seq 顺序）
   repeated Sealed piggyback_sealed = 40;
@@ -113,3 +116,4 @@ message TotpProof { string code = 1; }
 message ResumeProof { bytes token = 1; }  // 32 字节
 
 message Hangup { ErrorCode reason = 1; }
+message SessionEstablished {}

@@ -1,19 +1,40 @@
-//! Rapport signaling server. Stage 0: starts and exits.
+//! `rapport-signal-server <config.toml>`
 #![forbid(unsafe_code)]
 
-fn version_line() -> String {
-    format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
-}
+use std::path::PathBuf;
+use std::sync::Arc;
 
-fn main() {
-    tracing_subscriber::fmt().with_target(false).init();
-    tracing::info!("{}", version_line());
-}
+use anyhow::Context;
+use rapport_signal_server::config::Config;
+use rapport_signal_server::server;
+use rapport_signal_server::store::{SqliteStore, Store};
+use tracing_subscriber::EnvFilter;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn version_line_names_the_package() {
-        assert!(super::version_line().starts_with("rapport-"));
-    }
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_target(false)
+        .init();
+    tracing::info!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+
+    let path: PathBuf = std::env::args_os()
+        .nth(1)
+        .map(PathBuf::from)
+        .context("usage: rapport-signal-server <config.toml>")?;
+    let config = Config::load(&path).with_context(|| format!("loading {}", path.display()))?;
+    let store: Arc<dyn Store> = Arc::new(
+        SqliteStore::open(&config.database)
+            .with_context(|| format!("opening {}", config.database.display()))?,
+    );
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .with_context(|| format!("binding {}", config.listen))?;
+    tracing::info!(listen = %config.listen, "serving");
+    server::serve(config, store, listener, async {
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("shutting down");
+    })
+    .await?;
+    Ok(())
 }

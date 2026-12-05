@@ -138,7 +138,7 @@ login_sig    = Ed25519.sign(device_sk, "rapport/v1/login"    ‖ server_nonce �
 ### 4.3 心跳与在线状态
 
 - 设备每 `heartbeat_interval_s`（默认 30）发 `Heartbeat{}`，S 回 `HeartbeatAck{server_time_s}`。
-- S 在 `session_ttl_s`（默认 90）内没收到任何消息即判离线并关闭连接。
+- S 在 `session_ttl_s`（默认 90）内没收到任何消息即判离线并关闭连接。WebSocket 的 Ping/Pong 不算消息，不能代替 `Heartbeat`。
 - 客户端 2 个周期没收到 `HeartbeatAck` 即认为信令断开，开始重连。
 - 这套心跳**只管在线状态**，与会话心跳（8.2）无关，不得混用。
 
@@ -147,7 +147,8 @@ login_sig    = Ed25519.sign(device_sk, "rapport/v1/login"    ‖ server_nonce �
 用于"被控端重启后控制端自动重连"（第 9.3 节）。
 
 - C → S：`WatchPresence{device_id}`；S 立即回一次 `Presence{device_id, online}`，之后对方每次上线/下线都推送。
-- **限制**：只允许订阅"过去 24 小时内与自己发生过已接受连接的设备"，每个设备最多同时订阅 20 个；订阅随信令连接断开自动取消。目的是不让人用它探测任意 ID 是否在线。
+- **限制**：只允许订阅"过去 24 小时内与自己**完成过认证**的设备"，每个设备最多同时订阅 20 个；订阅随信令连接断开自动取消，也在 24 小时期满时自动失效（之后不再推送，要继续订阅须再完成一次认证）。目的是不让人用它探测任意 ID 是否在线。
+- "完成过认证"以 A 发出的 `SessionEstablished`（4.5）为准，**不是** `ConnectAccept`：A 在验证密码之前就会回接受，如果以接受为准，任何人发一次连接请求、即使密码全错，也能取得订阅资格（负责人 2026-12-04 确认）。这条记录由 S 持久化保存（不因 S 重启丢失，否则 9.3 的自动重连在 S 重启后失效）。不满足条件时回 `Error{NOT_ALLOWED}`。
 - 取消：`UnwatchPresence{device_id}`。
 
 ### 4.5 对端消息转发
@@ -159,9 +160,16 @@ PeerEnvelope{ session_id, from_device_id, to_device_id, body(oneof) }
 ```
 
 - **发送方**填写 `session_id`、`to_device_id`、`body`；`from_device_id` 由 **S 覆盖填写**（发送方填了也会被覆盖）。
-- S 只转发"已存在的会话"中、发给会话另一方的消息；会话由 `ConnectRequest` 创建、由 `Hangup` 或超时（建立阶段 60 秒无进展、`Hangup` 后 10 秒）销毁。
+- S 只转发"已存在的会话"中、发给会话另一方的消息；会话由 `ConnectRequest` 创建（`session_id` 已存在则拒绝），按下面的规则销毁（负责人 2026-12-04 确认）：
+  - A 尚未回 `ConnectAccept`/`ConnectReject`：这一阶段只接受 A 的应答和任一方的 `Hangup`，其他消息回 `UNEXPECTED_MESSAGE`、不转发；从请求起最多保留 **60 秒**，期间发什么都不延长；收到 `ConnectReject` 后 10 秒销毁。
+  - A 已接受：会话保留到以下任一情况——任一方发出 `Hangup`（之后再保留 **10 秒**，让双方最后的消息送达）；任一方离线连续 **10 分钟**；会话总时长满 **24 小时**。远控期间画面走 WebRTC、可能长时间不经过信令，所以接受之后不按"无进展"销毁，这样中途的 ICE 重启和 `TurnRefresh` 仍能用同一个会话。
+  - 每台设备（作为任一方）同时最多 **16** 个会话；其中 A 尚未应答的，每个目标最多 **8** 个，同一控制端对同一目标最多 **2** 个。超出回 `Error{RATE_LIMITED}`。过去 24 小时内与目标完成过认证的控制端，不受"每目标 8 个"和"每目标每分钟连接请求数"的限制（`security.md` 6.1），这样陌生人怎么刷，主人自己的控制端都还能连上。
+  - 目标离线时先回 `PEER_OFFLINE`，再检查会话数，不让人借 `RATE_LIMITED` 判断一个离线 ID 是否存在。
+- S 收到 `connect_request` 时解码其中的 `target_device_id`，必须与信封的 `to_device_id` 一致，否则回 `MALFORMED_MESSAGE`；转发仍用原始字节。
 - S 只读 `body` 的**分支类型**（用于状态跟踪和限流），不解释内容；`Sealed` 分支对它来说就是密文。
 - 目标离线：回 `Error{PEER_OFFLINE, session_id}`。
+- **`SessionEstablished{}`**（A → S，只有类型、没有内容）：A 在认证**全部**通过（密钥确认、TOTP 或恢复码、持有证明，6.3）后发一次。S 据此记录这对设备"完成过认证"（4.4），**不转发**给 C。只接受 A 在接受之后、挂断之前发的第一条，其他情况回 `UNEXPECTED_MESSAGE`。S 无法验证它真的认证过，但发它的是目标设备本身，它只能给对方订阅自己的资格。
+- A 回了 `ConnectAccept` 但对方迟迟不完成认证时，A 应在本地超时（建议 30 秒）后发 `Hangup`，不让半开的会话占着名额。
 
 ## 5. 版本协商
 
@@ -202,6 +210,7 @@ PeerEnvelope{ session_id, from_device_id, to_device_id, body(oneof) }
  │ ◀───────────────────────│ ◀────────── OpaqueKe2 ── │
  │ 得到会话密钥            │                          │
  │ OpaqueKe3 + Sealed{Offer, [Totp]} ───────────────▶ │ 验 KE3 → 得到会话密钥；解密；验 TOTP
+ │                         │ ◀── SessionEstablished ─ │ 认证全部通过（4.4、4.5；信令消费，不转发）
  │ ◀───────────────────────────────── Sealed{Answer}─ │
  │ ◀────── Sealed{IceCandidate}（双向，Trickle）────▶ │
  │ ════════════ ICE 连通，DTLS 握手，校验指纹（6.6） ═══════════ │
@@ -312,7 +321,7 @@ A 验签失败 → `Hangup{AUTH_FAILED}`。`DEVICE` 方式中 `sigC` 已起到�
   - 有效期 **10 分钟**；只用于分配中继，已建立的中继在会话期间不会因凭证过期而断开。
 - `TurnCredentials{username, password, expires_at_s, servers[]}`；`servers` 列出 2–3 个推荐节点，每个含地域、`turn:`/`turns:` URL（UDP 3478、TCP 3478、TLS 443）。
 - 节点推荐算法在信令内部实现，协议不规定。**【待定】**：权重等 netprobe 结果。
-- 会话需要 ICE 重启而凭证已过期时，C 发 `TurnRefresh{session_id}`，S 重新签发给双方（每会话每分钟最多 2 次）。
+- 会话需要 ICE 重启而凭证已过期时，任一方发 `TurnRefresh{session_id}`，S 重新签发给双方（每会话每分钟最多 2 次，两端合计）。只对已接受、未挂断的会话有效。
 
 ### 6.6 SDP、ICE 与 DTLS 指纹
 
@@ -541,7 +550,7 @@ FileCancel{ transfer_id, reason }
 | | 11 | `UPGRADE_REQUIRED` | 低于最低版本，提示升级，`args.download_url` 带下载地址 |
 | 设备 | 20 | `INVALID_SIGNATURE` | 注册/登录签名错误 |
 | | 21 | `DEVICE_UNKNOWN` | 设备 ID 不存在（本地 ID 失效，需重新注册） |
-| | 22 | `DEVICE_KEY_MISMATCH` | ID 与公钥不匹配 |
+| | 22 | `DEVICE_KEY_MISMATCH` | ID 与公钥不匹配（与 21 区分会让人用 `Login` 探测哪些 ID 存在，**信令对外统一返回 21**，22 只在内部日志使用） |
 | | 23 | `DEVICE_REVOKED` | 设备已吊销，不再自动重连 |
 | | 24 | `REPLACED_BY_NEW_LOGIN` | 同一 ID 在别处登录 |
 | | 25 | `ID_EXHAUSTED` | 分配 ID 失败 |
@@ -586,7 +595,9 @@ FileCancel{ transfer_id, reason }
 | 用户确认弹窗 | 30 秒 |
 | 剪贴板文本 | 1 MiB |
 | 光标形状 | 256×256 |
-| 上线订阅 | 每设备 20 个，仅限 24 小时内连过的设备 |
+| 上线订阅 | 每设备 20 个，仅限 24 小时内完成过认证的设备，期满自动失效 |
+| 每设备会话 / 每目标未应答 / 每对未应答 | 16 / 8 / 2 |
+| 信令发送超时 / 每连接待发缓冲 | 10 秒 / 1 MiB，超出即断开 |
 
 ## 12. Protobuf 草案
 
@@ -759,6 +770,9 @@ message PeerEnvelope {
     bytes device_auth3 = 27;        // DeviceAuth3
     Sealed sealed = 30;
     Hangup hangup = 31;
+    // A → S：认证全部通过后发一次，信令据此记录"连过"（4.4）；信令消费，不转发。
+    // 负责人 2026-12-04 确认新增（只增分支，向后兼容）。
+    SessionEstablished session_established = 32;
   }
   // 认证消息的最后一条可以与随后的几条密封消息同包发送（按 seq 顺序）
   repeated Sealed piggyback_sealed = 40;
@@ -843,6 +857,7 @@ message TotpProof { string code = 1; }
 message ResumeProof { bytes token = 1; }  // 32 字节
 
 message Hangup { ErrorCode reason = 1; }
+message SessionEstablished {}
 
 // ───────────── session.proto ─────────────
 
