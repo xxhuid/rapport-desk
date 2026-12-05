@@ -194,6 +194,22 @@ fn accept() -> peer_envelope::Body {
     peer_envelope::Body::ConnectAccept(ConnectAccept::default().encode_to_vec())
 }
 
+/// Sends a heartbeat and waits for its ack, skipping TURN credentials and
+/// peer envelopes; returns how many peer envelopes it skipped. Once it
+/// returns, everything sent before it on `ws` has been handled.
+async fn heartbeat(ws: &mut Ws) -> usize {
+    send(ws, Body::Heartbeat(Heartbeat {})).await;
+    let mut skipped = 0;
+    loop {
+        match recv(ws).await {
+            Some(Body::HeartbeatAck(_)) => return skipped,
+            Some(Body::Peer(_)) => skipped += 1,
+            Some(Body::TurnCredentials(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
 async fn peer(ws: &mut Ws) -> PeerEnvelope {
     match recv(ws).await {
         Some(Body::Peer(e)) => e,
@@ -369,14 +385,7 @@ async fn presence_watch_needs_a_recent_accepted_session() {
     )
     .await;
     // Once A's heartbeat is answered, its previous message was handled.
-    send(&mut a.ws, Body::Heartbeat(Heartbeat {})).await;
-    loop {
-        match recv(&mut a.ws).await {
-            Some(Body::HeartbeatAck(_)) => break,
-            Some(Body::TurnCredentials(_)) => {}
-            other => panic!("unexpected {other:?}"),
-        }
-    }
+    heartbeat(&mut a.ws).await;
     send(&mut c.ws, watch(&a.id)).await;
     let Some(Body::Presence(p)) = recv(&mut c.ws).await else {
         panic!("expected Presence");
@@ -634,10 +643,21 @@ async fn a_device_that_stops_reading_is_disconnected() {
     let mut x = register(addr).await;
     let mut y = register(addr).await;
     send(&mut x.ws, envelope(1, &y.id, connect_request(&y.id))).await;
-    // Y answers, then never reads again.
+    // Y answers and reports authentication (so the pre-auth cap does not
+    // apply), then never reads again.
     peer(&mut y.ws).await;
     send(&mut y.ws, envelope(1, &x.id, accept())).await;
     peer(&mut x.ws).await;
+    send(
+        &mut y.ws,
+        envelope(
+            1,
+            &x.id,
+            peer_envelope::Body::SessionEstablished(SessionEstablished {}),
+        ),
+    )
+    .await;
+    heartbeat(&mut y.ws).await;
     let filler = envelope(
         1,
         &y.id,
@@ -672,4 +692,45 @@ async fn a_device_that_stops_reading_is_disconnected() {
     })
     .await;
     assert!(drained.is_ok(), "Y's connection is still open");
+}
+
+#[tokio::test]
+async fn unauthenticated_flood_is_capped_and_target_stays_online() {
+    let addr = start(|l| {
+        l.messages_per_s = 10_000;
+        l.message_burst = 10_000;
+    })
+    .await;
+    let mut x = register(addr).await;
+    let mut y = register(addr).await;
+    send(&mut x.ws, envelope(1, &y.id, connect_request(&y.id))).await;
+    peer(&mut y.ws).await;
+    send(&mut y.ws, envelope(1, &x.id, accept())).await;
+    peer(&mut x.ws).await;
+    // Y does not read while X floods without having authenticated.
+    let filler = envelope(
+        1,
+        &y.id,
+        peer_envelope::Body::Sealed(Sealed {
+            seq: 0,
+            ciphertext: vec![0xab; 60 * 1024],
+        }),
+    );
+    for _ in 0..200 {
+        send(&mut x.ws, filler.clone()).await;
+    }
+    let mut capped = false;
+    for _ in 0..200 {
+        match recv(&mut x.ws).await {
+            Some(Body::Error(e)) if e.code() == ErrorCode::RateLimited => {
+                capped = true;
+                break;
+            }
+            Some(Body::TurnCredentials(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(capped, "pre-auth traffic was not capped");
+    // Y is still connected, and at most 64 KiB (one 60 KiB frame) reached it.
+    assert_eq!(heartbeat(&mut y.ws).await, 1);
 }
