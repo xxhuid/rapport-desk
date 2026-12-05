@@ -19,8 +19,10 @@ dev-lan = ["dep:getrandom", "dep:subtle"]
 [dependencies]
 getrandom = { version = "0.3", optional = true }
 prost = "0.14.6"
+rapport-crypto = { version = "0.2.0", path = "../crypto" }
 rapport-input = { version = "0.2.0", path = "../input" }
 rapport-protocol = { version = "0.2.0", path = "../protocol" }
 subtle = { version = "2.6.1", optional = true }
 thiserror = "2.0.21"
+zeroize = "1.9.2"
 

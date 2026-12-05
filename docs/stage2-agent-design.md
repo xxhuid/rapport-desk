@@ -74,8 +74,7 @@ rapport-agent（当前用户，阶段 2）
 |---|---|---|
 | `secrets/device-key.bin` | Ed25519 设备私钥（32 字节） | SecretStore |
 | `secrets/password.bin` | OPAQUE 注册记录与服务端密钥（`PasswordRecord`） | SecretStore |
-| `secrets/totp.bin` | TOTP 密钥 | SecretStore |
-| `secrets/totp-state.bin` | 最近用过的时间步、恢复码哈希 | SecretStore（主要是防篡改） |
+| `secrets/totp.bin` | TOTP 密钥、最近用过的时间步、恢复码哈希（一条记录，整体原子替换，密钥和状态不会对不上） | SecretStore |
 | `agent.toml` | 信令地址列表、自启动开关等设置 | 普通文件 |
 | `state.toml` | 设备 ID、它对应的设备公钥 | 普通文件 |
 | `..\logs\agent-YYYY-MM-DD.log` | 运行日志，保留 14 天 | 普通文件，不含机密（AGENTS 第 6 条） |
@@ -109,6 +108,10 @@ pub trait SecretStore: Send + Sync {
 ### 4.3 写入顺序
 
 凡是"用过即作废"的状态（TOTP 时间步、恢复码），**先落盘成功，再判定认证通过**。落盘失败按本地故障处理，回 `Hangup{INTERNAL}`。这样崩溃或断电后，同一个验证码不能再用一次。
+
+每次校验都**从存储重新读取**状态，并在进程内加锁完成"读取 → 校验 → 落盘"，不信任内存里的旧副本。否则两个同时进行的会话各持一份旧状态，同一个验证码能被用两次，已用过的恢复码也会被另一份旧列表写回而"复活"（PR #34 安全审查 H1）。
+
+这把锁只管 agent 自己的进程。`dev-setup` 是另一个进程，和正在运行的 agent 同时改 TOTP 时，agent 可能把旧记录写回去，撤销刚做的"重新生成"。所以 `dev-setup totp on/off` 要求先停掉 agent（命令会提示）；第 4 步起，设置的修改改为经过 agent 进程完成，由同一把锁覆盖（复审 R1）。
 
 ## 5. 信令客户端
 

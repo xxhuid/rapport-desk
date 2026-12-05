@@ -240,11 +240,12 @@ S 转发给 A 时附加 `PeerContext{controller_device_id, controller_ip, contro
 **A 的检查顺序**
 
 1. 版本：major 不同 → `ConnectReject{PROTOCOL_UNSUPPORTED}`。
-2. **访问白名单**（若开启）：`controller_pk` 不在白名单 → `ConnectReject{NOT_ALLOWED}`。
-3. 限流与锁定（6.7）：命中 → `ConnectReject{RATE_LIMITED, retry_after_s}`。
-4. 选认证方式（6.3）。若本地设置为"需要用户确认"，先弹窗，超时 30 秒 → `ConnectReject{USER_DECLINED}`。
+2. **目标 ID**：`target_device_id` 不是本机的设备 ID → `ConnectReject{NOT_ALLOWED}`。S 按这个 ID 转发，但 S 不可信，A 自己再核对一次（纵深防御）。
+3. **访问白名单**（若开启）：`controller_pk` 不在白名单 → `ConnectReject{NOT_ALLOWED}`。
+4. 限流与锁定（6.7）：命中 → `ConnectReject{RATE_LIMITED, retry_after_s}`。
+5. 选认证方式（6.3）。`preferred_auth` 非空、但不包含 A 按 6.3 选出的方式 → `ConnectReject{AUTH_METHOD_UNAVAILABLE}`（C 用不了这种方式，接受了也只会让它等到超时）；`preferred_auth` 为空表示 C 接受任何方式。若本地设置为"需要用户确认"，先弹窗，超时 30 秒 → `ConnectReject{USER_DECLINED}`。
    - 这里**不检查**是否已有活动会话；多个控制端的处理见 6.9（认证通过后才判断）。
-5. 回 **`ConnectAccept`**：`session_id`、`agent_pk`、版本与特性、`auth_method`（选定的一种）。
+6. 回 **`ConnectAccept`**：`session_id`、`agent_pk`、版本与特性、`auth_method`（选定的一种）。
 
 **C 收到 `ConnectAccept`**：核对 `agent_pk` 与地址簿记录（2.4）。
 
