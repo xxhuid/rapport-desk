@@ -169,7 +169,10 @@ PeerEnvelope{ session_id, from_device_id, to_device_id, body(oneof) }
 - S 只读 `body` 的**分支类型**（用于状态跟踪和限流），不解释内容；`Sealed` 分支对它来说就是密文。
 - 目标离线：回 `Error{PEER_OFFLINE, session_id}`。
 - **`SessionEstablished{}`**（A → S，只有类型、没有内容）：A 在认证**全部**通过（密钥确认、TOTP 或恢复码、持有证明，6.3）后发一次。S 据此记录这对设备"完成过认证"（4.4），**不转发**给 C。只接受 A 在接受之后、挂断之前发的第一条，其他情况回 `UNEXPECTED_MESSAGE`。S 无法验证它真的认证过，但发它的是目标设备本身，它只能给对方订阅自己的资格。
-- A 回了 `ConnectAccept` 但对方迟迟不完成认证时，A 应在本地超时（建议 30 秒）后发 `Hangup`，不让半开的会话占着名额。
+- A 回了 `ConnectAccept` 但对方迟迟不完成认证时，A 应在本地超时（建议 60 秒，要留出用户输入密码和 TOTP 的时间；控制端最好在发请求前就收集好）后发 `Hangup`，不让半开的会话占着名额。S 另有兜底：接受后 **90 秒**内没收到 `SessionEstablished` 即销毁会话。
+- **认证前流量上限**：收到 `SessionEstablished` 之前，会话每个方向经 S 转发的数据合计最多 **64 KiB**（按信封编码长度计；认证消息、随 KE3 捎带的 Offer 和早期 ICE 候选只需几 KiB），超出的消息回 `Error{RATE_LIMITED, session_id}`、不转发；`Hangup` 不受限。客户端收到带 `session_id` 的 `RATE_LIMITED` 应视为该会话失败（记日志后发 `Hangup`），不要干等。
+- `piggyback_sealed` 只允许跟在认证消息（OPAQUE、SPAKE2、DEVICE 各步）和 `Sealed` 后面；其他分支（如 `Hangup`、`ConnectRequest`、`ConnectAccept`）带的捎带内容由 S 丢弃后再转发，否则可以借不受限的 `Hangup` 绕过上面的上限。目的是不让没通过认证的一方把对方的待发缓冲塞满、把对方挤下线（`security.md` 6.1）。
+- 信封的 `body` 为空或是 S 不认识的新分支时，S 忽略它、不报错不断开（3.4）。因为 S 不认识就无法原样转发，**新增 C↔A 之间的 `PeerEnvelope` 分支时，必须先升级信令**。
 
 ## 5. 版本协商
 
@@ -598,6 +601,7 @@ FileCancel{ transfer_id, reason }
 | 上线订阅 | 每设备 20 个，仅限 24 小时内完成过认证的设备，期满自动失效 |
 | 每设备会话 / 每目标未应答 / 每对未应答 | 16 / 8 / 2 |
 | 信令发送超时 / 每连接待发缓冲 | 10 秒 / 1 MiB，超出即断开 |
+| 认证完成前 | 接受后 90 秒内须收到 `SessionEstablished`；每方向最多转发 64 KiB |
 
 ## 12. Protobuf 草案
 

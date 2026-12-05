@@ -467,6 +467,17 @@ impl Conn {
             }
             Body::Peer(env) => {
                 let session = hex(&env.session_id);
+                if matches!(env.body, Some(peer_envelope::Body::ConnectRequest(_))) {
+                    self.hub
+                        .check_connect_source(self.ip, Instant::now())
+                        .map_err(|s| {
+                            let mut r =
+                                Reject::new(ErrorCode::RateLimited, "connect request rate (ip)");
+                            r.retry_after_s = s;
+                            r.session_id = env.session_id.clone();
+                            r
+                        })?;
+                }
                 let known = match (&env.body, canonical_device_id(&env.to_device_id)) {
                     (Some(peer_envelope::Body::ConnectRequest(_)), Some(to)) => {
                         known_until(Arc::clone(&self.hub.store), me.to_owned(), to)

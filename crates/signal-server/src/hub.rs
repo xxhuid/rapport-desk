@@ -37,6 +37,16 @@ pub const OUTBOX_MAX_BYTES: usize = 1 << 20;
 /// A session the agent has not answered is destroyed this long after the
 /// request, whatever is sent meanwhile.
 const PENDING_LIMIT: Duration = Duration::from_secs(60);
+/// An accepted session the agent has not reported as authenticated
+/// (`SessionEstablished`) is destroyed this long after the accept. Backstop
+/// for the agent's own, shorter timeout (§4.5).
+const AUTH_LIMIT: Duration = Duration::from_secs(90);
+/// Until the agent reports a completed authentication, each direction of a
+/// session may carry at most this many bytes. The authentication exchange
+/// with its piggybacked offer and early ICE candidates needs a few KiB; the
+/// cap stops an unauthenticated peer from flooding the other side's outbox
+/// until it is disconnected (`docs/security.md` §6.1).
+pub const PRE_AUTH_BYTES: usize = 64 * 1024;
 /// Kept after `Hangup` / `ConnectReject` so the last messages get through.
 const CLOSING_GRACE: Duration = Duration::from_secs(10);
 /// An accepted session ends when either side has been offline this long.
@@ -179,6 +189,9 @@ struct Session {
     agent: String,
     phase: Phase,
     created: Instant,
+    accepted_at: Option<Instant>,
+    /// Bytes forwarded before authentication: [from controller, from agent].
+    pre_auth_bytes: [usize; 2],
     /// The agent reported a completed authentication (`SessionEstablished`).
     established: bool,
     closing_at: Option<Instant>,
@@ -414,7 +427,17 @@ impl Hub {
             .is_some_and(|e| e.out.send(Outbound::Message(msg)))
     }
 
-    /// Forwards a `PeerEnvelope` from `me` (§4.5). `from_device_id` is
+    /// Counts a `ConnectRequest` against its source IP (keyed by
+    /// [`limit_key`]). Every attempt counts, including ones to offline or
+    /// unknown IDs (anti-scanning). The connection calls this before
+    /// anything else for a request, so a refused one costs no database
+    /// lookup and does not use up the target's quota.
+    pub fn check_connect_source(&self, ip: IpAddr, now: Instant) -> Result<(), u32> {
+        self.connect_ip_limit.check(&limit_key(ip), now)
+    }
+
+    /// Forwards a `PeerEnvelope` from `me` (§4.5). For a `ConnectRequest`
+    /// the caller has passed [`Hub::check_connect_source`] first. `from_device_id` is
     /// overwritten and a client-supplied `peer_context` dropped. `known`:
     /// `me` completed a session with the target in the last 24 hours, which
     /// exempts a `ConnectRequest` from the per-target limits (`docs/security.md`
@@ -434,11 +457,34 @@ impl Hub {
             .map_err(|_| Reject::fatal(ErrorCode::MalformedMessage, "session_id length"))?;
         let to = canonical_device_id(&env.to_device_id)
             .ok_or_else(|| Reject::fatal(ErrorCode::MalformedMessage, "to_device_id"))?;
+        // No body: absent, or a branch newer than this server (prost
+        // decodes an unknown oneof branch as `None`). Ignored, not fatal
+        // (§3.4); it cannot be forwarded because its bytes are gone.
         let Some(body) = env.body.as_ref() else {
-            return Err(Reject::fatal(ErrorCode::MalformedMessage, "empty body"));
+            tracing::debug!(device = me, "peer envelope without a known body ignored");
+            return Ok(Routed::default());
         };
         env.from_device_id = me.to_owned();
         env.peer_context = None;
+        // Piggybacked sealed messages belong after the last authentication
+        // message (§4.5, `PeerEnvelope.piggyback_sealed`) or with `Sealed`.
+        // On anything else they are dropped, so e.g. a Hangup, which is
+        // exempt from the pre-auth budget and forwarded in every phase,
+        // cannot carry a payload past it.
+        if !matches!(
+            body,
+            peer_envelope::Body::OpaqueKe1(_)
+                | peer_envelope::Body::OpaqueKe2(_)
+                | peer_envelope::Body::OpaqueKe3(_)
+                | peer_envelope::Body::Spake2Msg(_)
+                | peer_envelope::Body::Spake2Confirm(_)
+                | peer_envelope::Body::DeviceAuth1(_)
+                | peer_envelope::Body::DeviceAuth2(_)
+                | peer_envelope::Body::DeviceAuth3(_)
+                | peer_envelope::Body::Sealed(_)
+        ) {
+            env.piggyback_sealed.clear();
+        }
 
         if let peer_envelope::Body::ConnectRequest(raw) = body {
             let request = ConnectRequest::decode(raw.as_slice())
@@ -466,6 +512,20 @@ impl Hub {
             || Reject::new(ErrorCode::UnexpectedMessage, "out of place").session(&session_id);
         let mut routed = Routed::default();
         let from_agent = me == session.agent;
+        if !session.established
+            && !matches!(
+                body,
+                peer_envelope::Body::Hangup(_) | peer_envelope::Body::SessionEstablished(_)
+            )
+        {
+            let used = &mut session.pre_auth_bytes[usize::from(from_agent)];
+            let size = env.encoded_len();
+            if used.saturating_add(size) > PRE_AUTH_BYTES {
+                return Err(Reject::new(ErrorCode::RateLimited, "pre-auth byte budget")
+                    .session(&session_id));
+            }
+            *used += size;
+        }
         match (body, session.phase) {
             // Before the agent answers, only the answer or a hangup is valid:
             // nothing can be pushed at the agent through an open request.
@@ -476,6 +536,7 @@ impl Hub {
                 if matches!(body, peer_envelope::Body::ConnectAccept(_)) {
                     let pair = session.pair();
                     session.phase = Phase::Accepted;
+                    session.accepted_at = Some(now);
                     routed.accepted = Some((pair.0.clone(), pair.1.clone(), session_id));
                     st.tally_pending(&pair, false);
                 } else {
@@ -534,12 +595,6 @@ impl Hub {
                 .retry(s)
                 .session(&session_id)
         };
-        // Every attempt counts against the source, including ones to
-        // offline or unknown IDs (anti-scanning). The source is checked
-        // first so a refused request does not use up the target's quota.
-        self.connect_ip_limit
-            .check(&limit_key(me_ip), now)
-            .map_err(|s| limited(s, "connect request rate (ip)"))?;
         // The target quota protects it from strangers; a controller that
         // completed a session with it in the last 24 hours is exempt, so
         // strangers cannot lock the owner out.
@@ -592,6 +647,8 @@ impl Hub {
                 agent: pair.1,
                 phase: Phase::Pending,
                 created: now,
+                accepted_at: None,
+                pre_auth_bytes: [0, 0],
                 established: false,
                 closing_at: None,
                 offline_since: [None, None],
@@ -692,6 +749,12 @@ fn keep(s: &mut Session, online: &HashMap<String, OnlineEntry>, now: Instant) ->
         Phase::Pending => now.saturating_duration_since(s.created) < PENDING_LIMIT,
         Phase::Accepted => {
             if now.saturating_duration_since(s.created) >= MAX_SESSION_AGE {
+                return false;
+            }
+            if !s.established
+                && s.accepted_at
+                    .is_some_and(|t| now.saturating_duration_since(t) >= AUTH_LIMIT)
+            {
                 return false;
             }
             for (i, device) in [&s.controller, &s.agent].into_iter().enumerate() {
@@ -926,9 +989,6 @@ mod tests {
         bad.to_device_id = "123 4567 8903".into();
         assert!(h.route(C, ip(), bad, false, now).expect_err("bad").fatal);
         let mut bad = request(1, A);
-        bad.body = None;
-        assert!(h.route(C, ip(), bad, false, now).expect_err("bad").fatal);
-        let mut bad = request(1, A);
         bad.body = Some(peer_envelope::Body::ConnectRequest(vec![0xff, 0xff]));
         assert!(h.route(C, ip(), bad, false, now).expect_err("bad").fatal);
         // target_device_id inside must match the envelope.
@@ -984,6 +1044,8 @@ mod tests {
         h.route(C, ip(), request(1, A), false, t0).expect("routed");
         h.route(A, ip(), env(1, C, accept()), false, t0)
             .expect("accept");
+        h.route(A, ip(), env(1, C, established()), false, t0)
+            .expect("established");
         h.sweep(t0 + Duration::from_secs(3600));
         assert_eq!(h.session_count(), 1);
         let t1 = t0 + Duration::from_secs(3600);
@@ -1017,6 +1079,8 @@ mod tests {
         h.route(C, ip(), request(1, A), false, t0).expect("routed");
         h.route(A, ip(), env(1, C, accept()), false, t0)
             .expect("accept");
+        h.route(A, ip(), env(1, C, established()), false, t0)
+            .expect("established");
         h.go_offline(C, 1, Instant::now());
         h.sweep(t0);
         h.sweep(t0 + Duration::from_secs(9 * 60));
@@ -1346,5 +1410,172 @@ mod tests {
         assert!(h.watcher_ids(A).is_empty());
         h.go_online(A, 2, Outbox::new().0, t0 + Duration::from_secs(11));
         assert!(rx.try_recv().is_err());
+    }
+
+    fn big_sealed() -> peer_envelope::Body {
+        peer_envelope::Body::Sealed(Sealed {
+            seq: 0,
+            ciphertext: vec![9; 20 * 1024],
+        })
+    }
+
+    /// C and A online with session 1 accepted.
+    fn accepted(h: &Hub, now: Instant) -> (Inbox, Inbox) {
+        let mut c = online(h, C, 1);
+        let mut a = online(h, A, 2);
+        h.route(C, ip(), request(1, A), false, now).expect("routed");
+        peer(&mut a);
+        h.route(A, ip(), env(1, C, accept()), false, now)
+            .expect("accept");
+        peer(&mut c);
+        (c, a)
+    }
+
+    #[test]
+    fn unauthenticated_traffic_is_capped_per_direction() {
+        let h = hub();
+        let now = Instant::now();
+        let (_c, _a) = accepted(&h, now);
+        let mut sent = 0;
+        let err = loop {
+            match h.route(C, ip(), env(1, A, big_sealed()), false, now) {
+                Ok(_) => sent += 1,
+                Err(e) => break e,
+            }
+            assert!(sent < 10, "budget never hit");
+        };
+        assert_eq!(sent, 3, "three 20 KiB frames fit in 64 KiB");
+        assert_eq!(err.code, ErrorCode::RateLimited);
+        assert!(!err.fatal);
+        // The other direction has its own budget.
+        h.route(A, ip(), env(1, C, big_sealed()), false, now)
+            .expect("agent side");
+        // Once authenticated, there is no cap.
+        h.route(A, ip(), env(1, C, established()), false, now)
+            .expect("established");
+        for _ in 0..10 {
+            h.route(C, ip(), env(1, A, big_sealed()), false, now)
+                .expect("after auth");
+        }
+    }
+
+    #[test]
+    fn hangup_gets_through_an_exhausted_budget() {
+        let h = hub();
+        let now = Instant::now();
+        let (_c, mut a) = accepted(&h, now);
+        while h
+            .route(C, ip(), env(1, A, big_sealed()), false, now)
+            .is_ok()
+        {}
+        while a.try_recv().is_ok() {}
+        h.route(C, ip(), env(1, A, hangup()), false, now)
+            .expect("hangup");
+        assert!(matches!(
+            peer(&mut a).body,
+            Some(peer_envelope::Body::Hangup(_))
+        ));
+    }
+
+    #[test]
+    fn unauthenticated_accepted_session_is_dropped() {
+        let h = hub();
+        let t0 = Instant::now();
+        let (_c, _a) = accepted(&h, t0);
+        h.sweep(t0 + AUTH_LIMIT - Duration::from_secs(1));
+        assert_eq!(h.session_count(), 1);
+        h.sweep(t0 + AUTH_LIMIT);
+        assert_eq!(h.session_count(), 0);
+
+        // An authenticated one stays.
+        h.route(C, ip(), request(2, A), false, t0).expect("routed");
+        h.route(A, ip(), env(2, C, accept()), false, t0)
+            .expect("accept");
+        h.route(A, ip(), env(2, C, established()), false, t0)
+            .expect("established");
+        h.sweep(t0 + AUTH_LIMIT * 10);
+        assert_eq!(h.session_count(), 1);
+    }
+
+    #[test]
+    fn envelope_without_known_body_is_ignored() {
+        let h = hub();
+        let now = Instant::now();
+        let (_c, mut a) = accepted(&h, now);
+        let mut e = env(1, A, sealed());
+        e.body = None;
+        assert_eq!(h.route(C, ip(), e, false, now), Ok(Routed::default()));
+        assert!(a.try_recv().is_err(), "nothing forwarded");
+    }
+
+    #[test]
+    fn connect_source_limit_is_separate_from_routing() {
+        let h = hub_with(|l| l.connect_requests_per_ip_per_min = 1);
+        let now = Instant::now();
+        assert!(h.check_connect_source(ip(), now).is_ok());
+        assert!(h.check_connect_source(ip(), now).is_err());
+        // Same IPv6 /64, different address: same bucket.
+        let v6 = |s: &str| s.parse::<IpAddr>().expect("ip");
+        assert!(h.check_connect_source(v6("2001:db8::1"), now).is_ok());
+        assert!(h.check_connect_source(v6("2001:db8::2"), now).is_err());
+    }
+
+    fn with_piggyback(mut e: PeerEnvelope) -> PeerEnvelope {
+        e.piggyback_sealed = vec![
+            Sealed {
+                seq: 1,
+                ciphertext: vec![5; 60 * 1024],
+            };
+            1
+        ];
+        e
+    }
+
+    #[test]
+    fn piggyback_is_stripped_outside_auth_and_sealed() {
+        let h = hub();
+        let now = Instant::now();
+        let mut c = online(&h, C, 1);
+        let mut a = online(&h, A, 2);
+        // Pending: a Hangup cannot smuggle a payload to the agent.
+        h.route(C, ip(), with_piggyback(request(1, A)), false, now)
+            .expect("routed");
+        assert!(peer(&mut a).piggyback_sealed.is_empty());
+        h.route(C, ip(), with_piggyback(env(1, A, hangup())), false, now)
+            .expect("hangup");
+        assert!(peer(&mut a).piggyback_sealed.is_empty());
+
+        // Accepted, budget used up: same for a Hangup.
+        h.route(C, ip(), request(2, A), false, now).expect("routed");
+        peer(&mut a);
+        h.route(A, ip(), with_piggyback(env(2, C, accept())), false, now)
+            .expect("accept");
+        assert!(peer(&mut c).piggyback_sealed.is_empty());
+        while h
+            .route(C, ip(), env(2, A, big_sealed()), false, now)
+            .is_ok()
+        {}
+        while a.try_recv().is_ok() {}
+        h.route(C, ip(), with_piggyback(env(2, A, hangup())), false, now)
+            .expect("hangup");
+        let got = peer(&mut a);
+        assert!(matches!(got.body, Some(peer_envelope::Body::Hangup(_))));
+        assert!(got.piggyback_sealed.is_empty());
+    }
+
+    #[test]
+    fn piggyback_on_auth_message_counts_against_the_budget() {
+        let h = hub();
+        let now = Instant::now();
+        let (_c, mut a) = accepted(&h, now);
+        let ke3 = |sid| env(sid, A, peer_envelope::Body::OpaqueKe3(vec![1; 64]));
+        // Kept, and counted: 60 KiB fits once, not twice.
+        h.route(C, ip(), with_piggyback(ke3(1)), false, now)
+            .expect("first");
+        assert_eq!(peer(&mut a).piggyback_sealed.len(), 1);
+        let err = h
+            .route(C, ip(), with_piggyback(ke3(1)), false, now)
+            .expect_err("over budget");
+        assert_eq!(err.code, ErrorCode::RateLimited);
     }
 }
