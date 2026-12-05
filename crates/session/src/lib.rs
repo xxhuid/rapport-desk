@@ -11,6 +11,7 @@ pub mod controller;
 pub mod cursor;
 #[cfg(feature = "dev-lan")]
 pub mod dev_lan;
+pub mod establish;
 
 pub use agent::{AgentAction, AgentSession};
 pub use controller::{ControllerEvent, ControllerSession};

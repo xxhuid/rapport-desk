@@ -53,8 +53,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      # Stage 1 LAN development mode lives behind a feature; lint it too.
-      - run: cargo clippy -p rapport-agent -p rapport-client --all-targets --locked --features rapport-agent/dev-lan,rapport-client/dev-lan -- -D warnings
+      # Development-only features (stage 1 LAN mode, agent dev-setup); lint them too.
+      - run: cargo clippy -p rapport-agent -p rapport-client --all-targets --locked --features rapport-agent/dev-lan,rapport-agent/dev-setup,rapport-client/dev-lan -- -D warnings
       - name: Release build of binaries
         run: cargo build --workspace --release --locked --bins
 

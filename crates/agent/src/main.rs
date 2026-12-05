@@ -4,9 +4,16 @@
 //! server, stays online and (in later steps of task 2.4) serves sessions.
 //! Builds with `--features dev-lan` keep the stage 1 LAN mode as the
 //! default; `rapport-agent signal ...` runs the signaling mode there.
+//! Builds with `--features dev-setup` add `rapport-agent dev-setup ...` to
+//! set the password and TOTP.
 //! Stage 3 makes the agent a system service.
 
+// Used by `dev-setup` now and by the session manager from step 4 on.
+#[cfg_attr(not(feature = "dev-setup"), allow(dead_code))]
+mod auth_store;
 mod config;
+#[cfg(feature = "dev-setup")]
+mod dev_setup;
 mod identity;
 #[cfg(all(windows, feature = "dev-lan"))]
 mod lan;
@@ -43,6 +50,16 @@ fn main() {
     process::init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "dev-setup")]
+    if let Some((first, rest)) = args.split_first()
+        && first == "dev-setup"
+    {
+        if let Err(e) = dev_setup::run(rest) {
+            tracing::error!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(all(windows, feature = "dev-lan"))]
     let result = match args.split_first() {
         Some((first, rest)) if first == "signal" => run::run(rest),
