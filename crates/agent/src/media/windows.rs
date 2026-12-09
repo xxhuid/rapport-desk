@@ -175,3 +175,51 @@ impl FrameSource for DxgiSource {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use rapport_protocol::v1::QualityMode;
+
+    use super::DxgiSource;
+    use crate::media::quality::NATIVE;
+    use crate::media::{MediaPipeline, StreamLimits};
+
+    /// Real capture and encoding, several sessions in a row, each on a new
+    /// pipeline thread (the LAN mode's pattern). Needs a desktop session:
+    /// `cargo test -p rapport-agent --features dev-lan -- --ignored`.
+    #[test]
+    #[ignore = "needs a real desktop and GPU"]
+    fn sessions_in_a_row_get_video() {
+        // Shows which encoder was picked (`--nocapture`).
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        let p = MediaPipeline::new(|| Box::new(DxgiSource::new(30)));
+        let limits = StreamLimits {
+            max_kbps: 5_000,
+            start_kbps: 3_000,
+            max_height: NATIVE,
+            quality: QualityMode::QualityAuto,
+        };
+        for round in 0..3 {
+            let mut s = p.subscribe(1, limits, Instant::now());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let first = loop {
+                match s.video.try_recv() {
+                    Ok(f) => break f,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        panic!("round {round}: capture stopped (see the log)")
+                    }
+                    Err(_) => {
+                        assert!(Instant::now() < deadline, "round {round}: no frame");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            };
+            assert!(
+                first.keyframe,
+                "round {round}: first frame is not a keyframe"
+            );
+        }
+    }
+}

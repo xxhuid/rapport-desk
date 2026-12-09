@@ -11,25 +11,27 @@ use crate::{EncodedFrame, Encoder, EncoderBackend, EncoderConfig, EncoderError};
 use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Multithread, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer,
-    IMFActivate, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample,
-    IMFTransform, METransformHaveOutput, METransformNeedInput, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
-    MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager,
-    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateSample, MFMediaType_Video,
-    MFNominalRange_16_235, MFSTARTUP_FULL, MFSampleExtension_CleanPoint, MFStartup,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR,
-    eAVEncH264VProfile_High,
+    IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType,
+    IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
+    MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
+    MFCreateSample, MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_FULL,
+    MFSampleExtension_CleanPoint, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFTEnum2,
+    MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_UI4};
@@ -69,19 +71,90 @@ fn pack(hi: u32, lo: u32) -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
 
-/// Lists hardware H.264 encoders (NV12 in, H.264 out), best first.
-fn hardware_encoders() -> ComResult<Vec<IMFActivate>> {
-    let input = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_NV12,
-    };
-    let output = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
-    };
+/// The LUID of the adapter `device` was created on (the capture GPU).
+fn adapter_luid(device: &ID3D11Device) -> Option<LUID> {
+    let dxgi: IDXGIDevice = device.cast().ok()?;
+    // SAFETY: plain COM getters on a live device.
+    let desc = unsafe { dxgi.GetAdapter().ok()?.GetDesc().ok()? };
+    Some(desc.AdapterLuid)
+}
+
+fn type_info() -> (MFT_REGISTER_TYPE_INFO, MFT_REGISTER_TYPE_INFO) {
+    (
+        MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_NV12,
+        },
+        MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_H264,
+        },
+    )
+}
+
+/// Takes ownership of an activate array returned by `MFTEnum*`.
+///
+/// # Safety
+/// `list` must be null or a CoTaskMemAlloc'ed array of `count` entries.
+unsafe fn take_list(list: *mut Option<IMFActivate>, count: u32) -> Vec<IMFActivate> {
+    let mut out = Vec::new();
+    if !list.is_null() {
+        for i in 0..count as usize {
+            // SAFETY: `count` initialized entries (caller); we take ownership
+            // of each reference.
+            if let Some(a) = unsafe { std::ptr::read(list.add(i)) } {
+                out.push(a);
+            }
+        }
+        // SAFETY: array allocated by MF with CoTaskMemAlloc (caller).
+        unsafe { CoTaskMemFree(Some(list as *const _)) };
+    }
+    out
+}
+
+/// Hardware H.264 encoders (NV12 in, H.264 out) on the adapter `luid`,
+/// best first (`MFTEnum2`, Windows 10 1703+).
+///
+/// On laptops with two GPUs the screen is usually captured on the
+/// integrated one while the first encoder in the system list belongs to
+/// the discrete one; that encoder cannot use the capture device (field
+/// report: `ActivateObject` failed with E_UNEXPECTED on Iris Xe + RTX 4060).
+fn encoders_on_adapter(luid: LUID) -> ComResult<Vec<IMFActivate>> {
+    let (input, output) = type_info();
+    let mut attrs: Option<IMFAttributes> = None;
+    // SAFETY: out-pointer to a local.
+    unsafe { MFCreateAttributes(&mut attrs, 1) }.map_err(err("MFCreateAttributes"))?;
+    let attrs = attrs.ok_or_else(|| "no attribute store".to_string())?;
+    let mut blob = [0u8; 8];
+    blob[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
+    blob[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
+    // SAFETY: the blob is the LUID in memory layout, as MF expects.
+    unsafe { attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, &blob) }.map_err(err("ADAPTER_LUID"))?;
     let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
-    // SAFETY: out-pointers to locals; the array is freed below.
+    // SAFETY: out-pointers to locals; the array is taken over below.
+    unsafe {
+        MFTEnum2(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            Some(&input),
+            Some(&output),
+            &attrs,
+            &mut list,
+            &mut count,
+        )
+    }
+    .map_err(err("MFTEnum2"))?;
+    // SAFETY: returned by MFTEnum2 above.
+    Ok(unsafe { take_list(list, count) })
+}
+
+/// All hardware H.264 encoders (NV12 in, H.264 out), best first.
+fn all_encoders() -> ComResult<Vec<IMFActivate>> {
+    let (input, output) = type_info();
+    let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    // SAFETY: out-pointers to locals; the array is taken over below.
     unsafe {
         MFTEnumEx(
             MFT_CATEGORY_VIDEO_ENCODER,
@@ -93,19 +166,29 @@ fn hardware_encoders() -> ComResult<Vec<IMFActivate>> {
         )
     }
     .map_err(err("MFTEnumEx"))?;
-    let mut out = Vec::new();
-    if !list.is_null() {
-        for i in 0..count as usize {
-            // SAFETY: MFTEnumEx returned `count` initialized entries; we take
-            // ownership of each reference.
-            if let Some(a) = unsafe { std::ptr::read(list.add(i)) } {
-                out.push(a);
-            }
+    // SAFETY: returned by MFTEnumEx above.
+    Ok(unsafe { take_list(list, count) })
+}
+
+/// Candidates to try in order: the capture adapter's encoders first, then
+/// the rest of the system's (an encoder on another GPU rarely works with
+/// the capture device, but costs nothing to try).
+fn hardware_encoders(device: &ID3D11Device) -> ComResult<Vec<IMFActivate>> {
+    // Without the per-adapter list (older Windows) fall back to all.
+    let mut list = adapter_luid(device)
+        .and_then(|luid| encoders_on_adapter(luid).ok())
+        .unwrap_or_default();
+    let first_on_adapter = list.len();
+    for a in all_encoders()? {
+        let name = friendly_name(&a);
+        if !list[..first_on_adapter]
+            .iter()
+            .any(|b| friendly_name(b) == name)
+        {
+            list.push(a);
         }
-        // SAFETY: array allocated by MFTEnumEx with CoTaskMemAlloc.
-        unsafe { CoTaskMemFree(Some(list as *const _)) };
     }
-    Ok(out)
+    Ok(list)
 }
 
 fn friendly_name(a: &IMFActivate) -> String {
@@ -145,13 +228,35 @@ impl MfEncoder {
         Self::create(device, in_size, cfg).map_err(EncoderError::Failed)
     }
 
+    /// Tries each candidate encoder until one works with `device`.
     fn create(device: &ID3D11Device, in_size: (u32, u32), cfg: EncoderConfig) -> ComResult<Self> {
         startup()?;
-        let activate = hardware_encoders()?
-            .into_iter()
-            .next()
-            .ok_or_else(|| "no hardware H.264 encoder".to_string())?;
-        let name = friendly_name(&activate);
+        let candidates = hardware_encoders(device)?;
+        if candidates.is_empty() {
+            return Err("no hardware H.264 encoder".into());
+        }
+        let mut reasons = Vec::new();
+        for activate in candidates {
+            let name = friendly_name(&activate);
+            match Self::create_with(&activate, name.clone(), device, in_size, cfg.clone()) {
+                Ok(e) => return Ok(e),
+                Err(e) => {
+                    // SAFETY: releases what a failed activation may hold.
+                    let _ = unsafe { activate.ShutdownObject() };
+                    reasons.push(format!("{name}: {e}"));
+                }
+            }
+        }
+        Err(reasons.join("; "))
+    }
+
+    fn create_with(
+        activate: &IMFActivate,
+        name: String,
+        device: &ID3D11Device,
+        in_size: (u32, u32),
+        cfg: EncoderConfig,
+    ) -> ComResult<Self> {
         // SAFETY: activation of an enumerated MFT.
         let transform: IMFTransform =
             unsafe { activate.ActivateObject() }.map_err(err("ActivateObject"))?;
