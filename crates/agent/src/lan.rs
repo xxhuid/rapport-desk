@@ -124,6 +124,9 @@ pub fn run(args: Vec<String>) -> Res<()> {
             Ok(()) => println!("  session ended."),
             Err(e) => println!("  session failed: {e}"),
         }
+        if let Some(mb) = crate::media::windows::private_memory_mb() {
+            println!("  agent memory: {mb} MB");
+        }
         if opt.once {
             return Ok(());
         }

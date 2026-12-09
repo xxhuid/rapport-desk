@@ -41,6 +41,7 @@ impl FrameSource for DxgiSource {
             let setup = Instant::now();
             let mut cap = rapport_capture::windows::DxgiCapturer::new(Some(display_id))
                 .map_err(|e| e.to_string())?;
+            let capture_ms = setup.elapsed().as_millis();
             let d = cap.display().clone();
             let (w, h) = EncoderConfig::fit(d.width, d.height, max_height);
             let mut kbps = ctl.target_kbps();
@@ -60,7 +61,7 @@ impl FrameSource for DxgiSource {
             )
             .map_err(|e| e.to_string())?;
             tracing::info!(
-                "capture #{} {}x{} -> {w}x{h} via {} ({kbps} kbps), set up in {} ms",
+                "capture #{} {}x{} -> {w}x{h} via {} ({kbps} kbps), set up in {} ms (capture {capture_ms} ms)",
                 d.id,
                 d.width,
                 d.height,
@@ -178,6 +179,29 @@ impl FrameSource for DxgiSource {
     }
 }
 
+/// The process's private memory in MB (what Task Manager shows as
+/// "Memory"), logged per session to spot leaks across reconnects.
+pub fn private_memory_mb() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain struct of integers; zero is a valid value.
+    let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    let cb = u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>()).ok()?;
+    c.cb = cb;
+    // SAFETY: the pseudo handle of this process and a correctly sized
+    // out-struct (the EX layout extends the plain one).
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut c).cast::<PROCESS_MEMORY_COUNTERS>(),
+            cb,
+        )
+    };
+    (ok != 0).then_some(c.PrivateUsage as u64 / 1_000_000)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -203,7 +227,7 @@ mod tests {
             max_height: NATIVE,
             quality: QualityMode::QualityAuto,
         };
-        for round in 0..3 {
+        for round in 0..8 {
             let mut s = p.subscribe(1, limits, Instant::now());
             let deadline = Instant::now() + Duration::from_secs(10);
             let first = loop {
@@ -222,6 +246,9 @@ mod tests {
                 first.keyframe,
                 "round {round}: first frame is not a keyframe"
             );
+            drop(s);
+            std::thread::sleep(Duration::from_millis(200));
+            println!("round {round}: {:?} MB", super::private_memory_mb());
         }
     }
 }

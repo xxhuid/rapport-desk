@@ -19,7 +19,7 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer,
     IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType,
-    IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
+    IMFSample, IMFShutdown, IMFTransform, METransformHaveOutput, METransformNeedInput,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
     MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
     MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
@@ -28,7 +28,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateSample, MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_FULL,
     MFSampleExtension_CleanPoint, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID,
     MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFTEnum2,
     MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High,
@@ -213,6 +214,8 @@ pub struct MfEncoder {
     codec_api: Option<ICodecAPI>,
     converter: Converter,
     _manager: IMFDXGIDeviceManager,
+    /// Kept to shut the transform down on drop (see `Drop`).
+    activate: IMFActivate,
     need_input: u32,
     frame_index: u64,
     /// Capture times of frames fed but not yet output, oldest first.
@@ -362,6 +365,7 @@ impl MfEncoder {
             codec_api,
             converter,
             _manager: manager,
+            activate: activate.clone(),
             need_input: 0,
             frame_index: 0,
             in_flight: Default::default(),
@@ -552,6 +556,34 @@ fn read_sample(sample: &IMFSample) -> ComResult<(Vec<u8>, bool)> {
         let data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
         let _ = buffer.Unlock();
         Ok((data, keyframe))
+    }
+}
+
+impl Drop for MfEncoder {
+    /// Hardware MFTs run worker threads that hold the D3D device and their
+    /// surfaces until shut down: merely releasing the interfaces can leak
+    /// every session's encoder (field report: ~100 MB per reconnect on
+    /// Intel Quick Sync). Whoever calls `ActivateObject` must call
+    /// `ShutdownObject` (Media Foundation docs).
+    fn drop(&mut self) {
+        // SAFETY: end-of-stream messages, detaching the device manager and
+        // shutdown, on the transform this encoder owns; errors only mean the
+        // transform has less to clean up.
+        unsafe {
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            if let Ok(sd) = self.transform.cast::<IMFShutdown>() {
+                let _ = sd.Shutdown();
+            }
+            let _ = self.activate.ShutdownObject();
+        }
     }
 }
 
