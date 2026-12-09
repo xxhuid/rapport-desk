@@ -433,6 +433,52 @@ impl Manager {
         }
     }
 
+    /// Active sessions and their controllers' device IDs (for the
+    /// indicator), in a stable order.
+    pub fn active(&self) -> Vec<(SessionId, String)> {
+        let mut v: Vec<(SessionId, String)> = self
+            .sessions
+            .iter()
+            .filter(|(_, e)| e.phase == Phase::Active)
+            .map(|(id, e)| (*id, e.device.clone()))
+            .collect();
+        // The table is a hash map; sorted, the view does not flap.
+        v.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        v
+    }
+
+    /// The local user clicked "Disconnect" for `session` (security rule 5).
+    /// Its input stops at once; the session then says goodbye over DTLS.
+    /// One that does not end in time is stopped, as with a take-over, so
+    /// the button works even when the session task is stuck.
+    pub fn end_by_local_user(&self, session: &SessionId) {
+        let Some(e) = self.sessions.get(session) else {
+            return;
+        };
+        tracing::info!("session {session:?}: the local user ends it");
+        if self.shared.arbiter().revoke(*session)
+            && let Some(h) = &self.deps.host
+        {
+            h.inject(InputJob::ReleaseAll);
+        }
+        let _ = e.commands.send(Command::EndByLocalUser);
+        let (id, device, abort) = (*session, e.device.clone(), e.abort.clone());
+        let cleanup = self.cleanup();
+        tokio::spawn(async move {
+            // The session's own goodbye takes ~200 ms.
+            tokio::time::sleep(TAKE_OVER_WAIT).await;
+            cleanup
+                .force_end(
+                    id,
+                    &device,
+                    &abort,
+                    EndReason::LocalUser,
+                    ErrorCode::EndedByLocalUser,
+                )
+                .await;
+        });
+    }
+
     /// Ends every session (the agent is stopping) and waits briefly for
     /// them to hang up.
     pub async fn shutdown(&mut self) {

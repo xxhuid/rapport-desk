@@ -81,6 +81,25 @@ impl AgentConfig {
         Ok(cfg)
     }
 
+    /// Turns autostart on or off in the file (the tray's menu item). Only the
+    /// `autostart` line changes; comments and other settings stay.
+    pub fn set_autostart(path: &Path, on: bool) -> Result<(), ConfigError> {
+        let shown = path.display().to_string();
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: shown.clone(),
+            source,
+        })?;
+        let new = with_autostart(&text, on);
+        Self::parse(&new).map_err(|message| ConfigError::Invalid {
+            path: shown.clone(),
+            message,
+        })?;
+        std::fs::write(path, new).map_err(|source| ConfigError::Io {
+            path: shown,
+            source,
+        })
+    }
+
     /// The signaling addresses, validated.
     pub fn endpoints(&self) -> Result<Vec<Endpoint>, String> {
         self.signal_urls
@@ -90,9 +109,42 @@ impl AgentConfig {
     }
 }
 
+fn with_autostart(text: &str, on: bool) -> String {
+    let line = format!("autostart = {on}");
+    let mut found = false;
+    let mut out: Vec<String> = text
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with("autostart") && l.contains('=') {
+                found = true;
+                line.clone()
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect();
+    if !found {
+        out.push(line);
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autostart_line_is_rewritten_in_place() {
+        let t = with_autostart(TEMPLATE, false);
+        assert!(!AgentConfig::parse(&t).unwrap().autostart);
+        assert!(t.contains("# Start the agent when this user signs in."));
+        let t = with_autostart(&t, true);
+        assert!(AgentConfig::parse(&t).unwrap().autostart);
+        let t = with_autostart("signal_urls = []\n", false);
+        assert!(!AgentConfig::parse(&t).unwrap().autostart);
+    }
 
     #[test]
     fn template_parses_and_is_created() {

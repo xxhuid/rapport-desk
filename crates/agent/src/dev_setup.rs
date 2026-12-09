@@ -26,7 +26,6 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::auth_store;
-use crate::paths::AgentPaths;
 use crate::signal::DeviceIdStore;
 use crate::state::AgentState;
 
@@ -71,10 +70,7 @@ fn parse(args: &[String]) -> Res<(Command, Option<PathBuf>)> {
 
 pub fn run(args: &[String]) -> Res<()> {
     let (cmd, data_dir) = parse(args)?;
-    let paths = match data_dir {
-        Some(d) => AgentPaths::new(d),
-        None => AgentPaths::for_current_user().ok_or("cannot find the user data directory")?,
-    };
+    let paths = crate::run::open_data_dir(data_dir)?;
     let store: Arc<dyn SecretStore> = Arc::new(FileStore::for_current_user(paths.secrets_dir())?);
     auth_store::use_lock_file(paths.totp_lock_file());
     let key = crate::identity::load_or_create(&*store)?;

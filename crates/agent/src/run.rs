@@ -10,46 +10,85 @@ use rapport_crypto::IdentityKey;
 use rapport_keystore::{FileStore, SecretStore};
 use rapport_protocol::v1::{Platform, VersionInfo};
 use rapport_protocol::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::config::AgentConfig;
+use crate::logging::LogFiles;
 use crate::paths::AgentPaths;
 use crate::sessions::hooks::{AllowAll, LogAudit, MemoryLimiter};
 use crate::sessions::host::Host;
 use crate::sessions::incoming::SessionOptions;
 use crate::sessions::manager::{Deps, Manager};
-use crate::signal::{self, ClientConfig, DeviceIdStore, SignalEvent, Timing};
+use crate::shell::{Notice, ShellCommand, View, ViewStatus};
+use crate::signal::{
+    self, ClientConfig, DeviceIdStore, OfflineReason, SignalEvent, Status, Timing,
+};
 use crate::state::AgentState;
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const EVENT_QUEUE: usize = 256;
 
+#[derive(Debug, Default, PartialEq)]
 struct Options {
     data_dir: Option<PathBuf>,
+    /// Started by the Run entry at sign-in (design §8.3).
+    autostart: bool,
 }
 
 fn options(args: &[String]) -> Res<Options> {
-    let mut o = Options { data_dir: None };
+    let mut o = Options::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--data-dir" => {
                 o.data_dir = Some(it.next().ok_or("--data-dir needs a value")?.into());
             }
+            "--autostart" => o.autostart = true,
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
     Ok(o)
 }
 
-pub fn run(args: &[String]) -> Res<()> {
+pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
     let opt = options(args)?;
-    let paths = match opt.data_dir {
-        Some(d) => AgentPaths::new(d),
-        None => AgentPaths::for_current_user().ok_or("cannot find the user data directory")?,
+    // Before the data directory is touched: two agents must not migrate
+    // or use the same files at once (design §8.3).
+    let Some(_instance) = single_instance(opt.data_dir.as_deref()) else {
+        tracing::info!("another agent is already running; exiting");
+        show_message(&localizer().format("agent-already-running", None), false);
+        return Ok(());
     };
+    // The Run entry starts the program without `--data-dir`: only the
+    // default installation manages it.
+    let manages_autostart = opt.data_dir.is_none() && !cfg!(debug_assertions);
+    let paths = open_data_dir(opt.data_dir)?;
+    if let Err(e) = logs.set_dir(&paths.logs_dir()) {
+        tracing::warn!(
+            "cannot write log files to {}: {e}",
+            paths.logs_dir().display()
+        );
+    }
+    // The version line in `main` came before the log files were known.
+    tracing::info!(
+        "{} {}, data directory {}{}",
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        paths.dir().display(),
+        if opt.autostart {
+            " (started at sign-in)"
+        } else {
+            ""
+        }
+    );
     let cfg = AgentConfig::load_or_create(&paths.config_file())?;
+    if manages_autostart {
+        // Every start: a moved program gets its path corrected.
+        if let Err(e) = crate::autostart::apply(cfg.autostart) {
+            tracing::warn!("cannot update the autostart entry: {e}");
+        }
+    }
     let store: Arc<dyn SecretStore> = Arc::new(FileStore::for_current_user(paths.secrets_dir())?);
     crate::auth_store::use_lock_file(paths.totp_lock_file());
     let key = Arc::new(crate::identity::load_or_create(&*store)?);
@@ -67,23 +106,88 @@ pub fn run(args: &[String]) -> Res<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(async {
-        let deps = Deps {
-            key: key.clone(),
-            store,
-            version: version_info(),
-            host: platform_host(),
-            access: Arc::new(AllowAll),
-            limiter: Arc::new(MemoryLimiter::default()),
-            audit: Arc::new(LogAudit),
-            options: SessionOptions::default(),
+    let deps = Deps {
+        key: key.clone(),
+        store,
+        version: version_info(),
+        host: platform_host(),
+        access: Arc::new(AllowAll),
+        limiter: Arc::new(MemoryLimiter::default()),
+        audit: Arc::new(LogAudit),
+        options: SessionOptions::default(),
+    };
+    let state = Arc::new(state);
+    let stop = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(windows)]
+    {
+        // The window procedure runs on this (main) thread; the agent on a
+        // runtime thread. They meet only in `ShellLink` / `UiContext`.
+        let (commands_tx, commands) = mpsc::unbounded_channel();
+        let (view_tx, view) = watch::channel(View::default());
+        let link = ShellLink {
+            commands,
+            view: view_tx,
         };
-        serve(client, key, Arc::new(state), deps, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await;
-    });
+        let ctx = crate::ui::UiContext {
+            commands: commands_tx,
+            view,
+            localizer: localizer(),
+            logs_dir: paths.logs_dir(),
+            config_file: paths.config_file(),
+            autostart: cfg.autostart,
+            manages_autostart,
+        };
+        let agent = std::thread::Builder::new()
+            .name("agent".into())
+            .spawn(move || rt.block_on(serve(client, key, state, deps, Some(link), stop)))?;
+        // Returns when the user quits or the agent stopped. Without a shell
+        // (no indicator: security rule 5) the agent stops too, since
+        // dropping `ctx` closes the command channel.
+        crate::ui::windows::run(ctx);
+        if agent.join().is_err() {
+            return Err("the agent thread failed".into());
+        }
+    }
+    // Other platforms get their shell with stage 3.
+    #[cfg(not(windows))]
+    rt.block_on(serve(client, key, state, deps, None, stop));
     Ok(())
+}
+
+fn localizer() -> rapport_i18n::Localizer {
+    rapport_i18n::Localizer::new(rapport_i18n::system_locale())
+}
+
+/// The single-instance lock; `None` if another agent holds it.
+#[cfg(windows)]
+fn single_instance(data_dir: Option<&std::path::Path>) -> Option<crate::ui::windows::Instance> {
+    crate::ui::windows::single_instance(&crate::shell::instance_name(data_dir))
+}
+
+/// Other platforms: stage 3 (their service managers keep one instance).
+#[cfg(not(windows))]
+fn single_instance(_data_dir: Option<&std::path::Path>) -> Option<()> {
+    Some(())
+}
+
+/// A message for the user: a dialog in windowless release builds; the log
+/// (console) has it otherwise.
+fn show_message(text: &str, error: bool) {
+    #[cfg(windows)]
+    if !cfg!(debug_assertions) {
+        crate::ui::windows::message_box(&localizer().format("app-name", None), text, error);
+    }
+    let _ = (text, error);
+}
+
+/// The agent could not start (called by `main`).
+pub fn show_start_error(error: &str) {
+    let mut args = rapport_i18n::Args::new();
+    args.set("error", error.to_owned());
+    show_message(&localizer().format("agent-start-failed", Some(&args)), true);
 }
 
 #[cfg(windows)]
@@ -95,6 +199,31 @@ fn platform_host() -> Option<Arc<Host>> {
 #[cfg(not(windows))]
 fn platform_host() -> Option<Arc<Host>> {
     None
+}
+
+/// The data directory: `--data-dir` as given, or the default for this
+/// build (created, checked, and filled from the old location once).
+pub fn open_data_dir(arg: Option<PathBuf>) -> Res<AgentPaths> {
+    if let Some(d) = arg {
+        let paths = AgentPaths::new(d);
+        crate::paths::prepare(&paths, None)?;
+        return Ok(paths);
+    }
+    let d = crate::paths::defaults()?;
+    crate::paths::prepare(&d.data, d.restrict.as_deref())?;
+    if let Some(legacy) = &d.legacy {
+        let open = |dir: &std::path::Path| -> Result<Box<dyn SecretStore>, rapport_keystore::KeystoreError> {
+            Ok(Box::new(FileStore::for_current_user(dir)?))
+        };
+        if crate::migrate::migrate(legacy, &d.data, &open)? == crate::migrate::Outcome::Moved {
+            tracing::info!(
+                "moved the agent data from {} to {}",
+                legacy.dir().display(),
+                d.data.dir().display()
+            );
+        }
+    }
+    Ok(d.data)
 }
 
 pub fn version_info() -> VersionInfo {
@@ -114,38 +243,126 @@ pub fn version_info() -> VersionInfo {
     }
 }
 
-/// Runs until `shutdown` completes or the signaling client stops for good.
+/// The shell's side of the agent: its commands and the view it shows.
+pub struct ShellLink {
+    pub commands: mpsc::UnboundedReceiver<ShellCommand>,
+    pub view: watch::Sender<View>,
+}
+
+/// Keeps the shell's [`View`] current.
+struct ViewKeeper {
+    link: Option<ShellLink>,
+    view: View,
+    notices: u64,
+}
+
+impl ViewKeeper {
+    fn publish(&mut self) {
+        if let Some(l) = &self.link {
+            let v = self.view.clone();
+            l.view.send_if_modified(|cur| {
+                let changed = *cur != v;
+                *cur = v;
+                changed
+            });
+        }
+    }
+
+    fn notice(&mut self, n: Notice) {
+        self.notices += 1;
+        self.view.notice = Some((self.notices, n));
+    }
+
+    fn on_status(&mut self, status: &Status) {
+        let before = self.view.status;
+        self.view.status = match status {
+            Status::Connecting => ViewStatus::Connecting,
+            Status::Online { device_id } => {
+                self.view.device_id = Some(device_id.clone());
+                ViewStatus::Online
+            }
+            Status::Offline(r) => ViewStatus::Offline(*r),
+        };
+        if before != self.view.status {
+            match self.view.status {
+                ViewStatus::Offline(OfflineReason::Revoked) => self.notice(Notice::Revoked),
+                ViewStatus::Offline(OfflineReason::UpgradeRequired) => {
+                    self.notice(Notice::UpgradeRequired)
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Runs until `shutdown` completes, the shell asks to quit, or the
+/// signaling client stops for good.
 pub async fn serve(
     cfg: ClientConfig,
     key: Arc<IdentityKey>,
     ids: Arc<dyn DeviceIdStore>,
     deps: Deps,
+    shell: Option<ShellLink>,
     shutdown: impl Future<Output = ()>,
 ) {
+    let known_id = ids.device_id();
     let (ev_tx, mut ev_rx) = mpsc::channel(EVENT_QUEUE);
     let (signal, _task) = signal::spawn(cfg, key, ids, ev_tx);
+    let mut status = signal.status();
     let mut manager = Manager::new(deps, signal);
+    let mut keeper = ViewKeeper {
+        view: View {
+            device_id: known_id,
+            ..Default::default()
+        },
+        link: shell,
+        notices: 0,
+    };
+    keeper.publish();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            () = &mut shutdown => {
-                tracing::info!("shutting down");
-                manager.shutdown().await;
-                return;
+            () = &mut shutdown => break,
+            cmd = next_command(&mut keeper.link) => match cmd {
+                Some(ShellCommand::EndSession(id)) => manager.end_by_local_user(&id),
+                Some(ShellCommand::Quit) | None => break,
+            },
+            changed = status.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let s = status.borrow_and_update().clone();
+                keeper.on_status(&s);
             }
             ev = ev_rx.recv() => match ev {
-                Some(ev) => on_event(&mut manager, ev),
-                None => {
-                    manager.shutdown().await;
-                    return;
+                Some(ev) => {
+                    if let Some(n) = on_event(&mut manager, ev) {
+                        keeper.notice(n);
+                    }
                 }
+                None => break,
             },
             Some(msg) = manager.next() => manager.on_session(msg),
         }
+        keeper.view.sessions = manager.active();
+        keeper.publish();
+    }
+    tracing::info!("shutting down");
+    manager.shutdown().await;
+    keeper.view.sessions.clear();
+    keeper.publish();
+}
+
+/// The shell's next command; never resolves without a shell.
+async fn next_command(link: &mut Option<ShellLink>) -> Option<ShellCommand> {
+    match link {
+        Some(l) => l.commands.recv().await,
+        None => std::future::pending().await,
     }
 }
 
-fn on_event(manager: &mut Manager, ev: SignalEvent) {
+/// Handles a signaling event; returns a notice for the shell, if any.
+fn on_event(manager: &mut Manager, ev: SignalEvent) -> Option<Notice> {
     match ev {
         SignalEvent::Envelope(env) => manager.on_envelope(env),
         SignalEvent::TurnCredentials(t) => manager.on_turn(t),
@@ -157,15 +374,20 @@ fn on_event(manager: &mut Manager, ev: SignalEvent) {
         SignalEvent::Presence(p) => tracing::debug!("presence of {}: {}", p.device_id, p.online),
         SignalEvent::ClockSkew { seconds } => {
             tracing::warn!("system clock is off by {seconds} s; TOTP checks will fail");
+            return Some(Notice::ClockSkew { seconds });
         }
         SignalEvent::DeviceIdAssigned {
             previous,
             device_id,
         } => match previous {
-            Some(old) => tracing::warn!("device ID changed from {old} to {device_id}"),
+            Some(old) => {
+                tracing::warn!("device ID changed from {old} to {device_id}");
+                return Some(Notice::DeviceIdChanged { device_id });
+            }
             None => tracing::info!("registered as device {device_id}"),
         },
     }
+    None
 }
 
 #[cfg(test)]

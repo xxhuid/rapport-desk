@@ -72,9 +72,10 @@ rapport-agent（当前用户，阶段 2）
 
 - **第 1–4 步**：默认 `%LOCALAPPDATA%\Rapport\agent\`，可用 `--data-dir` 指定。
 - **第 5 步起**：release 构建默认改为 `<程序所在目录>\data\machine\`（目录结构与阶段 3 相同，只是还用 DPAPI 用户级，5.2）。目录由 `GetModuleFileNameW` 推出，不看工作目录。程序目录不可写时报错退出并提示用 `--data-dir`，**不回退到 C 盘**。
-  - 调试构建仍默认 `%LOCALAPPDATA%\Rapportgent\`：调试版的程序在 `target\debug\` 下，`cargo clean` 会把设备身份一起删掉。
+  - 调试构建仍默认 `%LOCALAPPDATA%\Rapport\agent\`：调试版的程序在 `target\debug\` 下，`cargo clean` 会把设备身份一起删掉。
   - 创建 `data\` 时把权限设为**仅当前用户和 SYSTEM**。D 盘等非系统盘上新建的文件夹默认允许所有登录用户修改，同一台电脑的其他用户可能改掉 `agent.toml`（如信令地址）或换掉程序。机密本身有 DPAPI 用户级保护，别的用户解不开。阶段 3 由安装程序按 `security.md` 5.3.1 统一设置。
   - 一次性迁移：新位置没有 `state.toml`、旧位置 `%LOCALAPPDATA%\Rapport\agent\` 有数据时，把旧数据整体搬过来（同一用户、DPAPI 用户级，文件直接移动即可解开；附加熵只与机密名称有关，与路径无关）。新旧位置可能不在同一个盘，所以按"复制 → 在新位置解开设备密钥确认无误 → 删除旧目录"的顺序做，中途断电最多留下两份，不会丢；日志记一条。设备密钥不变，设备 ID 不变。
+    - 实现细节：先复制到目标旁边的 `machine.migrating\`，核对设备密钥后在里面写一个 `.verified` 标记，再逐项移入目标。下次启动看到带标记的暂存目录，就接着把剩下的移完（目标里此时可能只有一部分，不能凭"已有设备密钥"判定迁移完成）；没有标记的暂存目录说明复制没做完，删掉重来。数据移好后旧目录删不掉（文件被占用）只记警告，不影响启动。
   - `--data-dir` 继续保留，供一台电脑跑多个被控端做测试。
 
 下表的相对路径以数据目录为准。
@@ -120,7 +121,7 @@ pub trait SecretStore: Send + Sync {
 
 每次校验都**从存储重新读取**状态，并在进程内加锁完成"读取 → 校验 → 落盘"，不信任内存里的旧副本。否则两个同时进行的会话各持一份旧状态，同一个验证码能被用两次，已用过的恢复码也会被另一份旧列表写回而"复活"（PR #34 安全审查 H1）。
 
-进程内的锁管不到另一个进程：`dev-setup` 和正在运行的 agent 同时改 TOTP 时，agent 可能把旧记录写回去，撤销刚做的"重新生成"（复审 R1）。第 4 步起，进程内的锁之外再加一把**文件锁**：凡是读写 TOTP 记录的进程，都先对 `secrets	otp.lock` 加独占锁（`std::fs::File::lock`，进程退出或崩溃时由系统自动释放），agent 和 `dev-setup` 因此互斥，`dev-setup` 也不再要求先停掉 agent。密码和 TOTP 设置每次连接都重新读取，改完不用重启 agent。2.7 的设置界面经 IPC 交给 agent 进程完成，走的是同一套锁。
+进程内的锁管不到另一个进程：`dev-setup` 和正在运行的 agent 同时改 TOTP 时，agent 可能把旧记录写回去，撤销刚做的"重新生成"（复审 R1）。第 4 步起，进程内的锁之外再加一把**文件锁**：凡是读写 TOTP 记录的进程，都先对 `secrets\totp.lock` 加独占锁（`std::fs::File::lock`，进程退出或崩溃时由系统自动释放），agent 和 `dev-setup` 因此互斥，`dev-setup` 也不再要求先停掉 agent。密码和 TOTP 设置每次连接都重新读取，改完不用重启 agent。2.7 的设置界面经 IPC 交给 agent 进程完成，走的是同一套锁。
 
 ## 5. 信令客户端
 
@@ -373,15 +374,16 @@ pub struct Subscription {
 
 ### 8.1 托盘
 
-用 `tray-icon` crate（Tauri 团队维护，MIT/Apache-2.0，三平台都支持）。
+直接用 Win32（`Shell_NotifyIconW`，经 `windows-sys`），不引入 `tray-icon` crate（第 10 节决定 4 的调整，第 5 步实现时定）：只有一个图标、一个菜单，`windows-sys` 已经在用，少一个依赖；macOS / Linux 的托盘到阶段 3 再选。界面文字和状态判断写在平台无关的 `shell.rs`，三平台都测；`ui/windows.rs` 只负责画。
 
-**图标三种状态**：在线、离线（正在重连）、正在被控制。
+**图标三种状态**：在线（绿）、离线或正在连接（灰）、正在被控制（橙，带白心）。资源管理器重启后自动重新添加图标。
 
 **菜单**
 - 设备 ID（`3-4-4` 分组；点击复制）
 - 状态
-- 断开当前会话（只在会话中显示）
-- 查看日志文件夹
+- 结束远程控制（只在会话中显示）
+- 打开日志文件夹
+- 登录时自动启动（勾选项；用 `--data-dir` 启动或调试构建时变灰，见 8.3）
 - 退出
 
 **提示气泡**：时钟偏差、设备被吊销、需要升级、设备 ID 变更。
@@ -391,7 +393,9 @@ pub struct Subscription {
 - 置顶小窗，用 Win32 自绘（`windows-sys`），显示：
   - "正在被远程控制"和对方设备 ID；
   - "断开"按钮：点击后对该会话执行 `ReleaseAll` → `Hangup{ENDED_BY_LOCAL_USER}`。
+    - 管理器先在仲裁器里撤销该会话的输入权（之后到达的键鼠一律丢弃），再通知会话任务经 DTLS 道别；会话任务 2 秒内没有结束，就和"接替"一样由管理器中止任务、代为松开按键，并经信令补发 `Hangup{ENDED_BY_LOCAL_USER}`。会话任务卡住时按钮照样有效。
 - 有活动会话就显示；会话被替换时换成新的对方 ID。
+- 托盘线程和 agent 之间只有两条通道：agent → 界面是 `watch` 里的整份状态（界面每 200 ms 看一次有没有变化），界面 → agent 是命令（结束会话、退出）。界面没能创建时 agent 也随之退出：没有提示窗就不接受远程控制。
 - 设置 `WDA_EXCLUDEFROMCAPTURE`，不进入采集画面，以免挡住控制端的视野。这一行代价很小，提前到阶段 2 做。
 - 防关闭、只响应本机物理输入（`security.md` 5.4）在阶段 3 和低级钩子一起做。
 
@@ -399,17 +403,22 @@ pub struct Subscription {
 
 **单实例**
 - 命名互斥体 `Local\rapport-agent`。第二个实例启动时直接退出，并提示"已在运行"。
+- 用 `--data-dir` 启动时，互斥体名后面加上数据目录的哈希（`Local\rapport-agent-<16 位十六进制>`）：同一个数据目录只能有一个 agent，不同目录可以并存（4.1 的多被控端测试）。
+- 在打开数据目录、做迁移之前检查，两个实例不会同时迁移或写同一批文件。
 
 **自启动**
-- 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值为当前程序路径加 `--autostart`。
-- 由 `agent.toml` 的 `autostart`（默认开）控制，每次启动时校正路径，托盘菜单可以关闭。
+- 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值名 `Rapport Agent`，值为带引号的当前程序路径加 `--autostart`。
+- 由 `agent.toml` 的 `autostart`（默认开）控制，每次启动时校正路径，托盘菜单可以关闭（同时改写 `agent.toml` 里那一行，其他内容和注释不动）。
+- 只有 release 构建、且没用 `--data-dir` 时才管理这个值：Run 里的命令不带 `--data-dir`，调试版的程序在 `target\` 下，都不该写进去。
 
 **无控制台窗口**
-- release 构建使用 `windows_subsystem = "windows"`，不弹控制台。
-- `--console` 参数用于开发时看日志。
+- release 构建使用 `windows_subsystem = "windows"`，不弹控制台；启动失败、"已在运行"用消息框提示。
+- `--console` 参数：附加到启动它的控制台（没有就新开一个），日志同时输出到那里。调试构建始终有控制台。
 
 **日志**
-- `tracing-appender` 按天滚动写到数据目录下的 `logs\`（4.1；默认 `<程序所在目录>\data\machine\logs\`），保留 14 天且总量不超过 50 MB，真机测试时把这个目录打包发回。
+- 自己写一个按天分文件的写入器（`logging.rs`），不引入 `tracing-appender`（第 10 节决定 4 的调整）：要同时限制天数和总量，`tracing-appender` 只能按个数保留。
+- 文件 `logs\agent-YYYY-MM-DD.log`（UTC 日期，行内时间也是 UTC），在数据目录下（4.1；默认 `<程序所在目录>\data\machine\logs\`）。保留 14 天且总量不超过 50 MB：当天的文件最多 10 MB，写满后记一行说明并停写；换天时删掉超出天数的旧文件，再从最旧的删起，直到之前各天合计不超过 40 MB。磁盘写满等错误不影响 agent 运行。
+- 真机测试时把这个目录打包发回。
 - 只记元数据：设备 ID、会话 ID、消息类型、结果码、耗时。
 
 **定时器**
@@ -501,7 +510,7 @@ rapport-agent dev-setup show-id
 | 1 | `SecretStore` 放在新 crate `crates/keystore`（`rapport-keystore`） | 采用；AGENTS.md 第 2 节（允许放平台代码的 crate）和第 4 节（目录结构）已同步更新 | A 和控制端都要用 DPAPI；放进 `agent` 的话，控制端就得依赖整个 agent |
 | 2 | 认证握手状态机放在 `crates/session` 的 `establish` 模块，A、C 两端都在 2.4 实现 | 采用 | `session` 本来就负责"会话状态机"；C 端写一次，2.4 的测试和 2.6 共用 |
 | 3 | 2.7 之前用 `dev-setup` 命令行设置密码和 TOTP，release 构建不带 | 采用 | 2.4 要能独立测试认证，不必等界面 |
-| 4 | 新增依赖：`tokio-tungstenite`（客户端 + rustls）、`rustls-platform-verifier`、`tray-icon`、`tracing-appender`；`windows-sys` 加 DPAPI、注册表、窗口相关的 feature | 采用 | 都是 MIT/Apache-2.0，维护活跃；实现时由 `cargo deny` 复核 |
+| 4 | 新增依赖：`tokio-tungstenite`（客户端 + rustls）、`rustls-platform-verifier`、`tray-icon`、`tracing-appender`；`windows-sys` 加 DPAPI、注册表、窗口相关的 feature | 采用；第 5 步实现时 `tray-icon`、`tracing-appender` 改为不引入（8.1、8.3），只用 `windows-sys` 的相应 feature | 都是 MIT/Apache-2.0，维护活跃；实现时由 `cargo deny` 复核 |
 | 5 | 明文 `ws://` 只允许回环地址 | 采用 | 开发测试需要；正式连接一律 `wss` |
 | 6 | 登录收到"设备未知"时，用同一把密钥自动重新注册 | 采用 | 信令换库后无需人工处理；身份是公钥，ID 变化不影响安全，只提示用户 |
 | 7 | **2.4 加入 2.18 的安全审查名单** | 采用 | 2.4 实现了 A 端认证流程（失败计数时机、TOTP、持有证明、指纹核对），属于 AGENTS 第 6 条第 8 项的"鉴权"；原名单（2.1、2.2、2.5、2.8、2.9）里没有它 |
