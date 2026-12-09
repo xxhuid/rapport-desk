@@ -281,6 +281,7 @@
   5. 中继节点列表来自配置文件（目前只有优化线路 VPS 一台）；择优算法留到阶段 4。
   6. 依赖：`axum`（HTTP/WebSocket）、`rusqlite`（内置 SQLite，存在服务器上）、自写令牌桶（做成接口，将来多台信令共享计数时换成 Redis 等实现）；测试用 `tokio-tungstenite`。
   7. 配置用 TOML 文件；TURN 密钥（新旧两把）从单独文件读取，不进仓库、不进日志。
+- **补做：邀请码注册**（ADR 0004 第一部分，ADR 确认后做；改 `proto/` 见 5.4）：`registration = invite | open`；生成邀请码的命令行（次数、有效期、备注）；只存 SHA-256；按邀请码查出并批量吊销设备。被控端注册时收到 `INVITE_REQUIRED` 要提示输入邀请码（托盘弹窗在 2.4 第 5 步之后做，之前用命令行参数 `--invite`），不自动重试，"设备未知时自动重新注册"的路径同样如此。
 
 #### 2.4 被控端常驻进程与信令客户端 `crates/agent`
 
@@ -418,7 +419,9 @@
 | `NoticeKind` 新增"对方窗口以管理员身份运行" | 2.20 | 只增枚举值 |
 | `ErrorCode` 新增 `IN_USE_BY_OTHER = 37`、`TAKEN_OVER = 64`；`NoticeKind` 新增 `CONTROL_TAKEN_OVER`、`LOCAL_INPUT_ACTIVE`、`INPUT_HELD_BY_OTHER`（协议 6.9；后两个阶段 3 / 后期才用到，一并加入）。**已完成**（2026-12-04 负责人确认） | 2.4、2.6 | 只增枚举值 |
 
-其他消息（信令、认证、密封、ICE）`proto/` 中已有。实现中如发现还缺字段，单独提出确认。
+| `Register.invite_code = 3`；`ErrorCode` 新增 `INVITE_REQUIRED = 27`、`INVITE_INVALID = 28`（ADR 0004 第一部分，**待负责人确认**） | 2.3 补做 | 只增字段和枚举值 |
+
+其他消息（信令、认证、密封、ICE）`proto/` 中已有。ADR 0004 第三部分的版本门槛（`PEER_UPDATE_REQUIRED = 38`、`PEER_VERSION_UNSAFE = 39`、`LoggedIn.update_required` 等）随签名更新在阶段 3 再提。实现中如发现还缺字段，单独提出确认。
 
 ### 5.5 负责人要准备的
 

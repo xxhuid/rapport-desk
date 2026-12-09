@@ -119,10 +119,19 @@ login_sig    = Ed25519.sign(device_sk, "rapport/v1/login"    ‖ server_nonce �
 
 | 方向 | 消息 | 校验 |
 |---|---|---|
-| 设备 → S | `Register{device_pk, register_sig}` | S 验签；同一 IP 每小时最多 5 次注册 |
+| 设备 → S | `Register{device_pk, register_sig, invite_code}` | S 验签；校验邀请码；同一 IP 每小时最多 5 次注册（含邀请码错误） |
 | S → 设备 | `Registered{device_id}` | 设备持久化 ID；**之后的连接一律走登录** |
 
 注册成功即视为已上线，不需要再发 `Login`。
+
+**邀请码**（ADR 0004 第一部分；**提议**，`proto/` 改动待负责人确认）：
+
+- 信令配置 `registration = invite | open`，默认 `invite`。`invite` 模式下没有有效邀请码不能注册：缺少 → `INVITE_REQUIRED`；无效、过期或次数用完 → `INVITE_INVALID`（不区分）。`open` 模式忽略该字段。
+- 格式：16 个字符，字符集同临时密码（`security.md` 4.3），显示为 `XXXX-XXXX-XXXX-XXXX`；客户端发送前去掉空格和 `-` 并转大写。
+- S 只存 SHA-256（常量时间比较）、剩余次数、过期时间 `expires_at_s`；验证通过后剩余次数减一，并记录"哪个邀请码注册了哪台设备"。
+- 已注册的公钥再次 `Register` 时直接返回原 ID（注册按公钥幂等），不需要也不消耗邀请码。
+- 邀请码不参与签名，也不代表任何控制权，只是防止陌生人使用信令和中继。按机密对待：不进日志。
+- 客户端收到 `INVITE_REQUIRED` 后提示用户输入邀请码，然后重连并重新注册；不自动重试（包括"设备未知时自动重新注册"的路径）。
 
 **上线（登录）**
 
@@ -190,6 +199,12 @@ PeerEnvelope{ session_id, from_device_id, to_device_id, body(oneof) }
 
 - S 支持一个 major 区间 `[min_major, max_major]`。客户端 major 不在区间 → `PROTOCOL_UNSUPPORTED`。
 - `client_version < min_client_version` → `UPGRADE_REQUIRED`（应急停用，见 PROJECT_BRIEF 7.7），`Error.args` 带 `download_url`。
+- 以下按角色、平台的门槛为 ADR 0004 第三部分的**提议**，`proto/` 改动待负责人确认：
+  - 最低版本按角色（控制端 / 被控端）和平台分别设置。`ServerHello.min_client_version` 保留为全局下限，按角色、平台的门槛由 S 在登录时判断。
+  - **控制端**低于门槛：允许登录，发起连接时回 `UPGRADE_REQUIRED`，`Error.args` 带 `download_url`。
+  - **被控端**低于门槛：**仍允许登录**（否则无人值守设备更新失败后就无法再被修复），`LoggedIn.update_required = true` 并带 `latest_version`；S 不向它转发连接请求，向发起方回 `PEER_UPDATE_REQUIRED`。被控端收到后立即检查更新。
+    - 防止泄露"这台设备是有漏洞的旧版本"：只有发起方近 30 天与该设备成功建立过会话、或与它同属一个账号时才回 `PEER_UPDATE_REQUIRED`，否则统一回 `PEER_OFFLINE`（同第 10 节对 `PEER_NOT_FOUND` 的处理）。
+  - 更新检查不依赖信令：客户端自己从镜像获取离线签名的发布清单（`security.md` 7.2）。
 
 ### 5.3 两端之间协商
 
@@ -197,6 +212,7 @@ PeerEnvelope{ session_id, from_device_id, to_device_id, body(oneof) }
 - major 不同 → A 回 `ConnectReject{PROTOCOL_UNSUPPORTED}`，C 提示"对方版本过旧/过新，请升级"并说明是哪一方。
 - 会话使用的能力 = **双方 features 的交集**；编码格式取交集中优先级最高的（AV1 > H.265 > H.264，H.264 必须支持）。
 - **防降级**：`ConnectRequest`、`ConnectAccept` 的完整字节进入 PAKE 转录哈希（7.1），信令篡改任何一方的版本或特性都会导致密钥确认失败。
+- **安全底线**（ADR 0004 第三部分，提议）：双方各自保存已验证的发布清单中最大的 `min_safe_version`（`security.md` 7.2）。对方 `client_version` 低于它 → 拒绝会话，回 `PEER_VERSION_UNSAFE`。版本号在转录哈希里，信令无法伪造。本机自己低于底线时不发起也不接受会话。
 - **安全策略不参与协商**：要不要密码、要不要 TOTP、是否允许受信任设备，全由 A 本地配置决定，与对方声明的特性无关。
 
 ## 6. 建立连接
@@ -626,6 +642,8 @@ FileCancel{ transfer_id, reason }
 | | 24 | `REPLACED_BY_NEW_LOGIN` | 同一 ID 在别处登录 |
 | | 25 | `ID_EXHAUSTED` | 分配 ID 失败 |
 | | 26 | `REGISTRATION_TIMEOUT` | 握手未在 10 秒内完成 |
+| | 27 | `INVITE_REQUIRED` | 注册需要邀请码，提示用户输入（ADR 0004，提议） |
+| | 28 | `INVITE_INVALID` | 邀请码无效、过期或已用完（不区分；ADR 0004，提议） |
 | 连接 | 30 | `PEER_OFFLINE` | 目标不在线 |
 | | 31 | `PEER_NOT_FOUND` | 目标 ID 不存在（与 30 区分会泄露"该 ID 存在"，**信令对外统一返回 30**，31 只在内部使用） |
 | | 32 | `NOT_ALLOWED` | 不在对方白名单 |
@@ -634,6 +652,8 @@ FileCancel{ transfer_id, reason }
 | | 35 | `SESSION_UNKNOWN` | 会话不存在或已过期 |
 | | 36 | `CONNECT_TIMEOUT` | 建立阶段超时 |
 | | 37 | `IN_USE_BY_OTHER` | 对方正在被其他控制端操作（6.9 第 3 条），稍后手动重试 |
+| | 38 | `PEER_UPDATE_REQUIRED` | 对方版本低于门槛，正在等待升级（ADR 0004，提议） |
+| | 39 | `PEER_VERSION_UNSAFE` | 对方版本低于安全底线（发布清单），拒绝会话；提示哪一方需要升级（ADR 0004，提议） |
 | 认证 | 40 | `AUTH_FAILED` | 密码错误（不区分"密码错"和"没有设置密码"） |
 | | 41 | `AUTH_LOCKED` | 已锁定，带 `retry_after_s` |
 | | 42 | `TOTP_REQUIRED` | 需要二次验证码 |
@@ -669,6 +689,7 @@ FileCancel{ transfer_id, reason }
 | 剪贴板文本 | 1 MiB |
 | 光标形状 | 256×256 |
 | 上线订阅 | 每设备 20 个，仅限 24 小时内完成过认证的设备，期满自动失效 |
+| 邀请码 | 16 个字符；默认 1 次、7 天有效 |
 | 每设备会话 / 每目标未应答 / 每对未应答 | 16 / 8 / 2（信令防滥用上限） |
 | A 的活动会话（6.9） | 1 |
 | 远程输入权空闲释放 `REMOTE_IDLE_RELEASE`（6.9） | 5 秒 |
@@ -717,6 +738,8 @@ enum ErrorCode {
   REPLACED_BY_NEW_LOGIN = 24;
   ID_EXHAUSTED = 25;
   REGISTRATION_TIMEOUT = 26;
+  INVITE_REQUIRED = 27;           // 提议（ADR 0004）
+  INVITE_INVALID = 28;            // 提议（ADR 0004）
   PEER_OFFLINE = 30;
   PEER_NOT_FOUND = 31;
   NOT_ALLOWED = 32;
@@ -725,6 +748,8 @@ enum ErrorCode {
   SESSION_UNKNOWN = 35;
   CONNECT_TIMEOUT = 36;
   IN_USE_BY_OTHER = 37;
+  PEER_UPDATE_REQUIRED = 38;      // 提议（ADR 0004）
+  PEER_VERSION_UNSAFE = 39;       // 提议（ADR 0004）
   AUTH_FAILED = 40;
   AUTH_LOCKED = 41;
   TOTP_REQUIRED = 42;
@@ -792,6 +817,7 @@ message ClientHello {
 message Register {
   bytes device_pk = 1;            // Ed25519，32 字节
   bytes signature = 2;            // register_sig
+  string invite_code = 3;         // 提议（4.2，ADR 0004）：16 个字符；open 模式下可为空
 }
 message Registered { string device_id = 1; }
 
@@ -804,6 +830,8 @@ message LoggedIn {
   string device_id = 1;
   uint32 heartbeat_interval_s = 2;
   uint32 session_ttl_s = 3;
+  bool update_required = 4;       // 提议（5.2，ADR 0004）：被控端低于门槛，只能升级，S 不转发连接请求
+  string latest_version = 5;      // 提议：仅提示用；是否安装只认离线签名的发布清单
 }
 
 message Heartbeat {}
@@ -1136,3 +1164,4 @@ message FileCancel { uint64 transfer_id = 1; ErrorCode reason = 2; }
 | 6 | 视频走 RTP 轨道还是数据通道 | 阶段 1 与"控制端解码位置"一起定 |
 | 7 | 临时密码 8 位字母数字 | 够用（配合限流），`security.md` 里给计算 |
 | 8 | 多个控制端同时连接同一台 A | 2026-12-04 负责人确认（6.9）：**被控端本机优先**，本机有人操作时远程只能看；**谁在操作输入权归谁**，持有者空闲 5 秒后才释放，正在操作的人不会被抢。阶段 2 只保留一个活动会话：现有会话操作中 → 新会话被拒（`IN_USE_BY_OTHER`）；空闲 → 被新会话接替（`TAKEN_OVER`）。早先草拟的"接管策略（允许 / 本机确认 / 拒绝）"作废。多人同时观看放到后期，届时取消"只保留一个"，不再踢人。**已加入 `proto/`（2026-12-04 负责人确认）**：`ErrorCode.IN_USE_BY_OTHER = 37`、`ErrorCode.TAKEN_OVER = 64`；`NoticeKind.CONTROL_TAKEN_OVER = 6`、`LOCAL_INPUT_ACTIVE = 7`、`INPUT_HELD_BY_OTHER = 8` |
+| 9 | 设备注册需要邀请码；账号体系的方向 | **提议**，见 ADR 0004：阶段 2 补做邀请码；账号做成产品时实现，信任来自用户设备上的账号密钥，服务器不能借账号控制电脑 |
