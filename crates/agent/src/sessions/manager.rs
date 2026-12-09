@@ -19,10 +19,13 @@ use rapport_protocol::v1::{
 };
 use rapport_session::establish::{AgentEstablish, FailureKind, IncomingRequest};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
 
-use super::hooks::{AccessPolicy, AuditSink, AuthLimiter};
-use super::host::Host;
-use super::incoming::{Admission, FromSession, Incoming, Shared, ToSession, TransportOptions};
+use super::hooks::{AccessPolicy, AuditSink, AuthLimiter, EndReason};
+use super::host::{Host, InputJob};
+use super::incoming::{
+    Admission, Command, FromSession, Incoming, SessionOptions, Shared, ToSession,
+};
 use super::policy::{ActiveSession, Decision, decide};
 use crate::auth_store::{self, StoredSecondFactor};
 use crate::router::{Owner, Route, Router};
@@ -33,6 +36,16 @@ type Pk = [u8; PUBLIC_KEY_LEN];
 /// Sessions still authenticating at the same time; more get `RATE_LIMITED`
 /// (each one holds an OPAQUE state and a task).
 pub const MAX_ESTABLISHING: usize = 8;
+/// Of those, kept free for controllers that logged in here recently, so
+/// strangers cannot fill every slot (security review M3; the signaling
+/// server's exemption for them cannot be trusted alone).
+pub const RESERVED_FOR_KNOWN: usize = 2;
+/// Sessions still authenticating per controller key (as the signaling
+/// server allows; review M1/M3).
+pub const MAX_PER_CONTROLLER: usize = 2;
+/// How long a successful login makes a controller "known".
+const KNOWN_FOR: Duration = Duration::from_secs(24 * 3600);
+const MAX_KNOWN: usize = 256;
 /// Messages queued per session before the router drops them.
 const SESSION_QUEUE: usize = 64;
 /// How long a taken-over session gets to say goodbye.
@@ -48,7 +61,7 @@ pub struct Deps {
     pub access: Arc<dyn AccessPolicy>,
     pub limiter: Arc<dyn AuthLimiter>,
     pub audit: Arc<dyn AuditSink>,
-    pub transport: TransportOptions,
+    pub options: SessionOptions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +74,8 @@ enum Phase {
 
 struct Entry {
     tx: mpsc::Sender<ToSession>,
+    commands: mpsc::UnboundedSender<Command>,
+    abort: AbortHandle,
     device: String,
     controller_pk: Pk,
     phase: Phase,
@@ -72,6 +87,8 @@ pub struct Manager {
     router: Router,
     sessions: HashMap<SessionId, Entry>,
     shared: Arc<Shared>,
+    /// Controllers that logged in successfully, and when.
+    known: HashMap<Pk, Instant>,
     from_tx: mpsc::Sender<FromSession>,
     from_rx: mpsc::Receiver<FromSession>,
 }
@@ -85,6 +102,7 @@ impl Manager {
             router: Router::default(),
             sessions: HashMap::new(),
             shared: Arc::new(Shared::default()),
+            known: HashMap::new(),
             from_tx,
             from_rx,
         }
@@ -179,12 +197,7 @@ impl Manager {
             self.reject(&env, ErrorCode::RateLimited, retry);
             return;
         }
-        let establishing = self
-            .sessions
-            .values()
-            .filter(|e| e.phase == Phase::Establishing)
-            .count();
-        if establishing >= MAX_ESTABLISHING {
+        if !self.has_slot(&pk) {
             self.reject(&env, ErrorCode::RateLimited, 5);
             return;
         }
@@ -244,33 +257,53 @@ impl Manager {
         }
         let id = req.session_id;
         let (tx, inbox) = mpsc::channel(SESSION_QUEUE);
-        self.sessions.insert(
-            id,
-            Entry {
-                tx,
-                device: device.clone(),
-                controller_pk: pk,
-                phase: Phase::Establishing,
-            },
-        );
+        let (cmd_tx, commands) = mpsc::unbounded_channel();
         tracing::info!("connection request from {device} accepted, session {id:?}");
         let task = Incoming {
             id,
-            controller_device: device,
+            controller_device: device.clone(),
             establish,
             record,
             second_factor,
+            store: self.deps.store.clone(),
             signal: self.signal.clone(),
             limiter: self.deps.limiter.clone(),
             audit: self.deps.audit.clone(),
             host,
             shared: self.shared.clone(),
-            transport: self.deps.transport.clone(),
+            options: self.deps.options.clone(),
             inbox,
+            commands,
             manager: self.from_tx.clone(),
             requeued: Vec::new(),
+            ke1_seen: false,
         };
-        tokio::spawn(task.run());
+        let abort = tokio::spawn(task.run()).abort_handle();
+        self.sessions.insert(
+            id,
+            Entry {
+                tx,
+                commands: cmd_tx,
+                abort,
+                device,
+                controller_pk: pk,
+                phase: Phase::Establishing,
+            },
+        );
+    }
+
+    /// Whether a new session from `pk` may start authenticating.
+    fn has_slot(&mut self, pk: &Pk) -> bool {
+        let now = Instant::now();
+        self.known
+            .retain(|_, t| now.saturating_duration_since(*t) < KNOWN_FOR);
+        let establishing: Vec<Pk> = self
+            .sessions
+            .values()
+            .filter(|e| e.phase == Phase::Establishing)
+            .map(|e| e.controller_pk)
+            .collect();
+        slot_free(&establishing, pk, self.known.contains_key(pk))
     }
 
     pub fn on_session(&mut self, msg: FromSession) {
@@ -295,24 +328,39 @@ impl Manager {
     /// Protocol §6.9 rule 3: who is in control once a session authenticated.
     fn admit(&mut self, session: SessionId, controller_pk: Pk, admit: oneshot::Sender<Admission>) {
         let now = Instant::now();
-        let (holder, operating) = {
-            let a = self.shared.arbiter();
-            (a.holder(), a.is_operating(now))
-        };
-        let active: Vec<ActiveSession> = self
-            .sessions
-            .iter()
-            .filter(|(_, e)| e.phase == Phase::Active)
-            .map(|(id, e)| ActiveSession {
-                session: *id,
-                controller_pk: e.controller_pk,
-                operating: operating && holder == Some(*id),
-            })
-            .collect();
-        let decision = decide(&controller_pk, &active);
         let Some(new_device) = self.sessions.get(&session).map(|e| e.device.clone()) else {
             return;
         };
+        if self.known.len() < MAX_KNOWN || self.known.contains_key(&controller_pk) {
+            self.known.insert(controller_pk, now);
+        }
+        // Decide and revoke under one lock: a replaced session cannot start
+        // operating between the two (security review L2).
+        let (decision, release) = {
+            let mut a = self.shared.arbiter();
+            let (holder, operating) = (a.holder(), a.is_operating(now));
+            let active: Vec<ActiveSession> = self
+                .sessions
+                .iter()
+                .filter(|(_, e)| e.phase == Phase::Active)
+                .map(|(id, e)| ActiveSession {
+                    session: *id,
+                    controller_pk: e.controller_pk,
+                    operating: operating && holder == Some(*id),
+                })
+                .collect();
+            let decision = decide(&controller_pk, &active);
+            let mut release = false;
+            if let Decision::Replace(old) = &decision {
+                for (id, _) in old {
+                    release |= a.revoke(*id);
+                }
+            }
+            (decision, release)
+        };
+        if release && let Some(h) = &self.deps.host {
+            h.inject(InputJob::ReleaseAll);
+        }
         match decision {
             Decision::RejectInUse => {
                 if let Some(e) = self.sessions.get_mut(&session) {
@@ -340,19 +388,22 @@ impl Manager {
                         .audit
                         .control_switched(&id, &e.device, &session, &new_device);
                     let (done, wait) = oneshot::channel();
-                    let msg = ToSession::TakeOver {
+                    // Unbounded: cannot be crowded out (review M2). If the
+                    // task is gone or does not answer, it is stopped.
+                    let _ = e.commands.send(Command::TakeOver {
                         by_device: new_device.clone(),
                         done,
-                    };
-                    if e.tx.try_send(msg).is_ok() {
-                        waits.push(wait);
-                    }
+                    });
+                    waits.push((id, e.abort.clone(), wait));
                 }
                 // The new session starts once the old ones released input
-                // and said goodbye (or did not in time).
+                // and said goodbye, or were stopped.
+                let cleanup = self.cleanup();
                 tokio::spawn(async move {
-                    for w in waits {
-                        let _ = tokio::time::timeout(TAKE_OVER_WAIT, w).await;
+                    for (id, abort, w) in waits {
+                        if !matches!(tokio::time::timeout(TAKE_OVER_WAIT, w).await, Ok(Ok(()))) {
+                            cleanup.force_end(id, &abort, EndReason::TakenOver).await;
+                        }
                     }
                     let _ = admit.send(Admission::Admit);
                 });
@@ -360,11 +411,19 @@ impl Manager {
         }
     }
 
+    fn cleanup(&self) -> Cleanup {
+        Cleanup {
+            shared: self.shared.clone(),
+            host: self.deps.host.clone(),
+            manager: self.from_tx.clone(),
+        }
+    }
+
     /// Ends every session (the agent is stopping) and waits briefly for
     /// them to hang up.
     pub async fn shutdown(&mut self) {
         for e in self.sessions.values() {
-            let _ = e.tx.try_send(ToSession::Shutdown);
+            let _ = e.commands.send(Command::Shutdown);
         }
         let deadline = tokio::time::Instant::now() + TAKE_OVER_WAIT;
         while !self.sessions.is_empty() {
@@ -379,5 +438,88 @@ impl Manager {
                 _ => break,
             }
         }
+        // Whatever did not end in time is stopped; input is released.
+        let left: Vec<(SessionId, AbortHandle)> = self
+            .sessions
+            .iter()
+            .map(|(id, e)| (*id, e.abort.clone()))
+            .collect();
+        let cleanup = self.cleanup();
+        for (id, abort) in left {
+            cleanup.force_end(id, &abort, EndReason::Shutdown).await;
+        }
+        while let Ok(msg) = self.from_rx.try_recv() {
+            if let FromSession::Ended { .. } = msg {
+                self.on_session(msg);
+            }
+        }
+    }
+}
+
+/// The slot rule for sessions still authenticating: at most
+/// [`MAX_PER_CONTROLLER`] per key, and the last [`RESERVED_FOR_KNOWN`]
+/// slots only for controllers that logged in recently.
+fn slot_free(establishing: &[Pk], pk: &Pk, known: bool) -> bool {
+    if establishing.iter().filter(|p| *p == pk).count() >= MAX_PER_CONTROLLER {
+        return false;
+    }
+    let limit = if known {
+        MAX_ESTABLISHING
+    } else {
+        MAX_ESTABLISHING - RESERVED_FOR_KNOWN
+    };
+    establishing.len() < limit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_per_controller_and_reserved_for_known_ones() {
+        let a = [1; 32];
+        assert!(slot_free(&[], &a, false));
+        assert!(slot_free(&[a], &a, false));
+        assert!(!slot_free(&[a, a], &a, false), "two per controller");
+        assert!(!slot_free(&[a, a], &a, true), "known ones too");
+        // Strangers fill up to 6; the last 2 stay for known controllers.
+        let strangers: Vec<Pk> = (10..16u8).map(|i| [i; 32]).collect();
+        assert!(!slot_free(&strangers, &[99; 32], false));
+        assert!(slot_free(&strangers, &[99; 32], true));
+        let full: Vec<Pk> = (10..18u8).map(|i| [i; 32]).collect();
+        assert!(!slot_free(&full, &[99; 32], true));
+    }
+}
+
+/// Ends a session task that did not answer: stops it and does what its own
+/// end would have done (release input, leave the table).
+#[derive(Clone)]
+struct Cleanup {
+    shared: Arc<Shared>,
+    host: Option<Arc<Host>>,
+    manager: mpsc::Sender<FromSession>,
+}
+
+impl Cleanup {
+    async fn force_end(&self, id: SessionId, abort: &AbortHandle, reason: EndReason) {
+        if abort.is_finished() {
+            // It ended by itself and reported so.
+            return;
+        }
+        tracing::warn!("session {id:?} did not answer; stopping it");
+        abort.abort();
+        if self.shared.arbiter().release(id)
+            && let Some(h) = &self.host
+        {
+            h.inject(InputJob::ReleaseAll);
+        }
+        self.shared.peers().remove(&id);
+        let _ = self
+            .manager
+            .send(FromSession::Ended {
+                session: id,
+                reason,
+            })
+            .await;
     }
 }

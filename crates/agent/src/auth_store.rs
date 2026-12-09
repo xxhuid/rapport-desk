@@ -78,6 +78,30 @@ pub fn use_lock_file(path: PathBuf) {
     }
 }
 
+/// How long to wait for another process's TOTP change (milliseconds in
+/// practice). Bounded: a stuck process must not stall the agent's main
+/// loop (security review L3); timing out is a local fault.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn lock_with_timeout(f: &File) -> Result<()> {
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(AuthStoreError::Lock(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "another process holds the TOTP lock",
+                )));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(AuthStoreError::Lock(e)),
+        }
+    }
+}
+
 /// Held while the TOTP record is read, checked and written.
 struct TotpGuard {
     // Dropped first: closing the file releases the process lock.
@@ -97,8 +121,7 @@ fn totp_lock() -> Result<TotpGuard> {
                 .write(true)
                 .open(path)
                 .map_err(AuthStoreError::Lock)?;
-            // Blocks while the other process holds it (a few milliseconds).
-            f.lock().map_err(AuthStoreError::Lock)?;
+            lock_with_timeout(&f)?;
             Some(f)
         }
         None => None,
@@ -502,5 +525,33 @@ mod tests {
         enable_totp(&*store).unwrap();
         let sf = StoredSecondFactor::load(store).unwrap().unwrap();
         assert_eq!(format!("{sf:?}"), "StoredSecondFactor");
+    }
+
+    #[test]
+    fn the_lock_file_excludes_another_holder_for_a_bounded_time() {
+        // Review R1/L3: a second handle (as another process would have)
+        // waits, then gives up instead of blocking forever.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("totp.lock");
+        let open = || {
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap()
+        };
+        let first = open();
+        lock_with_timeout(&first).unwrap();
+        let second = open();
+        let t0 = std::time::Instant::now();
+        assert!(matches!(
+            lock_with_timeout(&second),
+            Err(AuthStoreError::Lock(_))
+        ));
+        assert!(t0.elapsed() >= LOCK_WAIT);
+        drop(first);
+        lock_with_timeout(&second).unwrap();
     }
 }

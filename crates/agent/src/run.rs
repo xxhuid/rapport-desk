@@ -16,7 +16,7 @@ use crate::config::AgentConfig;
 use crate::paths::AgentPaths;
 use crate::sessions::hooks::{AllowAll, LogAudit, MemoryLimiter};
 use crate::sessions::host::Host;
-use crate::sessions::incoming::TransportOptions;
+use crate::sessions::incoming::SessionOptions;
 use crate::sessions::manager::{Deps, Manager};
 use crate::signal::{self, ClientConfig, DeviceIdStore, SignalEvent, Timing};
 use crate::state::AgentState;
@@ -76,7 +76,7 @@ pub fn run(args: &[String]) -> Res<()> {
             access: Arc::new(AllowAll),
             limiter: Arc::new(MemoryLimiter::default()),
             audit: Arc::new(LogAudit),
-            transport: TransportOptions::default(),
+            options: SessionOptions::default(),
         };
         serve(client, key, Arc::new(state), deps, async {
             let _ = tokio::signal::ctrl_c().await;

@@ -24,7 +24,7 @@ use crate::media::{Control, FrameSource, MediaPipeline, SourceOutput, VideoFrame
 use crate::run::version_info;
 use crate::sessions::hooks::{AllowAll, LogAudit, MAX_FAILURES, MemoryLimiter};
 use crate::sessions::host::{Host, InputJob};
-use crate::sessions::incoming::TransportOptions;
+use crate::sessions::incoming::SessionOptions;
 use crate::sessions::manager::Deps;
 use crate::signal::{SignalEvent, SignalHandle, spawn};
 use crate::tests::{MemIds, WAIT, client_config, next_event, online, real_server};
@@ -104,7 +104,8 @@ impl Agent {
             access: Arc::new(AllowAll),
             limiter: Arc::new(MemoryLimiter::default()),
             audit: Arc::new(LogAudit),
-            transport: TransportOptions {
+            options: SessionOptions {
+                ke1_timeout: Duration::from_millis(500),
                 udp_addrs: vec!["127.0.0.1:0".into()],
                 // The test server's TURN URL does not exist.
                 use_relay: false,
@@ -181,6 +182,7 @@ struct Controller {
 
 /// A controller that got through: WebRTC up, fingerprint checked.
 struct Connected {
+    sid: Vec<u8>,
     peer: Arc<Peer>,
     events: mpsc::Receiver<Event>,
     seen: Vec<Event>,
@@ -233,6 +235,30 @@ impl Controller {
                 SignalEvent::Envelope(env) => return env,
                 SignalEvent::TurnCredentials(_) | SignalEvent::Presence(_) => {}
                 other => panic!("unexpected event {other:?}"),
+            }
+        }
+    }
+
+    /// Sends a `ConnectRequest` only; returns its session ID.
+    fn request(&self, agent: &str) -> Vec<u8> {
+        let (est, req) =
+            ControllerEstablish::new(&self.key.public_key(), agent, version_info()).unwrap();
+        let sid = est.session_id().as_bytes().to_vec();
+        self.send(
+            &sid,
+            agent,
+            peer_envelope::Body::ConnectRequest(req),
+            Vec::new(),
+        );
+        sid
+    }
+
+    /// The next envelope for session `sid`.
+    async fn envelope_for(&mut self, sid: &[u8]) -> PeerEnvelope {
+        loop {
+            let env = self.envelope().await;
+            if env.session_id == sid {
+                return env;
             }
         }
     }
@@ -358,6 +384,7 @@ impl Controller {
         let fp = answer_fp.expect("answer before Connected");
         peer.verify_remote_fingerprint(&fp).await.unwrap();
         let mut c = Connected {
+            sid,
             peer: Arc::new(peer),
             events,
             seen,
@@ -591,4 +618,55 @@ async fn an_idle_session_is_taken_over() {
     );
     b.start().await;
     b.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_without_ke1_frees_its_slot() {
+    // Review M3: a session that never starts logging in ends after
+    // `ke1_timeout` (500 ms here), not after the 60 s authentication timeout.
+    let (agent, url) = Agent::start(true).await;
+    let mut ctl = Controller::new(&url).await;
+    let sid = ctl.request(&agent.id);
+    let env = ctl.envelope_for(&sid).await;
+    assert!(matches!(
+        env.body,
+        Some(peer_envelope::Body::ConnectAccept(_))
+    ));
+    let env = ctl.envelope_for(&sid).await;
+    let Some(peer_envelope::Body::Hangup(h)) = env.body else {
+        panic!("expected Hangup, got {env:?}");
+    };
+    assert_eq!(h.reason(), ErrorCode::SessionTimeout);
+    // Not a failed login: the controller can still log in.
+    assert!(
+        ctl.connect(&agent.id, PASSWORD, Offer::Honest)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signaling_hangup_after_dtls_is_ignored() {
+    // Protocol §6.8: once DTLS is up only the controller's own hangup over
+    // the data channel counts; the signaling server could forge one.
+    let (agent, url) = Agent::start(true).await;
+    let mut ctl = Controller::new(&url).await;
+    let mut c = ctl
+        .connect(&agent.id, PASSWORD, Offer::Honest)
+        .await
+        .unwrap();
+    c.start().await;
+    c.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+    ctl.send(
+        &c.sid,
+        &agent.id,
+        peer_envelope::Body::Hangup(rapport_protocol::v1::Hangup {
+            reason: ErrorCode::EndedByPeer.into(),
+        }),
+        Vec::new(),
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    c.seen.retain(|e| !matches!(e, Event::VideoFrame { .. }));
+    while c.events.try_recv().is_ok() {}
+    c.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
 }

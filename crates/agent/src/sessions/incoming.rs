@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rapport_crypto::identity::PUBLIC_KEY_LEN;
 use rapport_crypto::{PasswordRecord, SessionId};
+use rapport_keystore::SecretStore;
 use rapport_protocol::Channel;
 use rapport_protocol::v1::{
     ControlMessage, ErrorCode, Hangup, IceCandidate as SealedCandidate, IceEndOfCandidates, Notice,
@@ -29,7 +30,7 @@ use rapport_protocol::v1::{
     signal_message,
 };
 use rapport_session::establish::{
-    AgentEstablish, AgentProgress, Failure, SealedChannel, SecondFactor,
+    AgentEstablish, AgentProgress, Failure, FailureKind, SealedChannel, SecondFactor,
 };
 use rapport_session::{AgentAction, AgentSession, Outgoing};
 use rapport_transport::{
@@ -67,9 +68,13 @@ impl Shared {
     }
 }
 
-/// Transport settings for incoming sessions.
+/// Settings for incoming sessions.
 #[derive(Debug, Clone)]
-pub struct TransportOptions {
+pub struct SessionOptions {
+    /// KE1 must arrive this long after `ConnectAccept`, or the slot is
+    /// freed (security review M3; the 60 s authentication timeout still
+    /// covers the rest).
+    pub ke1_timeout: Duration,
     /// Local UDP sockets for host candidates (`0.0.0.0:0`: all interfaces).
     pub udp_addrs: Vec<String>,
     /// Use the TURN servers from the signaling server.
@@ -79,9 +84,10 @@ pub struct TransportOptions {
     pub max_kbps: u32,
 }
 
-impl Default for TransportOptions {
+impl Default for SessionOptions {
     fn default() -> Self {
         Self {
+            ke1_timeout: Duration::from_secs(10),
             udp_addrs: vec!["0.0.0.0:0".into()],
             use_relay: true,
             connect_timeout: Duration::from_secs(30),
@@ -90,11 +96,19 @@ impl Default for TransportOptions {
     }
 }
 
-/// From the manager to a session.
+/// Signaling traffic from the manager to a session (bounded queue: the
+/// signaling server decides how much of it there is).
 #[derive(Debug)]
 pub enum ToSession {
     Envelope(PeerEnvelope),
     Turn(TurnCredentials),
+}
+
+/// Orders from the manager. They travel on their own unbounded channel so
+/// a flood of envelopes cannot crowd them out (security review M2); only
+/// the manager sends them, a few per session at most.
+#[derive(Debug)]
+pub enum Command {
     /// Another controller takes over (protocol §6.9 rule 4): release input,
     /// tell the controller, hang up; then signal `done`.
     TakeOver {
@@ -132,17 +146,21 @@ pub struct Incoming {
     pub establish: AgentEstablish,
     pub record: PasswordRecord,
     pub second_factor: Option<StoredSecondFactor>,
+    /// For the second-factor re-check (review L3).
+    pub store: Arc<dyn SecretStore>,
     pub signal: SignalHandle,
     pub limiter: Arc<dyn AuthLimiter>,
     pub audit: Arc<dyn AuditSink>,
     pub host: Arc<Host>,
     pub shared: Arc<Shared>,
-    pub transport: TransportOptions,
+    pub options: SessionOptions,
     pub inbox: mpsc::Receiver<ToSession>,
+    pub commands: mpsc::UnboundedReceiver<Command>,
     pub manager: mpsc::Sender<FromSession>,
     /// Messages taken from `inbox` while looking for TURN credentials;
     /// handled first by the live loop.
     pub requeued: Vec<ToSession>,
+    pub ke1_seen: bool,
 }
 
 /// How the session ended: the reason and the code for the controller
@@ -218,13 +236,30 @@ impl Incoming {
                 admit: tx,
             })
             .await;
-        match (asked, rx.await) {
-            (Ok(()), Ok(Admission::Admit)) => {}
-            (Ok(()), Ok(Admission::RejectInUse)) => {
+        if asked.is_err() {
+            // The manager is gone: the agent is shutting down.
+            return End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser);
+        }
+        // While waiting (a replaced session says goodbye first), this one
+        // may itself be taken over or stopped (security review L1).
+        let admission = tokio::select! {
+            a = rx => a,
+            cmd = self.commands.recv() => match cmd {
+                Some(Command::TakeOver { done, .. }) => {
+                    let _ = done.send(());
+                    return End::new(EndReason::TakenOver, ErrorCode::TakenOver);
+                }
+                Some(Command::Shutdown) | None => {
+                    return End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser);
+                }
+            },
+        };
+        match admission {
+            Ok(Admission::Admit) => {}
+            Ok(Admission::RejectInUse) => {
                 return End::new(EndReason::InUseByOther, ErrorCode::InUseByOther);
             }
-            // The manager is gone: the agent is shutting down.
-            _ => return End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser),
+            Err(_) => return End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser),
         }
         self.shared
             .peers()
@@ -263,17 +298,14 @@ impl Incoming {
     // -- 1. authentication -------------------------------------------------
 
     async fn authenticate(&mut self) -> Result<Authenticated, End> {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        let ke1_deadline = Instant::now() + self.options.ke1_timeout;
         loop {
             tokio::select! {
                 msg = self.inbox.recv() => match msg {
-                    None | Some(ToSession::Shutdown) => return Err(End::quiet(EndReason::Shutdown)),
+                    None => return Err(End::quiet(EndReason::Shutdown)),
                     Some(ToSession::Turn(_)) => {
                         // Applied when WebRTC starts; the latest one wins.
-                    }
-                    Some(ToSession::TakeOver { done, .. }) => {
-                        // Not active: nothing to hand over.
-                        let _ = done.send(());
                     }
                     Some(ToSession::Envelope(env)) => {
                         if let Some(auth) = self.on_auth_envelope(env)? {
@@ -281,8 +313,24 @@ impl Incoming {
                         }
                     }
                 },
+                cmd = self.commands.recv() => match cmd {
+                    Some(Command::TakeOver { done, .. }) => {
+                        // Not active: nothing to hand over.
+                        let _ = done.send(());
+                    }
+                    Some(Command::Shutdown) | None => {
+                        return Err(End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser));
+                    }
+                },
                 _ = tick.tick() => {
-                    if let Err(f) = self.establish.check_timeout(Instant::now()) {
+                    let now = Instant::now();
+                    if !self.ke1_seen && now >= ke1_deadline {
+                        // Not a failed login (nothing was tried): just free
+                        // the slot.
+                        tracing::debug!("session {:?}: no KE1 in time", self.id);
+                        return Err(End::new(EndReason::NotAuthenticated, ErrorCode::SessionTimeout));
+                    }
+                    if let Err(f) = self.establish.check_timeout(now) {
                         return Err(self.fail(&f));
                     }
                 }
@@ -295,8 +343,24 @@ impl Incoming {
         let pk = self.establish.controller_pk().to_bytes();
         match env.body {
             Some(peer_envelope::Body::OpaqueKe1(ke1)) => {
-                // Counted before KE1 is looked at (design §6.3).
-                let attempt = self.limiter.begin_attempt(&pk, now);
+                self.ke1_seen = true;
+                // Counted before KE1 is looked at (design §6.3); refused if
+                // the key or the device got locked since the request was
+                // accepted (review M1).
+                let attempt = match self.limiter.begin_attempt(&pk, now) {
+                    Ok(a) => a,
+                    Err(retry) => {
+                        tracing::info!(
+                            "session {:?}: login from {} refused, locked for {retry} s",
+                            self.id,
+                            self.controller_device
+                        );
+                        return Err(End::new(
+                            EndReason::NotAuthenticated,
+                            ErrorCode::RateLimited,
+                        ));
+                    }
+                };
                 match self.establish.on_ke1(now, &self.record, &ke1, attempt) {
                     Ok(ke2) => {
                         self.send(peer_envelope::Body::OpaqueKe2(ke2));
@@ -326,7 +390,7 @@ impl Incoming {
                 );
                 let f = Failure {
                     code: ErrorCode::AuthFailed,
-                    kind: rapport_session::establish::FailureKind::Protocol,
+                    kind: FailureKind::Protocol,
                     reason: "unexpected message",
                 };
                 Err(self.fail(&f))
@@ -345,6 +409,7 @@ impl Incoming {
                 Ok(AgentProgress::NeedMore) => {}
                 Ok(AgentProgress::Authenticated(a)) => {
                     let a = *a;
+                    self.recheck_second_factor()?;
                     return Ok(Some(Authenticated {
                         offer: a.offer,
                         channel: a.channel,
@@ -355,6 +420,26 @@ impl Incoming {
             }
         }
         Ok(None)
+    }
+
+    /// TOTP was off when the request was accepted; if it was turned on
+    /// meanwhile, this login did not prove it (security review L3).
+    fn recheck_second_factor(&self) -> Result<(), End> {
+        if self.second_factor.is_some() {
+            return Ok(());
+        }
+        match StoredSecondFactor::load(self.store.clone()) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(self.fail(&Failure {
+                code: ErrorCode::AuthFailed,
+                kind: FailureKind::SecondFactor,
+                reason: "TOTP was turned on during the login",
+            })),
+            Err(e) => {
+                tracing::error!("cannot read the TOTP settings: {e}");
+                Err(End::new(EndReason::Error, ErrorCode::Internal))
+            }
+        }
     }
 
     // -- 3. + 4. WebRTC and streaming --------------------------------------
@@ -375,9 +460,9 @@ impl Incoming {
         }
 
         let mut cfg = TransportConfig::new(Role::Agent);
-        cfg.udp_addrs = self.transport.udp_addrs.clone();
-        cfg.max_bitrate_bps = u64::from(self.transport.max_kbps) * 1000;
-        if self.transport.use_relay {
+        cfg.udp_addrs = self.options.udp_addrs.clone();
+        cfg.max_bitrate_bps = u64::from(self.options.max_kbps) * 1000;
+        if self.options.use_relay {
             cfg.ice_servers = self.latest_turn().map(ice_servers).unwrap_or_default();
         }
         let start_kbps = u32::try_from(cfg.initial_bitrate_bps / 1000).unwrap_or(1000);
@@ -391,8 +476,9 @@ impl Incoming {
         let peer = Arc::new(peer);
         let answer = match peer.accept_offer(&offer.sdp).await {
             Ok(a) => a,
-            Err(e) => {
-                tracing::warn!("session {:?}: offer rejected: {e}", self.id);
+            Err(_) => {
+                // The error text may quote the SDP (addresses): not logged.
+                tracing::warn!("session {:?}: offer rejected", self.id);
                 let _ = peer.close().await;
                 return End::new(EndReason::Error, ErrorCode::MalformedMessage);
             }
@@ -431,7 +517,7 @@ impl Incoming {
             channel,
             claimed,
             verified: false,
-            deadline: Instant::now() + self.transport.connect_timeout,
+            deadline: Instant::now() + self.options.connect_timeout,
             session: AgentSession::new(
                 Instant::now(),
                 displays,
@@ -439,13 +525,15 @@ impl Incoming {
                 vec![Permission::View, Permission::Input],
             ),
             limits: StreamLimits {
-                max_kbps: self.transport.max_kbps,
+                max_kbps: self.options.max_kbps,
                 start_kbps,
                 max_height: NATIVE,
                 quality: QualityMode::QualityAuto,
             },
             media: None,
             secure_desktop: false,
+            early: Vec::new(),
+            early_bytes: 0,
         };
         for s in pending {
             if let Err(end) = self.on_live_sealed(&mut live, &s).await {
@@ -509,8 +597,9 @@ impl Incoming {
                     sdp_mid: (!c.sdp_mid.is_empty()).then_some(c.sdp_mid),
                     sdp_mline_index: u16::try_from(c.sdp_mline_index).ok(),
                 };
-                if let Err(e) = live.peer.add_remote_candidate(c).await {
-                    tracing::debug!("session {:?}: candidate rejected: {e}", self.id);
+                if live.peer.add_remote_candidate(c).await.is_err() {
+                    // Not the error text: it may contain the address.
+                    tracing::debug!("session {:?}: candidate rejected", self.id);
                 }
                 Ok(())
             }
@@ -540,6 +629,11 @@ impl Incoming {
                         return End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser);
                     };
                     if let Some(end) = self.on_live_message(live, msg).await {
+                        return end;
+                    }
+                }
+                cmd = self.commands.recv() => {
+                    if let Some(end) = self.on_command(live, cmd).await {
                         return end;
                     }
                 }
@@ -594,12 +688,17 @@ impl Incoming {
             },
             // Relay refresh belongs to task 2.14.
             ToSession::Turn(_) => None,
-            ToSession::TakeOver { by_device, done } => {
+        }
+    }
+
+    async fn on_command(&mut self, live: &mut Live, cmd: Option<Command>) -> Option<End> {
+        match cmd {
+            Some(Command::TakeOver { by_device, done }) => {
                 self.take_over(live, &by_device).await;
                 let _ = done.send(());
                 Some(End::new(EndReason::TakenOver, ErrorCode::TakenOver))
             }
-            ToSession::Shutdown => {
+            Some(Command::Shutdown) | None => {
                 self.control_hangup(live, ErrorCode::EndedByLocalUser).await;
                 Some(End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser))
             }
@@ -665,33 +764,27 @@ impl Incoming {
                             self.id,
                             self.controller_device
                         );
+                        // Data that overtook the `Connected` event (review L4).
+                        for (channel, data) in std::mem::take(&mut live.early) {
+                            if let Some(end) = self.on_data(live, channel, data).await {
+                                return Some(end);
+                            }
+                        }
                         None
                     }
                     Err(_) => Some(self.fingerprint_mismatch("DTLS certificate does not match")),
                 }
             }
-            // Nothing from the data channels before the fingerprint checked out.
-            Event::Data { .. } if !live.verified => None,
-            Event::Data {
-                channel: Channel::Control,
-                data,
-            } => match live.session.on_control(Instant::now(), &data) {
-                Ok(actions) => self.run_actions(live, actions).await,
-                Err(e) => {
-                    tracing::debug!("session {:?}: control message dropped: {e}", self.id);
-                    None
+            // Nothing from the data channels is processed before the
+            // fingerprint checked out; a little is kept for afterwards.
+            Event::Data { channel, data } if !live.verified => {
+                live.early_bytes += data.len();
+                if live.early.len() < EARLY_MAX_MESSAGES && live.early_bytes <= EARLY_MAX_BYTES {
+                    live.early.push((channel, data));
                 }
-            },
-            Event::Data {
-                channel: Channel::Input,
-                data,
-            } => match live.session.on_input(Instant::now(), &data) {
-                Ok(actions) => self.run_actions(live, actions).await,
-                Err(e) => {
-                    tracing::debug!("session {:?}: input dropped: {e}", self.id);
-                    None
-                }
-            },
+                None
+            }
+            Event::Data { channel, data } => self.on_data(live, channel, data).await,
             Event::KeyframeRequested => {
                 if let Some(m) = &live.media {
                     m.request_keyframe();
@@ -705,6 +798,21 @@ impl Incoming {
                 None
             }
             _ => None,
+        }
+    }
+
+    async fn on_data(&mut self, live: &mut Live, channel: Channel, data: Vec<u8>) -> Option<End> {
+        let r = match channel {
+            Channel::Control => live.session.on_control(Instant::now(), &data),
+            Channel::Input => live.session.on_input(Instant::now(), &data),
+            _ => return None,
+        };
+        match r {
+            Ok(actions) => self.run_actions(live, actions).await,
+            Err(e) => {
+                tracing::debug!("session {:?}: {channel:?} message dropped: {e}", self.id);
+                None
+            }
         }
     }
 
@@ -801,6 +909,8 @@ impl Incoming {
                                     notice(NoticeKind::InputHeldByOther, who.as_deref())
                                 }
                                 Refusal::LocalInput => notice(NoticeKind::LocalInputActive, None),
+                                // Never notified: the session is being replaced.
+                                Refusal::Revoked => continue,
                             };
                             let _ = live.peer.send(o.channel, &o.data).await;
                         }
@@ -852,7 +962,13 @@ struct Live {
     limits: StreamLimits,
     media: Option<Subscription>,
     secure_desktop: bool,
+    /// Data-channel messages received before `verified`.
+    early: Vec<(Channel, Vec<u8>)>,
+    early_bytes: usize,
 }
+
+const EARLY_MAX_MESSAGES: usize = 16;
+const EARLY_MAX_BYTES: usize = 64 * 1024;
 
 async fn next_media(media: &mut Option<Subscription>) -> Option<MediaEvent> {
     match media {
