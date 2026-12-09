@@ -11,7 +11,6 @@
 //! * capture thread (pipeline): DXGI capture + encode, COM objects stay on it;
 //! * input thread: owns the SendInput injector (text input sleeps).
 
-use rapport_capture::Capturer as _;
 use rapport_crypto::SessionId;
 use rapport_input::DisplayRect;
 use rapport_protocol::Channel;
@@ -417,10 +416,10 @@ impl LanSession<'_> {
 }
 
 fn list_displays() -> Res<Vec<DisplayInfo>> {
-    // A short-lived capturer only to enumerate; the capture thread creates
-    // its own (one duplication per display and process at a time).
-    let cap = rapport_capture::windows::DxgiCapturer::new(None).map_err(|e| e.to_string())?;
-    let list = cap.displays().map_err(|e| e.to_string())?;
+    // Enumerated without a capturer: the previous session's capture thread
+    // may still hold the display's duplication (one per display and process),
+    // and a second one fails with E_INVALIDARG (field report).
+    let list = rapport_capture::windows::list_displays().map_err(|e| e.to_string())?;
     Ok(list
         .into_iter()
         .map(|d| DisplayInfo {

@@ -80,6 +80,13 @@ struct OutputRef {
     output: IDXGIOutput,
 }
 
+/// The displays attached to the desktop, without duplicating any: safe to
+/// call while a [`DxgiCapturer`] is capturing (creating a second capturer
+/// for the same display would fail with `E_INVALIDARG`).
+pub fn list_displays() -> Result<Vec<DisplayInfo>, CaptureError> {
+    Ok(enumerate()?.into_iter().map(|o| o.info).collect())
+}
+
 fn enumerate() -> Result<Vec<OutputRef>, CaptureError> {
     // SAFETY: COM factory creation; the result is reference counted.
     let factory: IDXGIFactory1 =
