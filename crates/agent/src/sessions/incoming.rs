@@ -1,0 +1,890 @@
+//! One incoming session, from `ConnectAccept` to the end
+//! (`docs/stage2-agent-design.md` §6.1–§6.5). Runs as its own task and
+//! talks to the manager by messages only.
+//!
+//! 1. **Authentication** (`rapport_session::establish`): KE1 → KE2, KE3 and
+//!    the sealed `ControllerProof`, second factor and `Offer`. Nothing else
+//!    is accepted before that; any failure ends the attempt with a coarse
+//!    `Hangup`.
+//! 2. **Admission**: `SessionEstablished` to the server, then the manager
+//!    applies the control policy (protocol §6.9).
+//! 3. **WebRTC**: the `Offer`'s fingerprint must match its SDP; the answer
+//!    and the candidates travel sealed; once DTLS is up the peer's
+//!    certificate must match the sealed fingerprint (security rule 2).
+//!    Nothing from the data channels is processed before that.
+//! 4. **Streaming**: the picture from the shared pipeline; input through the
+//!    input arbiter.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rapport_crypto::identity::PUBLIC_KEY_LEN;
+use rapport_crypto::{PasswordRecord, SessionId};
+use rapport_protocol::Channel;
+use rapport_protocol::v1::{
+    ControlMessage, ErrorCode, Hangup, IceCandidate as SealedCandidate, IceEndOfCandidates, Notice,
+    NoticeKind, NoticeLevel, PeerEnvelope, Permission, QualityMode, Sealed, SessionDescription,
+    SessionEstablished, TurnCredentials, control_message, peer_envelope, sealed_payload,
+    signal_message,
+};
+use rapport_session::establish::{
+    AgentEstablish, AgentProgress, Failure, SealedChannel, SecondFactor,
+};
+use rapport_session::{AgentAction, AgentSession, Outgoing};
+use rapport_transport::{
+    Event, IceCandidate, IceServer, Peer, Role, TransportConfig, sdp_fingerprint,
+};
+use subtle::ConstantTimeEq;
+use tokio::sync::{mpsc, oneshot};
+
+use super::arbiter::{InputArbiter, Refusal, Verdict};
+use super::hooks::{AuditSink, AuthLimiter, EndReason};
+use super::host::{Host, InputJob};
+use crate::auth_store::StoredSecondFactor;
+use crate::media::quality::NATIVE;
+use crate::media::{DesktopState, MediaEvent, StreamLimits, Subscription};
+use crate::signal::SignalHandle;
+
+type Pk = [u8; PUBLIC_KEY_LEN];
+
+/// State shared by every session of the process.
+#[derive(Default)]
+pub struct Shared {
+    arbiter: Mutex<InputArbiter>,
+    /// Controller device IDs of the active sessions, for notices that name
+    /// the other controller.
+    peers: Mutex<HashMap<SessionId, String>>,
+}
+
+impl Shared {
+    pub fn arbiter(&self) -> MutexGuard<'_, InputArbiter> {
+        self.arbiter.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn peers(&self) -> MutexGuard<'_, HashMap<SessionId, String>> {
+        self.peers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Transport settings for incoming sessions.
+#[derive(Debug, Clone)]
+pub struct TransportOptions {
+    /// Local UDP sockets for host candidates (`0.0.0.0:0`: all interfaces).
+    pub udp_addrs: Vec<String>,
+    /// Use the TURN servers from the signaling server.
+    pub use_relay: bool,
+    /// WebRTC must be up this long after admission.
+    pub connect_timeout: Duration,
+    pub max_kbps: u32,
+}
+
+impl Default for TransportOptions {
+    fn default() -> Self {
+        Self {
+            udp_addrs: vec!["0.0.0.0:0".into()],
+            use_relay: true,
+            connect_timeout: Duration::from_secs(30),
+            max_kbps: 20_000,
+        }
+    }
+}
+
+/// From the manager to a session.
+#[derive(Debug)]
+pub enum ToSession {
+    Envelope(PeerEnvelope),
+    Turn(TurnCredentials),
+    /// Another controller takes over (protocol §6.9 rule 4): release input,
+    /// tell the controller, hang up; then signal `done`.
+    TakeOver {
+        by_device: String,
+        done: oneshot::Sender<()>,
+    },
+    Shutdown,
+}
+
+/// The manager's answer once the session authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    Admit,
+    RejectInUse,
+}
+
+/// From a session to the manager.
+#[derive(Debug)]
+pub enum FromSession {
+    Authenticated {
+        session: SessionId,
+        controller_pk: Pk,
+        admit: oneshot::Sender<Admission>,
+    },
+    Ended {
+        session: SessionId,
+        reason: EndReason,
+    },
+}
+
+/// Everything a session task needs.
+pub struct Incoming {
+    pub id: SessionId,
+    pub controller_device: String,
+    pub establish: AgentEstablish,
+    pub record: PasswordRecord,
+    pub second_factor: Option<StoredSecondFactor>,
+    pub signal: SignalHandle,
+    pub limiter: Arc<dyn AuthLimiter>,
+    pub audit: Arc<dyn AuditSink>,
+    pub host: Arc<Host>,
+    pub shared: Arc<Shared>,
+    pub transport: TransportOptions,
+    pub inbox: mpsc::Receiver<ToSession>,
+    pub manager: mpsc::Sender<FromSession>,
+    /// Messages taken from `inbox` while looking for TURN credentials;
+    /// handled first by the live loop.
+    pub requeued: Vec<ToSession>,
+}
+
+/// How the session ended: the reason and the code for the controller
+/// (`None`: nothing to send).
+struct End {
+    reason: EndReason,
+    code: Option<ErrorCode>,
+}
+
+impl End {
+    fn new(reason: EndReason, code: ErrorCode) -> Self {
+        Self {
+            reason,
+            code: Some(code),
+        }
+    }
+
+    fn quiet(reason: EndReason) -> Self {
+        Self { reason, code: None }
+    }
+}
+
+fn now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Not authenticated yet: what the auth loop hands on.
+struct Authenticated {
+    offer: SessionDescription,
+    channel: SealedChannel,
+    /// Sealed messages that came after the `Offer` in the same envelope.
+    pending: Vec<Sealed>,
+}
+
+impl Incoming {
+    pub async fn run(mut self) {
+        let end = self.serve().await;
+        let id = self.id;
+        if let Some(code) = end.code {
+            self.send(peer_envelope::Body::Hangup(Hangup {
+                reason: code.into(),
+            }));
+        }
+        if self.shared.arbiter().release(id) {
+            self.host.inject(InputJob::ReleaseAll);
+        }
+        self.shared.peers().remove(&id);
+        let _ = self
+            .manager
+            .send(FromSession::Ended {
+                session: id,
+                reason: end.reason,
+            })
+            .await;
+    }
+
+    async fn serve(&mut self) -> End {
+        let auth = match self.authenticate().await {
+            Ok(a) => a,
+            Err(end) => return end,
+        };
+        self.send(peer_envelope::Body::SessionEstablished(
+            SessionEstablished {},
+        ));
+        let (tx, rx) = oneshot::channel();
+        let asked = self
+            .manager
+            .send(FromSession::Authenticated {
+                session: self.id,
+                controller_pk: self.establish.controller_pk().to_bytes(),
+                admit: tx,
+            })
+            .await;
+        match (asked, rx.await) {
+            (Ok(()), Ok(Admission::Admit)) => {}
+            (Ok(()), Ok(Admission::RejectInUse)) => {
+                return End::new(EndReason::InUseByOther, ErrorCode::InUseByOther);
+            }
+            // The manager is gone: the agent is shutting down.
+            _ => return End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser),
+        }
+        self.shared
+            .peers()
+            .insert(self.id, self.controller_device.clone());
+        self.audit
+            .session_started(&self.id, &self.controller_device);
+        self.stream(auth).await
+    }
+
+    /// Puts a message for the controller on the signaling connection.
+    /// Failures are logged: the session's own timeouts handle a lost link.
+    fn send(&self, body: peer_envelope::Body) {
+        self.send_envelope(body, Vec::new());
+    }
+
+    fn send_envelope(&self, body: peer_envelope::Body, piggyback: Vec<Sealed>) {
+        let env = PeerEnvelope {
+            session_id: self.id.as_bytes().to_vec(),
+            to_device_id: self.controller_device.clone(),
+            body: Some(body),
+            piggyback_sealed: piggyback,
+            ..Default::default()
+        };
+        if let Err(e) = self.signal.send(signal_message::Body::Peer(env)) {
+            tracing::debug!("session {:?}: cannot send: {e}", self.id);
+        }
+    }
+
+    fn fail(&self, f: &Failure) -> End {
+        self.audit
+            .auth_failed(&self.id, &self.controller_device, f.kind);
+        tracing::debug!("session {:?}: {f}", self.id);
+        End::new(EndReason::NotAuthenticated, f.code)
+    }
+
+    // -- 1. authentication -------------------------------------------------
+
+    async fn authenticate(&mut self) -> Result<Authenticated, End> {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                msg = self.inbox.recv() => match msg {
+                    None | Some(ToSession::Shutdown) => return Err(End::quiet(EndReason::Shutdown)),
+                    Some(ToSession::Turn(_)) => {
+                        // Applied when WebRTC starts; the latest one wins.
+                    }
+                    Some(ToSession::TakeOver { done, .. }) => {
+                        // Not active: nothing to hand over.
+                        let _ = done.send(());
+                    }
+                    Some(ToSession::Envelope(env)) => {
+                        if let Some(auth) = self.on_auth_envelope(env)? {
+                            return Ok(auth);
+                        }
+                    }
+                },
+                _ = tick.tick() => {
+                    if let Err(f) = self.establish.check_timeout(Instant::now()) {
+                        return Err(self.fail(&f));
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_auth_envelope(&mut self, env: PeerEnvelope) -> Result<Option<Authenticated>, End> {
+        let now = Instant::now();
+        let pk = self.establish.controller_pk().to_bytes();
+        match env.body {
+            Some(peer_envelope::Body::OpaqueKe1(ke1)) => {
+                // Counted before KE1 is looked at (design §6.3).
+                let attempt = self.limiter.begin_attempt(&pk, now);
+                match self.establish.on_ke1(now, &self.record, &ke1, attempt) {
+                    Ok(ke2) => {
+                        self.send(peer_envelope::Body::OpaqueKe2(ke2));
+                        Ok(None)
+                    }
+                    Err(f) => Err(self.fail(&f)),
+                }
+            }
+            Some(peer_envelope::Body::OpaqueKe3(ke3)) => {
+                if let Err(f) = self.establish.on_ke3(now, &ke3) {
+                    return Err(self.fail(&f));
+                }
+                self.on_sealed_list(env.piggyback_sealed)
+            }
+            Some(peer_envelope::Body::Sealed(s)) => {
+                let mut list = vec![s];
+                list.extend(env.piggyback_sealed);
+                self.on_sealed_list(list)
+            }
+            // The controller gave up (signaling hangups are enough before
+            // anything was established).
+            Some(peer_envelope::Body::Hangup(_)) => Err(End::quiet(EndReason::NotAuthenticated)),
+            _ => {
+                tracing::debug!(
+                    "session {:?}: unexpected message during authentication",
+                    self.id
+                );
+                let f = Failure {
+                    code: ErrorCode::AuthFailed,
+                    kind: rapport_session::establish::FailureKind::Protocol,
+                    reason: "unexpected message",
+                };
+                Err(self.fail(&f))
+            }
+        }
+    }
+
+    fn on_sealed_list(&mut self, list: Vec<Sealed>) -> Result<Option<Authenticated>, End> {
+        let mut it = list.into_iter();
+        while let Some(s) = it.next() {
+            let sf = self
+                .second_factor
+                .as_mut()
+                .map(|s| s as &mut dyn SecondFactor);
+            match self.establish.on_sealed(Instant::now(), now_s(), &s, sf) {
+                Ok(AgentProgress::NeedMore) => {}
+                Ok(AgentProgress::Authenticated(a)) => {
+                    let a = *a;
+                    return Ok(Some(Authenticated {
+                        offer: a.offer,
+                        channel: a.channel,
+                        pending: it.collect(),
+                    }));
+                }
+                Err(f) => return Err(self.fail(&f)),
+            }
+        }
+        Ok(None)
+    }
+
+    // -- 3. + 4. WebRTC and streaming --------------------------------------
+
+    async fn stream(&mut self, auth: Authenticated) -> End {
+        let Authenticated {
+            offer,
+            mut channel,
+            pending,
+        } = auth;
+        // Check 1: the sealed fingerprint is the one in the SDP.
+        let Ok(claimed) = <[u8; 32]>::try_from(offer.dtls_fingerprint_sha256.as_slice()) else {
+            return self.fingerprint_mismatch("sealed fingerprint is not 32 bytes");
+        };
+        match sdp_fingerprint(&offer.sdp) {
+            Ok(in_sdp) if bool::from(in_sdp.ct_eq(&claimed)) => {}
+            _ => return self.fingerprint_mismatch("offer fingerprint differs from its SDP"),
+        }
+
+        let mut cfg = TransportConfig::new(Role::Agent);
+        cfg.udp_addrs = self.transport.udp_addrs.clone();
+        cfg.max_bitrate_bps = u64::from(self.transport.max_kbps) * 1000;
+        if self.transport.use_relay {
+            cfg.ice_servers = self.latest_turn().map(ice_servers).unwrap_or_default();
+        }
+        let start_kbps = u32::try_from(cfg.initial_bitrate_bps / 1000).unwrap_or(1000);
+        let (peer, events) = match Peer::new(cfg).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!("session {:?}: transport: {e}", self.id);
+                return End::new(EndReason::Error, ErrorCode::Internal);
+            }
+        };
+        let peer = Arc::new(peer);
+        let answer = match peer.accept_offer(&offer.sdp).await {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!("session {:?}: offer rejected: {e}", self.id);
+                let _ = peer.close().await;
+                return End::new(EndReason::Error, ErrorCode::MalformedMessage);
+            }
+        };
+        let fingerprint = match peer.local_fingerprint().await {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::error!("session {:?}: no local fingerprint: {e}", self.id);
+                let _ = peer.close().await;
+                return End::new(EndReason::Error, ErrorCode::Internal);
+            }
+        };
+        if !self.send_sealed(
+            &mut channel,
+            sealed_payload::Body::Answer(SessionDescription {
+                sdp: answer,
+                dtls_fingerprint_sha256: fingerprint.to_vec(),
+            }),
+        ) {
+            let _ = peer.close().await;
+            return End::new(EndReason::Error, ErrorCode::Internal);
+        }
+
+        let displays = self.host.displays().unwrap_or_else(|e| {
+            tracing::warn!("cannot list displays: {e}");
+            Vec::new()
+        });
+        let primary = displays
+            .iter()
+            .find(|d| d.primary)
+            .or(displays.first())
+            .map_or(1, |d| d.display_id);
+        self.host.inject(InputJob::Layout(displays.clone()));
+        let mut live = Live {
+            peer: peer.clone(),
+            channel,
+            claimed,
+            verified: false,
+            deadline: Instant::now() + self.transport.connect_timeout,
+            session: AgentSession::new(
+                Instant::now(),
+                displays,
+                primary,
+                vec![Permission::View, Permission::Input],
+            ),
+            limits: StreamLimits {
+                max_kbps: self.transport.max_kbps,
+                start_kbps,
+                max_height: NATIVE,
+                quality: QualityMode::QualityAuto,
+            },
+            media: None,
+            secure_desktop: false,
+        };
+        for s in pending {
+            if let Err(end) = self.on_live_sealed(&mut live, &s).await {
+                live.media = None;
+                let _ = peer.close().await;
+                return end;
+            }
+        }
+        let end = self.live_loop(&mut live, events).await;
+        live.media = None;
+        let _ = peer.close().await;
+        end
+    }
+
+    fn latest_turn(&mut self) -> Option<TurnCredentials> {
+        // Credentials that arrived while authenticating are still queued.
+        let mut latest = None;
+        let mut keep = Vec::new();
+        while let Ok(m) = self.inbox.try_recv() {
+            match m {
+                ToSession::Turn(t) => latest = Some(t),
+                other => keep.push(other),
+            }
+        }
+        // Put the rest back in order: they are processed by the live loop.
+        self.requeued = keep;
+        latest
+    }
+
+    fn fingerprint_mismatch(&self, why: &str) -> End {
+        tracing::warn!(
+            "security: session {:?} from {}: {why}",
+            self.id,
+            self.controller_device
+        );
+        End::new(
+            EndReason::FingerprintMismatch,
+            ErrorCode::FingerprintMismatch,
+        )
+    }
+
+    /// Seals and sends; false if sealing failed (the channel is unusable).
+    fn send_sealed(&self, channel: &mut SealedChannel, body: sealed_payload::Body) -> bool {
+        match channel.seal(body) {
+            Ok(s) => {
+                self.send(peer_envelope::Body::Sealed(s));
+                true
+            }
+            Err(e) => {
+                tracing::error!("session {:?}: seal: {e}", self.id);
+                false
+            }
+        }
+    }
+
+    async fn on_live_sealed(&mut self, live: &mut Live, s: &Sealed) -> Result<(), End> {
+        match live.channel.open(s) {
+            Ok(sealed_payload::Body::IceCandidate(c)) => {
+                let c = IceCandidate {
+                    candidate: c.candidate,
+                    sdp_mid: (!c.sdp_mid.is_empty()).then_some(c.sdp_mid),
+                    sdp_mline_index: u16::try_from(c.sdp_mline_index).ok(),
+                };
+                if let Err(e) = live.peer.add_remote_candidate(c).await {
+                    tracing::debug!("session {:?}: candidate rejected: {e}", self.id);
+                }
+                Ok(())
+            }
+            Ok(sealed_payload::Body::IceEnd(_)) => Ok(()),
+            Ok(_) => {
+                tracing::warn!("session {:?}: unexpected sealed message", self.id);
+                Err(End::new(EndReason::Error, ErrorCode::UnexpectedMessage))
+            }
+            Err(f) => {
+                tracing::warn!("session {:?}: {f}", self.id);
+                Err(End::new(EndReason::Error, f.code))
+            }
+        }
+    }
+
+    async fn live_loop(&mut self, live: &mut Live, mut events: mpsc::Receiver<Event>) -> End {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        for m in std::mem::take(&mut self.requeued) {
+            if let Some(end) = self.on_live_message(live, m).await {
+                return end;
+            }
+        }
+        loop {
+            tokio::select! {
+                msg = self.inbox.recv() => {
+                    let Some(msg) = msg else {
+                        return End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser);
+                    };
+                    if let Some(end) = self.on_live_message(live, msg).await {
+                        return end;
+                    }
+                }
+                ev = events.recv() => {
+                    let Some(ev) = ev else {
+                        return End::quiet(EndReason::Lost);
+                    };
+                    if let Some(end) = self.on_event(live, ev).await {
+                        return end;
+                    }
+                }
+                out = next_media(&mut live.media) => {
+                    if let Some(end) = self.on_media(live, out).await {
+                        return end;
+                    }
+                }
+                _ = tick.tick() => {
+                    if let Some(end) = self.on_tick(live).await {
+                        return end;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn on_live_message(&mut self, live: &mut Live, msg: ToSession) -> Option<End> {
+        match msg {
+            ToSession::Envelope(env) => match env.body {
+                Some(peer_envelope::Body::Sealed(s)) => {
+                    let mut list = vec![s];
+                    list.extend(env.piggyback_sealed);
+                    for s in &list {
+                        if let Err(end) = self.on_live_sealed(live, s).await {
+                            return Some(end);
+                        }
+                    }
+                    None
+                }
+                Some(peer_envelope::Body::Hangup(_)) if !live.verified => {
+                    Some(End::quiet(EndReason::ControllerHangup))
+                }
+                Some(peer_envelope::Body::Hangup(_)) => {
+                    // Over DTLS the controller says so itself; a hangup that
+                    // only the signaling server relays could be forged.
+                    tracing::debug!("session {:?}: signaling hangup ignored", self.id);
+                    None
+                }
+                _ => {
+                    tracing::debug!("session {:?}: unexpected envelope ignored", self.id);
+                    None
+                }
+            },
+            // Relay refresh belongs to task 2.14.
+            ToSession::Turn(_) => None,
+            ToSession::TakeOver { by_device, done } => {
+                self.take_over(live, &by_device).await;
+                let _ = done.send(());
+                Some(End::new(EndReason::TakenOver, ErrorCode::TakenOver))
+            }
+            ToSession::Shutdown => {
+                self.control_hangup(live, ErrorCode::EndedByLocalUser).await;
+                Some(End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser))
+            }
+        }
+    }
+
+    /// Protocol §6.9 rule 4, the old session's part: release input, tell
+    /// the controller who took over, hang up.
+    async fn take_over(&mut self, live: &mut Live, by_device: &str) {
+        if self.shared.arbiter().release(self.id) {
+            self.host.inject(InputJob::ReleaseAll);
+        }
+        // Not active any more: no notice should name it.
+        self.shared.peers().remove(&self.id);
+        if live.verified {
+            let notice = notice(NoticeKind::ControlTakenOver, Some(by_device));
+            let _ = live.peer.send(notice.channel, &notice.data).await;
+        }
+        self.control_hangup(live, ErrorCode::TakenOver).await;
+        // TODO(stage 3): void this session's recovery token (protocol §9.2).
+    }
+
+    async fn control_hangup(&mut self, live: &mut Live, code: ErrorCode) {
+        if !live.verified {
+            return;
+        }
+        for a in live.session.hangup(code.into()) {
+            if let AgentAction::Send(o) = a {
+                let _ = live.peer.send(o.channel, &o.data).await;
+            }
+        }
+        // Give the data channel a moment to deliver before the close.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    async fn on_event(&mut self, live: &mut Live, ev: Event) -> Option<End> {
+        match ev {
+            Event::LocalCandidate(c) => {
+                let body = sealed_payload::Body::IceCandidate(SealedCandidate {
+                    candidate: c.candidate,
+                    sdp_mid: c.sdp_mid.unwrap_or_default(),
+                    sdp_mline_index: u32::from(c.sdp_mline_index.unwrap_or(0)),
+                });
+                if !self.send_sealed(&mut live.channel, body) {
+                    return Some(End::new(EndReason::Error, ErrorCode::Internal));
+                }
+                None
+            }
+            Event::GatheringComplete => {
+                let body = sealed_payload::Body::IceEnd(IceEndOfCandidates {});
+                if !self.send_sealed(&mut live.channel, body) {
+                    return Some(End::new(EndReason::Error, ErrorCode::Internal));
+                }
+                None
+            }
+            Event::Connected if !live.verified => {
+                // Check 3: the certificate is the one the sealed message named.
+                match live.peer.verify_remote_fingerprint(&live.claimed).await {
+                    Ok(()) => {
+                        live.verified = true;
+                        tracing::info!(
+                            "session {:?}: connected to {}, DTLS fingerprint verified",
+                            self.id,
+                            self.controller_device
+                        );
+                        None
+                    }
+                    Err(_) => Some(self.fingerprint_mismatch("DTLS certificate does not match")),
+                }
+            }
+            // Nothing from the data channels before the fingerprint checked out.
+            Event::Data { .. } if !live.verified => None,
+            Event::Data {
+                channel: Channel::Control,
+                data,
+            } => match live.session.on_control(Instant::now(), &data) {
+                Ok(actions) => self.run_actions(live, actions).await,
+                Err(e) => {
+                    tracing::debug!("session {:?}: control message dropped: {e}", self.id);
+                    None
+                }
+            },
+            Event::Data {
+                channel: Channel::Input,
+                data,
+            } => match live.session.on_input(Instant::now(), &data) {
+                Ok(actions) => self.run_actions(live, actions).await,
+                Err(e) => {
+                    tracing::debug!("session {:?}: input dropped: {e}", self.id);
+                    None
+                }
+            },
+            Event::KeyframeRequested => {
+                if let Some(m) = &live.media {
+                    m.request_keyframe();
+                }
+                None
+            }
+            Event::Failed | Event::Closed => Some(End::quiet(EndReason::Lost)),
+            // ICE may recover; the session heartbeat decides (3 s).
+            Event::Disconnected => {
+                tracing::debug!("session {:?}: connection interrupted", self.id);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    async fn on_media(&mut self, live: &mut Live, out: Option<MediaEvent>) -> Option<End> {
+        match out {
+            Some(MediaEvent::Video(f)) => {
+                if let Err(e) = live.peer.send_video(&f.data, f.duration).await {
+                    tracing::debug!("send video: {e}");
+                }
+            }
+            Some(MediaEvent::CursorShape(s)) => {
+                if let Some(o) =
+                    live.session
+                        .cursor_shape(s.width, s.height, s.hotspot, s.rgba.to_vec())
+                {
+                    let _ = live.peer.send(o.channel, &o.data).await;
+                }
+            }
+            Some(MediaEvent::CursorPos(p)) => {
+                let o = live
+                    .session
+                    .cursor_position(p.display_id, p.x, p.y, p.visible);
+                let _ = live.peer.send(o.channel, &o.data).await;
+            }
+            Some(MediaEvent::Desktop(DesktopState::Secure)) => {
+                live.secure_desktop = true;
+                if let Some(o) = live.session.secure_desktop(Instant::now()) {
+                    let _ = live.peer.send(o.channel, &o.data).await;
+                }
+            }
+            Some(MediaEvent::Desktop(DesktopState::Available)) => {
+                live.secure_desktop = false;
+                live.session.desktop_available();
+            }
+            None => {
+                tracing::error!("session {:?}: capture stopped", self.id);
+                return Some(End::new(EndReason::Error, ErrorCode::Internal));
+            }
+        }
+        None
+    }
+
+    async fn on_tick(&mut self, live: &mut Live) -> Option<End> {
+        let now = Instant::now();
+        if !live.verified && now >= live.deadline {
+            tracing::info!("session {:?}: WebRTC did not connect in time", self.id);
+            return Some(End::new(
+                EndReason::ConnectTimeout,
+                ErrorCode::ConnectTimeout,
+            ));
+        }
+        let actions = live.session.tick(now);
+        if let Some(end) = self.run_actions(live, actions).await {
+            return Some(end);
+        }
+        if live.secure_desktop
+            && let Some(o) = live.session.secure_desktop(now)
+        {
+            let _ = live.peer.send(o.channel, &o.data).await;
+        }
+        if let Some(m) = &live.media {
+            let bwe = live.peer.bandwidth_estimate_bps() / 1000;
+            m.update_bandwidth(now, u32::try_from(bwe).unwrap_or(u32::MAX));
+        }
+        None
+    }
+
+    /// Executes session actions; `Some` ends the session.
+    async fn run_actions(&mut self, live: &mut Live, actions: Vec<AgentAction>) -> Option<End> {
+        for a in actions {
+            match a {
+                AgentAction::Send(o) => {
+                    let _ = live.peer.send(o.channel, &o.data).await;
+                }
+                AgentAction::Inject(cmd) => {
+                    let verdict =
+                        self.shared
+                            .arbiter()
+                            .on_remote_input(self.id, &cmd, Instant::now());
+                    match verdict {
+                        Verdict::Inject { release_first } => {
+                            if release_first {
+                                self.host.inject(InputJob::ReleaseAll);
+                            }
+                            self.host.inject(InputJob::Cmd(cmd));
+                        }
+                        Verdict::Drop {
+                            refusal,
+                            notify: true,
+                        } => {
+                            let o = match refusal {
+                                Refusal::HeldBy(other) => {
+                                    let who = self.shared.peers().get(&other).cloned();
+                                    notice(NoticeKind::InputHeldByOther, who.as_deref())
+                                }
+                                Refusal::LocalInput => notice(NoticeKind::LocalInputActive, None),
+                            };
+                            let _ = live.peer.send(o.channel, &o.data).await;
+                        }
+                        Verdict::Drop { .. } => {}
+                    }
+                }
+                AgentAction::ReleaseAll => {
+                    if self.shared.arbiter().on_release_all(self.id) {
+                        self.host.inject(InputJob::ReleaseAll);
+                    }
+                }
+                AgentAction::Started { display_id } => {
+                    live.media = Some(self.host.pipeline.subscribe(
+                        display_id,
+                        live.limits,
+                        Instant::now(),
+                    ));
+                    tracing::info!("session {:?}: streaming display #{display_id}", self.id);
+                }
+                AgentAction::SelectDisplay(id) => {
+                    if let Some(m) = &live.media {
+                        m.select_display(id);
+                    }
+                }
+                AgentAction::Quality(q) => {
+                    let mode = QualityMode::try_from(q.mode).unwrap_or(QualityMode::QualityAuto);
+                    if let Some(m) = &live.media {
+                        m.set_quality(mode, q.max_bitrate_kbps);
+                    }
+                }
+                AgentAction::SessionLost => return Some(End::quiet(EndReason::Lost)),
+                AgentAction::Hangup { .. } => return Some(End::quiet(EndReason::ControllerHangup)),
+            }
+        }
+        None
+    }
+}
+
+/// A session once WebRTC is being set up.
+struct Live {
+    peer: Arc<Peer>,
+    channel: SealedChannel,
+    /// The controller's DTLS fingerprint from the sealed `Offer`.
+    claimed: [u8; 32],
+    /// DTLS is up and the certificate matched `claimed`.
+    verified: bool,
+    deadline: Instant,
+    session: AgentSession,
+    limits: StreamLimits,
+    media: Option<Subscription>,
+    secure_desktop: bool,
+}
+
+async fn next_media(media: &mut Option<Subscription>) -> Option<MediaEvent> {
+    match media {
+        Some(m) => m.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn notice(kind: NoticeKind, peer: Option<&str>) -> Outgoing {
+    let mut args = HashMap::new();
+    if let Some(p) = peer {
+        args.insert("peer".to_owned(), p.to_owned());
+    }
+    Outgoing::new(
+        Channel::Control,
+        &ControlMessage {
+            body: Some(control_message::Body::Notice(Notice {
+                level: NoticeLevel::NoticeWarning as i32,
+                kind: kind as i32,
+                args,
+            })),
+        },
+    )
+}
+
+fn ice_servers(t: TurnCredentials) -> Vec<IceServer> {
+    t.servers
+        .into_iter()
+        .map(|s| IceServer {
+            urls: s.urls,
+            username: t.username.clone(),
+            credential: t.password.clone(),
+        })
+        .collect()
+}

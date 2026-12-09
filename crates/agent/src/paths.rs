@@ -38,6 +38,11 @@ impl AgentPaths {
         self.agent_dir().join("state.toml")
     }
 
+    /// Taken by every process that changes the TOTP record (review R1).
+    pub fn totp_lock_file(&self) -> PathBuf {
+        self.secrets_dir().join("totp.lock")
+    }
+
     // File logging arrives in task 2.4 step 5.
     #[allow(dead_code)]
     pub fn logs_dir(&self) -> PathBuf {

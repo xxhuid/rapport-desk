@@ -102,6 +102,7 @@ pub struct InputArbiter {
 }
 
 impl InputArbiter {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -201,6 +202,8 @@ impl InputArbiter {
     /// Physical input on the local keyboard or mouse (stage 3 hooks).
     /// Returns true when remote input just started to yield and the holder
     /// had something pressed: run `ReleaseAll` so no key stays down.
+    // Called by the local input hooks (stage 3).
+    #[allow(dead_code)]
     pub fn on_local_input(&mut self, now: Instant) -> bool {
         let starting = !self.local_active(now);
         self.last_local_input = Some(now);

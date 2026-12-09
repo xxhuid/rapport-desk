@@ -52,6 +52,7 @@ impl ResolutionPolicy {
         }
     }
 
+    #[cfg_attr(not(feature = "dev-lan"), allow(dead_code))]
     pub fn mode(&self) -> QualityMode {
         self.mode
     }

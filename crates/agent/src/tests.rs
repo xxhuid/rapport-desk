@@ -10,9 +10,8 @@ use prost::Message as _;
 use rapport_crypto::IdentityKey;
 use rapport_crypto::identity::sign_register;
 use rapport_protocol::v1::{
-    ClientHello, ConnectRequest, Error as ErrorMsg, ErrorCode, HeartbeatAck, LoggedIn,
-    PeerEnvelope, Register, Registered, ServerHello, SignalMessage, peer_envelope,
-    signal_message::Body,
+    ClientHello, Error as ErrorMsg, ErrorCode, HeartbeatAck, LoggedIn, PeerEnvelope, Register,
+    Registered, ServerHello, SignalMessage, signal_message::Body,
 };
 use rapport_signal_server::config::{Config, FileConfig, TurnSecret};
 use rapport_signal_server::server;
@@ -31,10 +30,10 @@ use crate::signal::{
     Timing, spawn,
 };
 
-const WAIT: Duration = Duration::from_secs(10);
+pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
-struct MemIds(Mutex<Option<String>>);
+pub(crate) struct MemIds(Mutex<Option<String>>);
 
 impl DeviceIdStore for MemIds {
     fn device_id(&self) -> Option<String> {
@@ -46,7 +45,7 @@ impl DeviceIdStore for MemIds {
     }
 }
 
-fn client_config(urls: &[String]) -> ClientConfig {
+pub(crate) fn client_config(urls: &[String]) -> ClientConfig {
     ClientConfig {
         endpoints: urls.iter().map(|u| url::parse(u).unwrap()).collect(),
         version: version_info(),
@@ -60,7 +59,7 @@ fn client_config(urls: &[String]) -> ClientConfig {
     }
 }
 
-async fn real_server() -> String {
+pub(crate) async fn real_server() -> String {
     let file: FileConfig = toml::from_str(
         r#"
         database = ":memory:"
@@ -97,14 +96,14 @@ async fn wait_status(h: &SignalHandle, want: impl Fn(&Status) -> bool) -> Status
     .expect("status reached in time")
 }
 
-async fn online(h: &SignalHandle) -> String {
+pub(crate) async fn online(h: &SignalHandle) -> String {
     match wait_status(h, |s| matches!(s, Status::Online { .. })).await {
         Status::Online { device_id } => device_id,
         _ => unreachable!(),
     }
 }
 
-async fn next_event(rx: &mut mpsc::Receiver<SignalEvent>) -> SignalEvent {
+pub(crate) async fn next_event(rx: &mut mpsc::Receiver<SignalEvent>) -> SignalEvent {
     tokio::time::timeout(WAIT, rx.recv())
         .await
         .expect("event in time")
@@ -492,68 +491,4 @@ async fn routes_messages_and_session_errors() {
     // Outgoing messages go out while online.
     h.send(Body::Peer(PeerEnvelope::default())).unwrap();
     assert!(matches!(take(&mut ws).await, Some(Body::Peer(_))));
-}
-
-// ---------------------------------------------------------------------------
-// Agent loop
-// ---------------------------------------------------------------------------
-
-/// A controller (registered device) sends a `ConnectRequest` to the agent,
-/// which is not serving sessions yet and must refuse it.
-#[tokio::test]
-async fn agent_refuses_connection_requests_for_now() {
-    let url = real_server().await;
-    let ids = Arc::new(MemIds::default());
-    let agent_key = Arc::new(IdentityKey::generate().unwrap());
-    tokio::spawn(crate::run::serve(
-        client_config(std::slice::from_ref(&url)),
-        agent_key,
-        ids.clone(),
-        std::future::pending(),
-    ));
-    let agent_id = tokio::time::timeout(WAIT, async {
-        loop {
-            if let Some(id) = ids.device_id() {
-                return id;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-
-    // The controller side, as a second signaling client.
-    let (tx, mut rx) = mpsc::channel(16);
-    let (ctl, _task) = spawn(
-        client_config(&[url]),
-        Arc::new(IdentityKey::generate().unwrap()),
-        Arc::new(MemIds::default()),
-        tx,
-    );
-    online(&ctl).await;
-    let _ = next_event(&mut rx).await; // DeviceIdAssigned
-    let req = ConnectRequest {
-        target_device_id: agent_id.clone(),
-        controller_pk: vec![9; 32],
-        version: Some(version_info()),
-        ..Default::default()
-    };
-    ctl.send(Body::Peer(PeerEnvelope {
-        session_id: vec![5; 16],
-        to_device_id: agent_id.clone(),
-        body: Some(peer_envelope::Body::ConnectRequest(req.encode_to_vec())),
-        ..Default::default()
-    }))
-    .unwrap();
-    match next_event(&mut rx).await {
-        SignalEvent::Envelope(env) => {
-            assert_eq!(env.from_device_id, agent_id);
-            assert_eq!(env.session_id, vec![5; 16]);
-            let Some(peer_envelope::Body::ConnectReject(r)) = env.body else {
-                panic!("expected ConnectReject, got {env:?}");
-            };
-            assert_eq!(r.code(), ErrorCode::AuthMethodUnavailable);
-        }
-        other => panic!("expected an envelope, got {other:?}"),
-    }
 }

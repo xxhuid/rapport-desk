@@ -1,28 +1,24 @@
 //! The agent's main loop (`docs/stage2-agent-design.md` §2): load the local
 //! state, stay online at the signaling server and route what arrives.
-//!
-//! Sessions are not served yet (task 2.4 step 4): every incoming
-//! `ConnectRequest` is answered with a `ConnectReject` so the controller
-//! does not wait for a timeout.
+//! Incoming sessions are served by [`Manager`].
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use prost::Message as _;
 use rapport_crypto::IdentityKey;
-use rapport_keystore::FileStore;
-use rapport_protocol::v1::{
-    ConnectReject, ConnectRequest, ErrorCode, PeerEnvelope, Platform, VersionInfo, peer_envelope,
-    signal_message::Body,
-};
-use rapport_protocol::{MAX_MESSAGE_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR};
+use rapport_keystore::{FileStore, SecretStore};
+use rapport_protocol::v1::{Platform, VersionInfo};
+use rapport_protocol::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
 use tokio::sync::mpsc;
 
 use crate::config::AgentConfig;
 use crate::paths::AgentPaths;
-use crate::router::{Route, Router};
-use crate::signal::{self, ClientConfig, DeviceIdStore, SignalEvent, SignalHandle, Timing};
+use crate::sessions::hooks::{AllowAll, LogAudit, MemoryLimiter};
+use crate::sessions::host::Host;
+use crate::sessions::incoming::TransportOptions;
+use crate::sessions::manager::{Deps, Manager};
+use crate::signal::{self, ClientConfig, DeviceIdStore, SignalEvent, Timing};
 use crate::state::AgentState;
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -54,8 +50,9 @@ pub fn run(args: &[String]) -> Res<()> {
         None => AgentPaths::for_current_user().ok_or("cannot find the user data directory")?,
     };
     let cfg = AgentConfig::load_or_create(&paths.config_file())?;
-    let store = FileStore::for_current_user(paths.secrets_dir())?;
-    let key = crate::identity::load_or_create(&store)?;
+    let store: Arc<dyn SecretStore> = Arc::new(FileStore::for_current_user(paths.secrets_dir())?);
+    crate::auth_store::use_lock_file(paths.totp_lock_file());
+    let key = Arc::new(crate::identity::load_or_create(&*store)?);
     let state = AgentState::load(&paths.state_file(), &key.public_key().to_bytes())?;
     match state.device_id() {
         Some(id) => tracing::info!("device ID {id}"),
@@ -70,10 +67,34 @@ pub fn run(args: &[String]) -> Res<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(serve(client, Arc::new(key), Arc::new(state), async {
-        let _ = tokio::signal::ctrl_c().await;
-    }));
+    rt.block_on(async {
+        let deps = Deps {
+            key: key.clone(),
+            store,
+            version: version_info(),
+            host: platform_host(),
+            access: Arc::new(AllowAll),
+            limiter: Arc::new(MemoryLimiter::default()),
+            audit: Arc::new(LogAudit),
+            transport: TransportOptions::default(),
+        };
+        serve(client, key, Arc::new(state), deps, async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+    });
     Ok(())
+}
+
+#[cfg(windows)]
+fn platform_host() -> Option<Arc<Host>> {
+    Some(Arc::new(crate::sessions::host::windows::host()))
+}
+
+/// Capture and input exist on Windows only so far (AGENTS.md §2).
+#[cfg(not(windows))]
+fn platform_host() -> Option<Arc<Host>> {
+    None
 }
 
 pub fn version_info() -> VersionInfo {
@@ -98,45 +119,40 @@ pub async fn serve(
     cfg: ClientConfig,
     key: Arc<IdentityKey>,
     ids: Arc<dyn DeviceIdStore>,
+    deps: Deps,
     shutdown: impl Future<Output = ()>,
 ) {
     let (ev_tx, mut ev_rx) = mpsc::channel(EVENT_QUEUE);
     let (signal, _task) = signal::spawn(cfg, key, ids, ev_tx);
-    let router = Router::default();
+    let mut manager = Manager::new(deps, signal);
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
             () = &mut shutdown => {
                 tracing::info!("shutting down");
+                manager.shutdown().await;
                 return;
             }
             ev = ev_rx.recv() => match ev {
-                Some(ev) => on_event(&signal, &router, ev),
-                None => return,
+                Some(ev) => on_event(&mut manager, ev),
+                None => {
+                    manager.shutdown().await;
+                    return;
+                }
             },
+            Some(msg) = manager.next() => manager.on_session(msg),
         }
     }
 }
 
-fn on_event(signal: &SignalHandle, router: &Router, ev: SignalEvent) {
+fn on_event(manager: &mut Manager, ev: SignalEvent) {
     match ev {
-        SignalEvent::Envelope(env) => match router.route(env) {
-            Route::NewIncoming(env) => reject_incoming(signal, &env),
-            Route::Incoming(_) | Route::Local(..) => {
-                // No session is registered before step 4.
-                tracing::debug!("message for a session that is not served yet");
-            }
-            Route::Drop(why) => tracing::debug!("dropped envelope: {why}"),
-        },
-        SignalEvent::TurnCredentials(t) => {
-            tracing::debug!("TURN credentials for {:?}", router.owner(&t.session_id));
-        }
+        SignalEvent::Envelope(env) => manager.on_envelope(env),
+        SignalEvent::TurnCredentials(t) => manager.on_turn(t),
         SignalEvent::SessionError(e) => {
-            tracing::debug!(
-                "session error {} for {:?}",
-                e.code().as_str_name(),
-                router.owner(&e.session_id)
-            );
+            // The server could not deliver (the controller went offline);
+            // the session's own timeouts end it.
+            tracing::debug!("session error {}", e.code().as_str_name());
         }
         SignalEvent::Presence(p) => tracing::debug!("presence of {}: {}", p.device_id, p.online),
         SignalEvent::ClockSkew { seconds } => {
@@ -149,42 +165,6 @@ fn on_event(signal: &SignalHandle, router: &Router, ev: SignalEvent) {
             Some(old) => tracing::warn!("device ID changed from {old} to {device_id}"),
             None => tracing::info!("registered as device {device_id}"),
         },
-    }
-}
-
-/// Answers a `ConnectRequest` while sessions are not served: protocol §6.2
-/// step 1 (version), then "no usable authentication method".
-fn reject_incoming(signal: &SignalHandle, env: &PeerEnvelope) {
-    let Some(peer_envelope::Body::ConnectRequest(raw)) = &env.body else {
-        return;
-    };
-    if raw.len() > MAX_MESSAGE_BYTES {
-        return;
-    }
-    let Ok(req) = ConnectRequest::decode(raw.as_slice()) else {
-        tracing::debug!("malformed ConnectRequest from {}", env.from_device_id);
-        return;
-    };
-    let code = match &req.version {
-        Some(v) if v.protocol_major == PROTOCOL_MAJOR => ErrorCode::AuthMethodUnavailable,
-        _ => ErrorCode::ProtocolUnsupported,
-    };
-    tracing::info!(
-        "connection request from {} refused: {}",
-        env.from_device_id,
-        code.as_str_name()
-    );
-    let reply = PeerEnvelope {
-        session_id: env.session_id.clone(),
-        to_device_id: env.from_device_id.clone(),
-        body: Some(peer_envelope::Body::ConnectReject(ConnectReject {
-            code: code.into(),
-            retry_after_s: 0,
-        })),
-        ..Default::default()
-    };
-    if let Err(e) = signal.send(Body::Peer(reply)) {
-        tracing::debug!("cannot answer the connection request: {e}");
     }
 }
 

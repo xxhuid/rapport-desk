@@ -4,10 +4,10 @@
 //! `dev-setup` feature, never in release builds; the text is for developers
 //! and therefore not localized.
 //!
-//! Stop the agent before `totp on` / `totp off`: the agent's TOTP lock only
-//! covers its own process, so a check running at the same moment could
-//! write the old record back (security re-review R1). Step 4 moves these
-//! changes into the agent process.
+//! `totp on` / `totp off` may run while the agent runs: both take the same
+//! lock file around every TOTP change, so neither can write an old record
+//! back over the other's (security re-review R1). The agent reads the
+//! password and TOTP settings for every connection; no restart is needed.
 //!
 //! ```text
 //! rapport-agent dev-setup password  [--data-dir DIR]
@@ -76,6 +76,7 @@ pub fn run(args: &[String]) -> Res<()> {
         None => AgentPaths::for_current_user().ok_or("cannot find the user data directory")?,
     };
     let store: Arc<dyn SecretStore> = Arc::new(FileStore::for_current_user(paths.secrets_dir())?);
+    auth_store::use_lock_file(paths.totp_lock_file());
     let key = crate::identity::load_or_create(&*store)?;
     let agent_pk = key.public_key();
     match cmd {
@@ -93,10 +94,9 @@ pub fn run(args: &[String]) -> Res<()> {
             }
             println!("Deriving the password record (a few seconds)...");
             auth_store::set_password(&*store, first.as_bytes(), &agent_pk)?;
-            println!("Password set. Restart the agent to use it.");
+            println!("Password set. It applies from the next connection on.");
         }
         Command::TotpOn => {
-            println!("Make sure the agent is not running (it could undo this change).");
             let state = AgentState::load(&paths.state_file(), &agent_pk.to_bytes())?;
             let account = state.device_id().unwrap_or_else(|| "agent".into());
             let (secret, codes) = auth_store::enable_totp(&*store)?;
@@ -110,7 +110,6 @@ pub fn run(args: &[String]) -> Res<()> {
             println!("The agent asks for the code from the next connection on.");
         }
         Command::TotpOff => {
-            println!("Make sure the agent is not running (it could undo this change).");
             auth_store::disable_totp(&*store)?;
             println!("TOTP turned off.");
         }
