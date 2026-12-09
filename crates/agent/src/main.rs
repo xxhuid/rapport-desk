@@ -21,7 +21,9 @@ compile_error!("the dev-setup feature is for debug builds only");
 mod identity;
 #[cfg(all(windows, feature = "dev-lan"))]
 mod lan;
-// Built everywhere so its tests run on every platform.
+// Built everywhere so its tests run on every platform. Only Windows has a
+// frame source so far (AGENTS.md §2), so elsewhere it is used by tests only.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod media;
 mod paths;
 mod process;

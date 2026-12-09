@@ -14,7 +14,7 @@ use rapport_crypto::{IdentityKey, SessionId};
 use rapport_keystore::SecretStore;
 use rapport_protocol::PROTOCOL_MAJOR;
 use rapport_protocol::v1::{
-    ConnectReject, ErrorCode, PeerEnvelope, TurnCredentials, VersionInfo, peer_envelope,
+    ConnectReject, ErrorCode, Hangup, PeerEnvelope, TurnCredentials, VersionInfo, peer_envelope,
     signal_message,
 };
 use rapport_session::establish::{AgentEstablish, FailureKind, IncomingRequest};
@@ -32,6 +32,10 @@ use crate::router::{Owner, Route, Router};
 use crate::signal::{SignalHandle, Status};
 
 type Pk = [u8; PUBLIC_KEY_LEN];
+/// A controller as the slot rules count it: device ID (signed login at the
+/// signaling server) and key together, so knowing someone's public key
+/// alone does not let one use their slots (security re-review R2-4).
+type Who = (String, Pk);
 
 /// Sessions still authenticating at the same time; more get `RATE_LIMITED`
 /// (each one holds an OPAQUE state and a task).
@@ -88,7 +92,7 @@ pub struct Manager {
     sessions: HashMap<SessionId, Entry>,
     shared: Arc<Shared>,
     /// Controllers that logged in successfully, and when.
-    known: HashMap<Pk, Instant>,
+    known: HashMap<Who, Instant>,
     from_tx: mpsc::Sender<FromSession>,
     from_rx: mpsc::Receiver<FromSession>,
 }
@@ -197,7 +201,7 @@ impl Manager {
             self.reject(&env, ErrorCode::RateLimited, retry);
             return;
         }
-        if !self.has_slot(&pk) {
+        if !self.has_slot(&(device.clone(), pk)) {
             self.reject(&env, ErrorCode::RateLimited, 5);
             return;
         }
@@ -293,17 +297,17 @@ impl Manager {
     }
 
     /// Whether a new session from `pk` may start authenticating.
-    fn has_slot(&mut self, pk: &Pk) -> bool {
+    fn has_slot(&mut self, who: &Who) -> bool {
         let now = Instant::now();
         self.known
             .retain(|_, t| now.saturating_duration_since(*t) < KNOWN_FOR);
-        let establishing: Vec<Pk> = self
+        let establishing: Vec<Who> = self
             .sessions
             .values()
             .filter(|e| e.phase == Phase::Establishing)
-            .map(|e| e.controller_pk)
+            .map(|e| (e.device.clone(), e.controller_pk))
             .collect();
-        slot_free(&establishing, pk, self.known.contains_key(pk))
+        slot_free(&establishing, who, self.known.contains_key(who))
     }
 
     pub fn on_session(&mut self, msg: FromSession) {
@@ -331,8 +335,9 @@ impl Manager {
         let Some(new_device) = self.sessions.get(&session).map(|e| e.device.clone()) else {
             return;
         };
-        if self.known.len() < MAX_KNOWN || self.known.contains_key(&controller_pk) {
-            self.known.insert(controller_pk, now);
+        let who = (new_device.clone(), controller_pk);
+        if self.known.len() < MAX_KNOWN || self.known.contains_key(&who) {
+            self.known.insert(who, now);
         }
         // Decide and revoke under one lock: a replaced session cannot start
         // operating between the two (security review L2).
@@ -394,15 +399,23 @@ impl Manager {
                         by_device: new_device.clone(),
                         done,
                     });
-                    waits.push((id, e.abort.clone(), wait));
+                    waits.push((id, e.device.clone(), e.abort.clone(), wait));
                 }
                 // The new session starts once the old ones released input
                 // and said goodbye, or were stopped.
                 let cleanup = self.cleanup();
                 tokio::spawn(async move {
-                    for (id, abort, w) in waits {
+                    for (id, device, abort, w) in waits {
                         if !matches!(tokio::time::timeout(TAKE_OVER_WAIT, w).await, Ok(Ok(()))) {
-                            cleanup.force_end(id, &abort, EndReason::TakenOver).await;
+                            cleanup
+                                .force_end(
+                                    id,
+                                    &device,
+                                    &abort,
+                                    EndReason::TakenOver,
+                                    ErrorCode::TakenOver,
+                                )
+                                .await;
                         }
                     }
                     let _ = admit.send(Admission::Admit);
@@ -413,6 +426,7 @@ impl Manager {
 
     fn cleanup(&self) -> Cleanup {
         Cleanup {
+            signal: self.signal.clone(),
             shared: self.shared.clone(),
             host: self.deps.host.clone(),
             manager: self.from_tx.clone(),
@@ -439,14 +453,22 @@ impl Manager {
             }
         }
         // Whatever did not end in time is stopped; input is released.
-        let left: Vec<(SessionId, AbortHandle)> = self
+        let left: Vec<(SessionId, String, AbortHandle)> = self
             .sessions
             .iter()
-            .map(|(id, e)| (*id, e.abort.clone()))
+            .map(|(id, e)| (*id, e.device.clone(), e.abort.clone()))
             .collect();
         let cleanup = self.cleanup();
-        for (id, abort) in left {
-            cleanup.force_end(id, &abort, EndReason::Shutdown).await;
+        for (id, device, abort) in left {
+            cleanup
+                .force_end(
+                    id,
+                    &device,
+                    &abort,
+                    EndReason::Shutdown,
+                    ErrorCode::EndedByLocalUser,
+                )
+                .await;
         }
         while let Ok(msg) = self.from_rx.try_recv() {
             if let FromSession::Ended { .. } = msg {
@@ -459,8 +481,8 @@ impl Manager {
 /// The slot rule for sessions still authenticating: at most
 /// [`MAX_PER_CONTROLLER`] per key, and the last [`RESERVED_FOR_KNOWN`]
 /// slots only for controllers that logged in recently.
-fn slot_free(establishing: &[Pk], pk: &Pk, known: bool) -> bool {
-    if establishing.iter().filter(|p| *p == pk).count() >= MAX_PER_CONTROLLER {
+fn slot_free<T: PartialEq>(establishing: &[T], who: &T, known: bool) -> bool {
+    if establishing.iter().filter(|p| *p == who).count() >= MAX_PER_CONTROLLER {
         return false;
     }
     let limit = if known {
@@ -477,7 +499,7 @@ mod tests {
 
     #[test]
     fn slots_per_controller_and_reserved_for_known_ones() {
-        let a = [1; 32];
+        let a: Pk = [1; 32];
         assert!(slot_free(&[], &a, false));
         assert!(slot_free(&[a], &a, false));
         assert!(!slot_free(&[a, a], &a, false), "two per controller");
@@ -488,6 +510,16 @@ mod tests {
         assert!(slot_free(&strangers, &[99; 32], true));
         let full: Vec<Pk> = (10..18u8).map(|i| [i; 32]).collect();
         assert!(!slot_free(&full, &[99; 32], true));
+        // Counted per (device, key): another device using the same public
+        // key has its own slots.
+        let mine = ("11111111111".to_owned(), a);
+        let theirs = ("22222222222".to_owned(), a);
+        assert!(slot_free(&[theirs.clone(), theirs.clone()], &mine, false));
+        assert!(!slot_free(
+            &[theirs.clone(), theirs],
+            &("22222222222".to_owned(), a),
+            false
+        ));
     }
 }
 
@@ -495,19 +527,38 @@ mod tests {
 /// end would have done (release input, leave the table).
 #[derive(Clone)]
 struct Cleanup {
+    signal: SignalHandle,
     shared: Arc<Shared>,
     host: Option<Arc<Host>>,
     manager: mpsc::Sender<FromSession>,
 }
 
 impl Cleanup {
-    async fn force_end(&self, id: SessionId, abort: &AbortHandle, reason: EndReason) {
+    async fn force_end(
+        &self,
+        id: SessionId,
+        device: &str,
+        abort: &AbortHandle,
+        reason: EndReason,
+        code: ErrorCode,
+    ) {
         if abort.is_finished() {
             // It ended by itself and reported so.
             return;
         }
         tracing::warn!("session {id:?} did not answer; stopping it");
         abort.abort();
+        // The controller still learns why, so it does not reconnect and
+        // take control back (protocol §6.9 rule 4; re-review R2-2).
+        let bye = PeerEnvelope {
+            session_id: id.as_bytes().to_vec(),
+            to_device_id: device.to_owned(),
+            body: Some(peer_envelope::Body::Hangup(Hangup {
+                reason: code.into(),
+            })),
+            ..Default::default()
+        };
+        let _ = self.signal.send(signal_message::Body::Peer(bye));
         if self.shared.arbiter().release(id)
             && let Some(h) = &self.host
         {

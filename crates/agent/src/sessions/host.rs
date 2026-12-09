@@ -31,6 +31,8 @@ pub struct Host {
 }
 
 impl Host {
+    // Only the Windows host and the tests build one so far.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn new(
         pipeline: MediaPipeline,
         displays: impl Fn() -> Result<Vec<DisplayInfo>, String> + Send + Sync + 'static,
