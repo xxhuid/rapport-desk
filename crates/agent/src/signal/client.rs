@@ -370,6 +370,7 @@ impl Client {
                     .map_err(|e| Outcome::Failed(e.to_string()))?
                     .to_bytes()
                     .to_vec(),
+                invite_code: String::new(),
             }),
         };
         send(ws, request).await.map_err(Outcome::Failed)?;

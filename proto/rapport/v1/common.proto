@@ -35,6 +35,8 @@ enum ErrorCode {
   REPLACED_BY_NEW_LOGIN = 24;
   ID_EXHAUSTED = 25;
   REGISTRATION_TIMEOUT = 26;
+  INVITE_REQUIRED = 27;           // 注册需要邀请码（ADR 0004）
+  INVITE_INVALID = 28;            // 邀请码无效、过期或已用完（不区分）
   PEER_OFFLINE = 30;
   PEER_NOT_FOUND = 31;
   NOT_ALLOWED = 32;

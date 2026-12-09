@@ -138,6 +138,7 @@ async fn register(addr: SocketAddr) -> Device {
                 .expect("sign")
                 .to_bytes()
                 .to_vec(),
+            invite_code: String::new(),
         }),
     )
     .await;
@@ -253,6 +254,7 @@ async fn registering_the_same_key_again_returns_the_same_id() {
                 .expect("sign")
                 .to_bytes()
                 .to_vec(),
+            invite_code: String::new(),
         }),
     )
     .await;
@@ -420,6 +422,7 @@ async fn bad_and_replayed_signatures() {
                 .expect("sign")
                 .to_bytes()
                 .to_vec(),
+            invite_code: String::new(),
         }),
     )
     .await;
@@ -564,6 +567,7 @@ async fn registration_rate_limit() {
                 .expect("sign")
                 .to_bytes()
                 .to_vec(),
+            invite_code: String::new(),
         }),
     )
     .await;
