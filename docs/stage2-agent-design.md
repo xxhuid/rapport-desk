@@ -68,7 +68,14 @@ rapport-agent（当前用户，阶段 2）
 
 ### 4.1 位置与格式
 
-阶段 2 放在用户目录 `%LOCALAPPDATA%\Rapport\agent\`（5.2：DPAPI 用户级）。
+存储位置跟随安装目录（`security.md` 5.3.1，负责人 2026-12-08 确认）：
+
+- **第 1–4 步**：默认 `%LOCALAPPDATA%\Rapport\agent\`，可用 `--data-dir` 指定。
+- **第 5 步起**：默认改为 `<程序所在目录>\data\machine\`（目录结构与阶段 3 相同，只是还用 DPAPI 用户级，5.2）。目录由 `GetModuleFileNameW` 推出，不看工作目录。程序目录不可写时报错退出并提示用 `--data-dir`，**不回退到 C 盘**。
+  - 一次性迁移：新位置没有 `state.toml`、旧位置 `%LOCALAPPDATA%\Rapport\agent\` 有数据时，把旧数据整体搬过来（同一用户、DPAPI 用户级，文件直接移动即可解开；附加熵只与机密名称有关，与路径无关），搬完删除旧目录，日志记一条。设备密钥不变，设备 ID 不变。
+  - `--data-dir` 继续保留，供一台电脑跑多个被控端做测试。
+
+下表的相对路径以数据目录为准。
 
 | 文件 | 内容 | 保护 |
 |---|---|---|
@@ -77,7 +84,7 @@ rapport-agent（当前用户，阶段 2）
 | `secrets/totp.bin` | TOTP 密钥、最近用过的时间步、恢复码哈希（一条记录，整体原子替换，密钥和状态不会对不上） | SecretStore |
 | `agent.toml` | 信令地址列表、自启动开关等设置 | 普通文件 |
 | `state.toml` | 设备 ID、它对应的设备公钥 | 普通文件 |
-| `..\logs\agent-YYYY-MM-DD.log` | 运行日志，保留 14 天 | 普通文件，不含机密（AGENTS 第 6 条） |
+| `logs\agent-YYYY-MM-DD.log` | 运行日志，保留 14 天且总量不超过 50 MB | 普通文件，不含机密（AGENTS 第 6 条） |
 
 ### 4.2 SecretStore
 
@@ -100,7 +107,7 @@ pub trait SecretStore: Send + Sync {
 
 **阶段 3 迁移**：服务以 SYSTEM 运行，解不开用户级 DPAPI。所以迁移由安装程序以**该用户身份提权**运行一次：
 1. 读出用户级数据；
-2. 改用机器级 DPAPI 写入仅 SYSTEM 可读的目录；
+2. 改用机器级 DPAPI 写入 `<安装目录>\data\machine\secrets\`（仅 SYSTEM 可读，`security.md` 5.3.1）；
 3. 成功后删除旧文件。
 
 设备密钥不变，所以设备 ID 不变，控制端地址簿里固定的公钥也不变。
@@ -400,7 +407,7 @@ pub struct Subscription {
 - `--console` 参数用于开发时看日志。
 
 **日志**
-- `tracing-appender` 按天滚动写到 `%LOCALAPPDATA%\Rapport\logs\`，真机测试时把这个目录打包发回。
+- `tracing-appender` 按天滚动写到数据目录下的 `logs\`（4.1；默认 `<程序所在目录>\data\machine\logs\`），保留 14 天且总量不超过 50 MB，真机测试时把这个目录打包发回。
 - 只记元数据：设备 ID、会话 ID、消息类型、结果码、耗时。
 
 **定时器**
@@ -504,6 +511,6 @@ rapport-agent dev-setup show-id
 2. **`establish` 握手状态机（两端）+ `dev-setup`**：纯逻辑，测试覆盖第 9.1 节的握手用例。**单独会话安全审查。**
 3. **画面管线拆分 + `InputArbiter` + `ControlPolicy` + `dev-lan` 改用新管线**：局域网模式回归测试。
 4. **会话管理接入（握手 → WebRTC → 推流）+ 端到端测试**：第 9.2 节。**单独会话安全审查。**
-5. **托盘、提示窗、自启动、文件日志、`agent.ftl`**：真机测试步骤写在这个 PR 里。
+5. **托盘、提示窗、自启动、文件日志、`agent.ftl`、默认数据目录改为程序所在目录（4.1，含从 `%LOCALAPPDATA%` 的一次性迁移）**：真机测试步骤写在这个 PR 里。
 
 第 1、2 步互不依赖，可以并行；第 3 步只依赖现有代码。
