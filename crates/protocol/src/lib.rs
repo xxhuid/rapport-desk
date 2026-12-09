@@ -136,6 +136,8 @@ mod tests {
         assert_eq!(ErrorCode::AuthFailed as i32, 40);
         assert_eq!(ErrorCode::FingerprintMismatch as i32, 51);
         assert_eq!(ErrorCode::EndedByLocalUser as i32, 63);
+        assert_eq!(ErrorCode::InviteRequired as i32, 27);
+        assert_eq!(ErrorCode::InviteInvalid as i32, 28);
         assert_eq!(ErrorCode::InUseByOther as i32, 37);
         assert_eq!(ErrorCode::TakenOver as i32, 64);
     }

@@ -278,6 +278,7 @@ async fn registration_signature_is_valid() {
     let Body::Register(Register {
         device_pk,
         signature,
+        ..
     }) = greet(&mut ws, now_s()).await
     else {
         panic!("expected Register");

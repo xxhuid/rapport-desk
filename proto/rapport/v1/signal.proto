@@ -46,6 +46,7 @@ message ClientHello {
 message Register {
   bytes device_pk = 1;            // Ed25519，32 字节
   bytes signature = 2;            // register_sig
+  string invite_code = 3;         // 邀请码（协议 4.2，ADR 0004）；机密，不得进日志；open 模式下可为空
 }
 message Registered { string device_id = 1; }
 
