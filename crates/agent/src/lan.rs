@@ -201,6 +201,7 @@ fn serve_one(
         arbiter: InputArbiter::new(),
         input: spawn_input(&displays),
         secure_desktop: false,
+        started: None,
     };
     let result = rt.block_on(lan.run(events, expected_fp));
     if lan.arbiter.release(lan.id) {
@@ -223,6 +224,8 @@ struct LanSession<'a> {
     arbiter: InputArbiter,
     input: std::sync::mpsc::Sender<InputJob>,
     secure_desktop: bool,
+    /// Set when the session starts, until the first video frame goes out.
+    started: Option<Instant>,
 }
 
 /// The next media event, or never while not subscribed.
@@ -280,6 +283,9 @@ impl LanSession<'_> {
                 }
                 out = next_media(&mut self.media) => match out {
                     Some(MediaEvent::Video(f)) => {
+                        if let Some(t) = self.started.take() {
+                            println!("  first frame sent {} ms after the session started", t.elapsed().as_millis());
+                        }
                         frames += 1;
                         bytes += f.data.len();
                         if let Err(e) = self.peer.send_video(&f.data, f.duration).await {
@@ -371,6 +377,7 @@ impl LanSession<'_> {
                     }
                 }
                 AgentAction::Started { display_id } => {
+                    self.started = Some(Instant::now());
                     self.media = Some(self.pipeline.subscribe(
                         display_id,
                         self.limits,

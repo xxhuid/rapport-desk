@@ -38,6 +38,7 @@ impl FrameSource for DxgiSource {
         'display: while !ctl.stopped() {
             let display_id = ctl.display_id();
             let max_height = ctl.max_height();
+            let setup = Instant::now();
             let mut cap = rapport_capture::windows::DxgiCapturer::new(Some(display_id))
                 .map_err(|e| e.to_string())?;
             let d = cap.display().clone();
@@ -59,11 +60,12 @@ impl FrameSource for DxgiSource {
             )
             .map_err(|e| e.to_string())?;
             tracing::info!(
-                "capture #{} {}x{} -> {w}x{h} via {} ({kbps} kbps)",
+                "capture #{} {}x{} -> {w}x{h} via {} ({kbps} kbps), set up in {} ms",
                 d.id,
                 d.width,
                 d.height,
-                enc.name()
+                enc.name(),
+                setup.elapsed().as_millis()
             );
             ctl.request_keyframe();
             let mut last = Instant::now() - frame_dur;
