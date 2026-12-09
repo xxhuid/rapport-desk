@@ -22,15 +22,20 @@ compile_error!("the dev-setup feature is for debug builds only");
 mod identity;
 #[cfg(all(windows, feature = "dev-lan"))]
 mod lan;
+// Used by the LAN mode now and by the session manager from step 4 on;
+// built everywhere so its tests run on every platform.
+#[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
+mod media;
 mod paths;
 mod process;
-// Used by the LAN mode; built everywhere so its tests run on every platform.
-#[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
-mod quality;
 // Parts of the router and the signal client are used from step 2 on.
 #[allow(dead_code)]
 mod router;
 mod run;
+// Wired into the session manager in step 4; the LAN mode uses only part
+// of the arbiter.
+#[allow(dead_code)]
+mod sessions;
 #[allow(dead_code)]
 mod signal;
 mod state;

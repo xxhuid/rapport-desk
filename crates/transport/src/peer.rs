@@ -614,8 +614,44 @@ impl Peer {
     }
 
     pub async fn close(&self) -> Result<(), TransportError> {
-        self.pc.close().await?;
+        let r = self.pc.close().await;
+        self.release();
+        self.video.lock().await.take();
+        r?;
         Ok(())
+    }
+
+    /// Breaks the reference cycle between the library and us: our event
+    /// handler is owned by the connection's internals, and the channels and
+    /// track it shares with us hold those internals in turn. The library
+    /// does not reliably close the channels (which would empty the map),
+    /// so without this every session's connection, with its media buffers,
+    /// stayed allocated (~12 MB per loopback session; field report: agent
+    /// memory grew ~100 MB per reconnect).
+    fn release(&self) {
+        self.channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.remote_video
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        // Covers peers dropped without `close()`. The library keeps the
+        // connection's driver running until it is closed, so close it too
+        // (closing twice is harmless).
+        self.release();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let pc = self.pc.clone();
+            rt.spawn(async move {
+                let _ = pc.close().await;
+            });
+        }
     }
 }
 

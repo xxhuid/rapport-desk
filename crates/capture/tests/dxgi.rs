@@ -84,3 +84,16 @@ fn frames_return_textures_to_the_pool() {
         let _ = cap.capture(Duration::from_millis(20)).unwrap();
     }
 }
+
+#[test]
+#[ignore = "needs an interactive desktop"]
+fn displays_can_be_listed_while_capturing() {
+    let _g = lock();
+    let cap = capturer();
+    // A second capturer for the same display is refused while one lives;
+    // listing must not need one (agent field report: E_INVALIDARG between
+    // sessions while the previous capture thread was still stopping).
+    assert!(DxgiCapturer::new(Some(cap.display().id)).is_err());
+    let all = rapport_capture::windows::list_displays().unwrap();
+    assert!(all.iter().any(|x| x.id == cap.display().id));
+}
