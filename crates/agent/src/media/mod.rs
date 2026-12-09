@@ -14,7 +14,7 @@
 //! Platform code sits behind [`FrameSource`]; tests use a synthetic one.
 
 pub mod quality;
-#[cfg(all(windows, feature = "dev-lan"))]
+#[cfg(windows)]
 pub mod windows;
 
 use std::collections::HashMap;
@@ -468,6 +468,7 @@ impl Subscription {
         });
     }
 
+    #[cfg_attr(not(feature = "dev-lan"), allow(dead_code))]
     pub fn quality_mode(&self) -> QualityMode {
         let st = self.inner.state();
         st.subs

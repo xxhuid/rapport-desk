@@ -10,7 +10,6 @@
 
 // Partly used by `dev-setup` now; the session manager uses the rest from
 // step 4 on.
-#[allow(dead_code)]
 mod auth_store;
 mod config;
 #[cfg(feature = "dev-setup")]
@@ -22,24 +21,22 @@ compile_error!("the dev-setup feature is for debug builds only");
 mod identity;
 #[cfg(all(windows, feature = "dev-lan"))]
 mod lan;
-// Used by the LAN mode now and by the session manager from step 4 on;
-// built everywhere so its tests run on every platform.
-#[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
+// Built everywhere so its tests run on every platform. Only Windows has a
+// frame source so far (AGENTS.md §2), so elsewhere it is used by tests only.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod media;
 mod paths;
 mod process;
-// Parts of the router and the signal client are used from step 2 on.
-#[allow(dead_code)]
 mod router;
 mod run;
 // Wired into the session manager in step 4; the LAN mode uses only part
 // of the arbiter.
-#[allow(dead_code)]
 mod sessions;
-#[allow(dead_code)]
 mod signal;
 mod state;
 
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod tests;
 

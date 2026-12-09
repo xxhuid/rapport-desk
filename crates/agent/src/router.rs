@@ -135,6 +135,8 @@ impl Router {
 
     /// Registers a session the local controller starts, before its
     /// `ConnectRequest` goes out.
+    // Local sessions arrive with the IPC (task 2.5).
+    #[allow(dead_code)]
     pub fn add_local(
         &mut self,
         session_id: &[u8],
@@ -155,6 +157,7 @@ impl Router {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn remove_local(&mut self, session_id: &[u8]) {
         if let Some(id) = sid(session_id) {
             self.local.remove(&id);
@@ -162,6 +165,7 @@ impl Router {
     }
 
     /// Forgets every session of a local controller that went away.
+    #[allow(dead_code)]
     pub fn remove_local_owner(&mut self, owner: LocalId) {
         self.local.retain(|_, r| r.owner != owner);
     }

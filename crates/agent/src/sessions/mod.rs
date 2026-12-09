@@ -1,6 +1,10 @@
-//! Session management (`docs/stage2-agent-design.md` §6). Step 3 adds the
-//! pure-logic parts: control ownership and input arbitration. The session
-//! table and the handshake wiring follow in step 4.
+//! Session management (`docs/stage2-agent-design.md` §6): the session
+//! table, one task per incoming session, control ownership and input
+//! arbitration.
 
 pub mod arbiter;
+pub mod hooks;
+pub mod host;
+pub mod incoming;
+pub mod manager;
 pub mod policy;

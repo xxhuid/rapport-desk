@@ -1,0 +1,672 @@
+//! End to end (`docs/stage2-agent-design.md` §9.2): the real signaling
+//! server, the agent's main loop with a synthetic picture source and a
+//! recording injector, and a controller driven by
+//! `rapport_session::establish` over loopback WebRTC.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use rapport_crypto::{IdentityKey, PublicKey};
+use rapport_keystore::{MemoryStore, SecretStore};
+use rapport_protocol::PROTOCOL_MAJOR;
+use rapport_protocol::v1::{
+    DisplayInfo, ErrorCode, IceCandidate as SealedCandidate, NoticeKind, PeerEnvelope, Permission,
+    Sealed, SessionDescription, peer_envelope, sealed_payload, signal_message::Body,
+};
+use rapport_session::ControllerSession;
+use rapport_session::controller::ControllerEvent;
+use rapport_session::establish::{ControllerEstablish, SealedChannel};
+use rapport_transport::{Channel, Event, IceCandidate, Peer, Role, TransportConfig};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::media::{Control, FrameSource, MediaPipeline, SourceOutput, VideoFrame};
+use crate::run::version_info;
+use crate::sessions::hooks::{AllowAll, LogAudit, MAX_FAILURES, MemoryLimiter};
+use crate::sessions::host::{Host, InputJob};
+use crate::sessions::incoming::SessionOptions;
+use crate::sessions::manager::Deps;
+use crate::signal::{SignalEvent, SignalHandle, spawn};
+use crate::tests::{MemIds, WAIT, client_config, next_event, online, real_server};
+
+const PASSWORD: &[u8] = b"correct horse battery";
+
+/// Fake H.264 access units, one every 10 ms.
+struct Frames {
+    starts: Arc<AtomicUsize>,
+}
+
+impl FrameSource for Frames {
+    fn run(
+        &mut self,
+        ctl: &Control,
+        out: &mut dyn FnMut(SourceOutput),
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        let mut first = true;
+        while !ctl.stopped() {
+            let keyframe = ctl.take_keyframe() || first;
+            first = false;
+            let mut f = vec![0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }];
+            f.extend((0..500u32).map(|n| (n as u8) | 1));
+            out(SourceOutput::Video(VideoFrame {
+                data: Arc::from(f.as_slice()),
+                duration: Duration::from_millis(10),
+                keyframe,
+            }));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+}
+
+struct Agent {
+    id: String,
+    pk: PublicKey,
+    store: Arc<MemoryStore>,
+    input: std::sync::mpsc::Receiver<InputJob>,
+    captures: Arc<AtomicUsize>,
+    _stop: oneshot::Sender<()>,
+}
+
+impl Agent {
+    async fn start(password: bool) -> (Self, String) {
+        let url = real_server().await;
+        let key = Arc::new(IdentityKey::generate().unwrap());
+        let store = Arc::new(MemoryStore::default());
+        if password {
+            crate::auth_store::set_password(&*store, PASSWORD, &key.public_key()).unwrap();
+        }
+        let captures = Arc::new(AtomicUsize::new(0));
+        let c = captures.clone();
+        let pipeline = MediaPipeline::new(move || Box::new(Frames { starts: c.clone() }));
+        let (input_tx, input) = std::sync::mpsc::channel();
+        let host = Host::new(
+            pipeline,
+            || {
+                Ok(vec![DisplayInfo {
+                    display_id: 1,
+                    name: "test".into(),
+                    width: 1920,
+                    height: 1080,
+                    scale_percent: 100,
+                    primary: true,
+                    ..Default::default()
+                }])
+            },
+            input_tx,
+        );
+        let deps = Deps {
+            key: key.clone(),
+            store: store.clone() as Arc<dyn SecretStore>,
+            version: version_info(),
+            host: Some(Arc::new(host)),
+            access: Arc::new(AllowAll),
+            limiter: Arc::new(MemoryLimiter::default()),
+            audit: Arc::new(LogAudit),
+            options: SessionOptions {
+                ke1_timeout: Duration::from_millis(500),
+                udp_addrs: vec!["127.0.0.1:0".into()],
+                // The test server's TURN URL does not exist.
+                use_relay: false,
+                connect_timeout: Duration::from_secs(10),
+                max_kbps: 20_000,
+            },
+        };
+        let pk = key.public_key();
+        let ids = Arc::new(MemIds::default());
+        let (stop, stopped) = oneshot::channel::<()>();
+        tokio::spawn(crate::run::serve(
+            client_config(std::slice::from_ref(&url)),
+            key,
+            ids.clone(),
+            deps,
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let id = tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(id) = crate::signal::DeviceIdStore::device_id(&*ids) {
+                    return id;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        (
+            Self {
+                id,
+                pk,
+                store,
+                input,
+                captures,
+                _stop: stop,
+            },
+            url,
+        )
+    }
+
+    /// Waits for an injected job matching `pred`.
+    async fn injected(&self, pred: impl Fn(&InputJob) -> bool) -> InputJob {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            while let Ok(j) = self.input.try_recv() {
+                if pred(&j) {
+                    return j;
+                }
+            }
+            assert!(Instant::now() < deadline, "no matching input job");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// How a connection attempt ended before streaming.
+#[derive(Debug, PartialEq)]
+enum Refused {
+    /// `ConnectReject` with this code and retry hint.
+    Reject(ErrorCode, u32),
+    /// `Hangup` over signaling.
+    Hangup(ErrorCode),
+    /// The controller's own OPAQUE step failed (wrong password).
+    WrongPassword,
+}
+
+struct Controller {
+    key: Arc<IdentityKey>,
+    signal: SignalHandle,
+    events: mpsc::Receiver<SignalEvent>,
+}
+
+/// A controller that got through: WebRTC up, fingerprint checked.
+struct Connected {
+    sid: Vec<u8>,
+    peer: Arc<Peer>,
+    events: mpsc::Receiver<Event>,
+    seen: Vec<Event>,
+    session: ControllerSession,
+}
+
+/// What the test changes about the controller's offer.
+#[derive(Clone, Copy, PartialEq)]
+enum Offer {
+    Honest,
+    /// The sealed fingerprint differs from the SDP's.
+    WrongFingerprint,
+}
+
+impl Controller {
+    async fn new(url: &str) -> Self {
+        let (tx, mut events) = mpsc::channel(64);
+        let key = Arc::new(IdentityKey::generate().unwrap());
+        let (signal, _task) = spawn(
+            client_config(&[url.to_owned()]),
+            key.clone(),
+            Arc::new(MemIds::default()),
+            tx,
+        );
+        online(&signal).await;
+        let _ = next_event(&mut events).await; // DeviceIdAssigned
+        Self {
+            key,
+            signal,
+            events,
+        }
+    }
+
+    fn send(&self, sid: &[u8], to: &str, body: peer_envelope::Body, piggyback: Vec<Sealed>) {
+        self.signal
+            .send(Body::Peer(PeerEnvelope {
+                session_id: sid.to_vec(),
+                to_device_id: to.to_owned(),
+                body: Some(body),
+                piggyback_sealed: piggyback,
+                ..Default::default()
+            }))
+            .unwrap();
+    }
+
+    /// The next envelope for this controller (TURN credentials skipped).
+    async fn envelope(&mut self) -> PeerEnvelope {
+        loop {
+            match next_event(&mut self.events).await {
+                SignalEvent::Envelope(env) => return env,
+                SignalEvent::TurnCredentials(_) | SignalEvent::Presence(_) => {}
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+    }
+
+    /// Sends a `ConnectRequest` only; returns its session ID.
+    fn request(&self, agent: &str) -> Vec<u8> {
+        let (est, req) =
+            ControllerEstablish::new(&self.key.public_key(), agent, version_info()).unwrap();
+        let sid = est.session_id().as_bytes().to_vec();
+        self.send(
+            &sid,
+            agent,
+            peer_envelope::Body::ConnectRequest(req),
+            Vec::new(),
+        );
+        sid
+    }
+
+    /// The next envelope for session `sid`.
+    async fn envelope_for(&mut self, sid: &[u8]) -> PeerEnvelope {
+        loop {
+            let env = self.envelope().await;
+            if env.session_id == sid {
+                return env;
+            }
+        }
+    }
+
+    async fn connect(
+        &mut self,
+        agent: &str,
+        password: &[u8],
+        offer_kind: Offer,
+    ) -> Result<Connected, Refused> {
+        let (mut est, req) =
+            ControllerEstablish::new(&self.key.public_key(), agent, version_info()).unwrap();
+        let sid = est.session_id().as_bytes().to_vec();
+        self.send(
+            &sid,
+            agent,
+            peer_envelope::Body::ConnectRequest(req),
+            Vec::new(),
+        );
+
+        let env = self.envelope().await;
+        let raw = match env.body {
+            Some(peer_envelope::Body::ConnectAccept(raw)) => raw,
+            Some(peer_envelope::Body::ConnectReject(r)) => {
+                return Err(Refused::Reject(r.code(), r.retry_after_s));
+            }
+            other => panic!("expected ConnectAccept, got {other:?}"),
+        };
+        est.on_accept(&raw, None::<&PublicKey>, PROTOCOL_MAJOR)
+            .unwrap();
+        let ke1 = est.start_password(password).unwrap();
+        self.send(&sid, agent, peer_envelope::Body::OpaqueKe1(ke1), Vec::new());
+        let env = self.envelope().await;
+        let ke2 = match env.body {
+            Some(peer_envelope::Body::OpaqueKe2(k)) => k,
+            Some(peer_envelope::Body::Hangup(h)) => return Err(Refused::Hangup(h.reason())),
+            other => panic!("expected KE2, got {other:?}"),
+        };
+
+        let mut cfg = TransportConfig::new(Role::Controller);
+        cfg.udp_addrs = vec!["127.0.0.1:0".into()];
+        let (peer, mut events) = Peer::new(cfg).await.unwrap();
+        let sdp = peer.create_offer().await.unwrap();
+        let mut fp = peer.local_fingerprint().await.unwrap();
+        if offer_kind == Offer::WrongFingerprint {
+            fp[0] ^= 1;
+        }
+        let offer = SessionDescription {
+            sdp,
+            dtls_fingerprint_sha256: fp.to_vec(),
+        };
+        let auth = match est.on_ke2(&ke2, password, &self.key, None, offer) {
+            Ok(a) => a,
+            Err(_) => {
+                // The controller notices a wrong password itself and gives up.
+                self.send(
+                    &sid,
+                    agent,
+                    peer_envelope::Body::Hangup(rapport_protocol::v1::Hangup {
+                        reason: ErrorCode::AuthFailed.into(),
+                    }),
+                    Vec::new(),
+                );
+                let _ = peer.close().await;
+                return Err(Refused::WrongPassword);
+            }
+        };
+        self.send(
+            &sid,
+            agent,
+            peer_envelope::Body::OpaqueKe3(auth.ke3),
+            auth.sealed,
+        );
+        let mut channel = auth.channel;
+
+        // Answer and candidates both ways until DTLS is up.
+        let mut answer_fp: Option<[u8; 32]> = None;
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            tokio::select! {
+                ev = next_event(&mut self.events) => {
+                    let SignalEvent::Envelope(env) = ev else { continue };
+                    match env.body {
+                        Some(peer_envelope::Body::Sealed(s)) => {
+                            match channel.open(&s).unwrap() {
+                                sealed_payload::Body::Answer(a) => {
+                                    answer_fp = Some(a.dtls_fingerprint_sha256.as_slice().try_into().unwrap());
+                                    peer.accept_answer(&a.sdp).await.unwrap();
+                                }
+                                sealed_payload::Body::IceCandidate(c) => {
+                                    let _ = peer.add_remote_candidate(IceCandidate {
+                                        candidate: c.candidate,
+                                        sdp_mid: (!c.sdp_mid.is_empty()).then_some(c.sdp_mid),
+                                        sdp_mline_index: u16::try_from(c.sdp_mline_index).ok(),
+                                    }).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some(peer_envelope::Body::Hangup(h)) => {
+                            let _ = peer.close().await;
+                            return Err(Refused::Hangup(h.reason()));
+                        }
+                        _ => {}
+                    }
+                }
+                ev = events.recv() => match ev.unwrap() {
+                    Event::LocalCandidate(c) => {
+                        let s = seal(&mut channel, sealed_payload::Body::IceCandidate(SealedCandidate {
+                            candidate: c.candidate,
+                            sdp_mid: c.sdp_mid.unwrap_or_default(),
+                            sdp_mline_index: u32::from(c.sdp_mline_index.unwrap_or(0)),
+                        }));
+                        self.send(&sid, agent, peer_envelope::Body::Sealed(s), Vec::new());
+                    }
+                    Event::Connected => break,
+                    other => seen.push(other),
+                },
+                _ = tokio::time::sleep_until(deadline) => panic!("WebRTC did not connect"),
+            }
+        }
+        let fp = answer_fp.expect("answer before Connected");
+        peer.verify_remote_fingerprint(&fp).await.unwrap();
+        let mut c = Connected {
+            sid,
+            peer: Arc::new(peer),
+            events,
+            seen,
+            session: ControllerSession::new(
+                Instant::now(),
+                vec![Permission::View, Permission::Input],
+                0,
+            ),
+        };
+        c.wait(|e| *e == Event::ChannelOpen(Channel::Control)).await;
+        c.wait(|e| *e == Event::ChannelOpen(Channel::Input)).await;
+        Ok(c)
+    }
+}
+
+fn seal(channel: &mut SealedChannel, body: sealed_payload::Body) -> Sealed {
+    channel.seal(body).unwrap()
+}
+
+impl Connected {
+    async fn wait(&mut self, pred: impl Fn(&Event) -> bool) -> Event {
+        if let Some(i) = self.seen.iter().position(&pred) {
+            return self.seen.remove(i);
+        }
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let e = tokio::time::timeout_at(deadline, self.events.recv())
+                .await
+                .expect("event in time")
+                .expect("peer running");
+            if pred(&e) {
+                return e;
+            }
+            self.seen.push(e);
+        }
+    }
+
+    async fn send(&self, o: rapport_session::Outgoing) {
+        self.peer.send(o.channel, &o.data).await.unwrap();
+    }
+
+    /// Starts the session; returns once the agent acknowledged it.
+    async fn start(&mut self) {
+        let hello = self.session.hello(Instant::now());
+        self.send(hello).await;
+        loop {
+            for ev in self.control().await {
+                if let ControllerEvent::Ready { displays, .. } = ev {
+                    assert_eq!(displays.len(), 1);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The next control message, answered (pings) and returned as events.
+    async fn control(&mut self) -> Vec<ControllerEvent> {
+        let Event::Data { data, .. } = self
+            .wait(|e| {
+                matches!(
+                    e,
+                    Event::Data {
+                        channel: Channel::Control,
+                        ..
+                    }
+                )
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        let evs = self.session.on_control(Instant::now(), &data).unwrap();
+        for ev in &evs {
+            if let ControllerEvent::Send(o) = ev {
+                // The agent may already have closed (after a hangup).
+                let _ = self.peer.send(o.channel, &o.data).await;
+            }
+        }
+        evs
+    }
+
+    /// Waits for a notice or hangup on the control channel.
+    async fn until_control(&mut self, pred: impl Fn(&ControllerEvent) -> bool) -> ControllerEvent {
+        loop {
+            for ev in self.control().await {
+                if pred(&ev) {
+                    return ev;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controller_connects_streams_and_sends_input() {
+    let (agent, url) = Agent::start(true).await;
+    let mut ctl = Controller::new(&url).await;
+    let mut c = ctl
+        .connect(&agent.id, PASSWORD, Offer::Honest)
+        .await
+        .expect("connected");
+    c.start().await;
+
+    // Video flows from the shared pipeline.
+    c.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+    assert_eq!(agent.captures.load(Ordering::SeqCst), 1);
+
+    // Input reaches the injector, after the display layout.
+    let key = c.session.key(4, true, None);
+    c.send(key).await;
+    agent
+        .injected(|j| matches!(j, InputJob::Layout(d) if d.len() == 1))
+        .await;
+    agent
+        .injected(|j| {
+            *j == InputJob::Cmd(rapport_session::agent::InputCommand::Key {
+                hid_usage: 4,
+                down: true,
+            })
+        })
+        .await;
+
+    // The controller hangs up over DTLS: held keys are released.
+    let bye = c.session.hangup(ErrorCode::EndedByPeer.into());
+    c.send(bye).await;
+    agent.injected(|j| *j == InputJob::ReleaseAll).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_passwords_lock_the_controller_out() {
+    let (agent, url) = Agent::start(true).await;
+    let mut ctl = Controller::new(&url).await;
+    for _ in 0..MAX_FAILURES {
+        let r = ctl
+            .connect(&agent.id, b"wrong password!", Offer::Honest)
+            .await;
+        assert_eq!(r.err(), Some(Refused::WrongPassword));
+    }
+    // Locked now, even with the right password.
+    match ctl.connect(&agent.id, PASSWORD, Offer::Honest).await {
+        Err(Refused::Reject(ErrorCode::RateLimited, retry)) => assert!(retry > 60),
+        other => panic!("expected RATE_LIMITED, got {:?}", other.err()),
+    }
+    // Another controller is not affected.
+    let mut other = Controller::new(&url).await;
+    assert!(
+        other
+            .connect(&agent.id, PASSWORD, Offer::Honest)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offer_fingerprint_must_match_its_sdp() {
+    let (agent, url) = Agent::start(true).await;
+    let mut ctl = Controller::new(&url).await;
+    let r = ctl
+        .connect(&agent.id, PASSWORD, Offer::WrongFingerprint)
+        .await;
+    assert_eq!(
+        r.err(),
+        Some(Refused::Hangup(ErrorCode::FingerprintMismatch))
+    );
+    assert_eq!(agent.captures.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_password_requests_are_refused() {
+    let (agent, url) = Agent::start(false).await;
+    let mut ctl = Controller::new(&url).await;
+    let r = ctl.connect(&agent.id, PASSWORD, Offer::Honest).await;
+    assert_eq!(
+        r.err(),
+        Some(Refused::Reject(ErrorCode::AuthMethodUnavailable, 0))
+    );
+    // Setting it takes effect from the next request on, no restart.
+    crate::auth_store::set_password(&*agent.store, PASSWORD, &agent.pk).unwrap();
+    assert!(
+        ctl.connect(&agent.id, PASSWORD, Offer::Honest)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operating_controller_keeps_control() {
+    let (agent, url) = Agent::start(true).await;
+    let mut first = Controller::new(&url).await;
+    let mut a = first
+        .connect(&agent.id, PASSWORD, Offer::Honest)
+        .await
+        .unwrap();
+    a.start().await;
+    let key = a.session.key(4, true, None);
+    a.send(key).await;
+    agent.injected(|j| matches!(j, InputJob::Cmd(_))).await;
+
+    let mut second = Controller::new(&url).await;
+    let r = second.connect(&agent.id, PASSWORD, Offer::Honest).await;
+    assert_eq!(r.err(), Some(Refused::Hangup(ErrorCode::InUseByOther)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_session_is_taken_over() {
+    let (agent, url) = Agent::start(true).await;
+    let mut first = Controller::new(&url).await;
+    let mut a = first
+        .connect(&agent.id, PASSWORD, Offer::Honest)
+        .await
+        .unwrap();
+    a.start().await;
+
+    // The first controller only watches: the second one takes over.
+    let mut second = Controller::new(&url).await;
+    let mut b = second
+        .connect(&agent.id, PASSWORD, Offer::Honest)
+        .await
+        .unwrap();
+    let ev = a
+        .until_control(|e| matches!(e, ControllerEvent::Notice { .. }))
+        .await;
+    assert!(
+        matches!(ev, ControllerEvent::Notice { kind } if kind == NoticeKind::ControlTakenOver as i32)
+    );
+    let ev = a
+        .until_control(|e| matches!(e, ControllerEvent::Hangup { .. }))
+        .await;
+    assert!(
+        matches!(ev, ControllerEvent::Hangup { reason } if reason == ErrorCode::TakenOver as i32)
+    );
+    b.start().await;
+    b.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_without_ke1_frees_its_slot() {
+    // Review M3: a session that never starts logging in ends after
+    // `ke1_timeout` (500 ms here), not after the 60 s authentication timeout.
+    let (agent, url) = Agent::start(true).await;
+    let mut ctl = Controller::new(&url).await;
+    let sid = ctl.request(&agent.id);
+    let env = ctl.envelope_for(&sid).await;
+    assert!(matches!(
+        env.body,
+        Some(peer_envelope::Body::ConnectAccept(_))
+    ));
+    let env = ctl.envelope_for(&sid).await;
+    let Some(peer_envelope::Body::Hangup(h)) = env.body else {
+        panic!("expected Hangup, got {env:?}");
+    };
+    assert_eq!(h.reason(), ErrorCode::SessionTimeout);
+    // Not a failed login: the controller can still log in.
+    assert!(
+        ctl.connect(&agent.id, PASSWORD, Offer::Honest)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signaling_hangup_after_dtls_is_ignored() {
+    // Protocol §6.8: once DTLS is up only the controller's own hangup over
+    // the data channel counts; the signaling server could forge one.
+    let (agent, url) = Agent::start(true).await;
+    let mut ctl = Controller::new(&url).await;
+    let mut c = ctl
+        .connect(&agent.id, PASSWORD, Offer::Honest)
+        .await
+        .unwrap();
+    c.start().await;
+    c.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+    ctl.send(
+        &c.sid,
+        &agent.id,
+        peer_envelope::Body::Hangup(rapport_protocol::v1::Hangup {
+            reason: ErrorCode::EndedByPeer.into(),
+        }),
+        Vec::new(),
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    c.seen.retain(|e| !matches!(e, Event::VideoFrame { .. }));
+    while c.events.try_recv().is_ok() {}
+    c.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+}

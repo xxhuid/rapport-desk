@@ -6,7 +6,9 @@
 //! crash cannot make a code usable twice; and it is re-read for every check,
 //! so concurrent sessions cannot use one code twice either.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::fs::{File, OpenOptions};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rapport_crypto::totp::TOTP_SECRET_LEN;
 use rapport_crypto::{PasswordRecord, PublicKey, RecoveryCodeHashes, TotpSecret, TotpVerifier};
@@ -23,6 +25,8 @@ pub enum AuthStoreError {
     Crypto(#[from] rapport_crypto::CryptoError),
     #[error("stored TOTP state is corrupt")]
     CorruptTotpState,
+    #[error("cannot lock the TOTP state: {0}")]
+    Lock(std::io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, AuthStoreError>;
@@ -46,6 +50,8 @@ pub fn load_password(
 
 /// Registers `password` locally (OPAQUE client and server in this process)
 /// and stores only the record. The password itself is not kept.
+// Until the settings page (task 2.5) only `dev-setup` sets these.
+#[cfg_attr(not(feature = "dev-setup"), allow(dead_code))]
 pub fn set_password(store: &dyn SecretStore, password: &[u8], agent_pk: &PublicKey) -> Result<()> {
     let record = PasswordRecord::register(password, agent_pk)?;
     store.store(SecretName::PasswordRecord, &record.to_bytes())?;
@@ -56,12 +62,74 @@ const TOTP_RECORD_VERSION: u8 = 1;
 
 /// Serializes every read-check-write of the TOTP record in this process
 /// (security review H1): two sessions must never both act on the same old
-/// state. One lock for all stores is fine; checks are rare and short.
+/// copy.
 static TOTP_LOCK: Mutex<()> = Mutex::new(());
 
-fn totp_lock() -> MutexGuard<'static, ()> {
+/// The lock file shared with other processes on the same data directory
+/// (`dev-setup` while the agent runs; review R1). Unset in unit tests.
+static LOCK_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Makes every TOTP change also take an exclusive lock on `path`, so a
+/// second process (`dev-setup`) and the agent cannot overwrite each
+/// other's record. Call once at startup, before the first TOTP access.
+pub fn use_lock_file(path: PathBuf) {
+    if LOCK_FILE.set(path).is_err() {
+        tracing::debug!("TOTP lock file already set");
+    }
+}
+
+/// How long to wait for another process's TOTP change (milliseconds in
+/// practice). Bounded: a stuck process must not stall the agent's main
+/// loop (security review L3); timing out is a local fault.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn lock_with_timeout(f: &File) -> Result<()> {
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(AuthStoreError::Lock(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "another process holds the TOTP lock",
+                )));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(AuthStoreError::Lock(e)),
+        }
+    }
+}
+
+/// Held while the TOTP record is read, checked and written.
+struct TotpGuard {
+    // Dropped first: closing the file releases the process lock.
+    _file: Option<File>,
+    _mutex: MutexGuard<'static, ()>,
+}
+
+fn totp_lock() -> Result<TotpGuard> {
     // The guarded data is `()`: a panic elsewhere leaves nothing broken.
-    TOTP_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    let mutex = TOTP_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let file = match LOCK_FILE.get() {
+        Some(path) => {
+            let f = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(AuthStoreError::Lock)?;
+            lock_with_timeout(&f)?;
+            Some(f)
+        }
+        None => None,
+    };
+    Ok(TotpGuard {
+        _file: file,
+        _mutex: mutex,
+    })
 }
 
 /// The TOTP secret, the last accepted step and the unused recovery code
@@ -119,6 +187,7 @@ const HEADER_LEN: usize = 1 + TOTP_SECRET_LEN + 1 + 8;
 /// Turns TOTP on (or re-keys it): a new secret and new recovery codes,
 /// written in one step. Returns the secret (for the QR code) and the codes
 /// to show once.
+#[cfg_attr(not(feature = "dev-setup"), allow(dead_code))]
 pub fn enable_totp(store: &dyn SecretStore) -> Result<(TotpSecret, Vec<Zeroizing<String>>)> {
     let secret = TotpSecret::generate()?;
     let (codes, recovery) = RecoveryCodeHashes::generate(&secret)?;
@@ -127,20 +196,21 @@ pub fn enable_totp(store: &dyn SecretStore) -> Result<(TotpSecret, Vec<Zeroizing
         last_used_step: None,
         recovery,
     };
-    let _lock = totp_lock();
+    let _lock = totp_lock()?;
     store.store(SecretName::Totp, &record.to_bytes())?;
     Ok((secret, codes))
 }
 
+#[cfg_attr(not(feature = "dev-setup"), allow(dead_code))]
 pub fn disable_totp(store: &dyn SecretStore) -> Result<()> {
-    let _lock = totp_lock();
+    let _lock = totp_lock()?;
     store.delete(SecretName::Totp)?;
     Ok(())
 }
 
 /// Whether TOTP is on and how many recovery codes are left.
 pub fn totp_status(store: &dyn SecretStore) -> Result<Option<usize>> {
-    let _lock = totp_lock();
+    let _lock = totp_lock()?;
     Ok(TotpRecord::load(store)?.map(|r| r.recovery.remaining()))
 }
 
@@ -175,7 +245,13 @@ fn looks_like_totp(code: &str) -> bool {
 
 impl SecondFactor for StoredSecondFactor {
     fn verify(&mut self, code: &str, now_s: u64) -> std::result::Result<(), SecondFactorError> {
-        let _lock = totp_lock();
+        let _lock = match totp_lock() {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!("{e}");
+                return Err(SecondFactorError::LocalFault);
+            }
+        };
         let mut record = match TotpRecord::load(&*self.store) {
             Ok(Some(r)) => r,
             // Turned off since the session began, or unreadable: refuse.
@@ -449,5 +525,33 @@ mod tests {
         enable_totp(&*store).unwrap();
         let sf = StoredSecondFactor::load(store).unwrap().unwrap();
         assert_eq!(format!("{sf:?}"), "StoredSecondFactor");
+    }
+
+    #[test]
+    fn the_lock_file_excludes_another_holder_for_a_bounded_time() {
+        // Review R1/L3: a second handle (as another process would have)
+        // waits, then gives up instead of blocking forever.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("totp.lock");
+        let open = || {
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap()
+        };
+        let first = open();
+        lock_with_timeout(&first).unwrap();
+        let second = open();
+        let t0 = std::time::Instant::now();
+        assert!(matches!(
+            lock_with_timeout(&second),
+            Err(AuthStoreError::Lock(_))
+        ));
+        assert!(t0.elapsed() >= LOCK_WAIT);
+        drop(first);
+        lock_with_timeout(&second).unwrap();
     }
 }

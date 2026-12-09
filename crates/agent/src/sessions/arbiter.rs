@@ -34,6 +34,8 @@ pub enum Refusal {
     /// Someone is using the local keyboard or mouse
     /// (`Notice{LOCAL_INPUT_ACTIVE}`).
     LocalInput,
+    /// The session is being replaced (no notice: it is about to end).
+    Revoked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,9 +101,13 @@ pub struct InputArbiter {
     holder: Option<Holder>,
     last_local_input: Option<Instant>,
     last_notice: HashMap<SessionId, Instant>,
+    /// Sessions being replaced: their input is dropped from the moment the
+    /// control policy decided (security review L2).
+    revoked: HashSet<SessionId>,
 }
 
 impl InputArbiter {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -140,6 +146,12 @@ impl InputArbiter {
         cmd: &InputCommand,
         now: Instant,
     ) -> Verdict {
+        if self.revoked.contains(&session) {
+            return Verdict::Drop {
+                refusal: Refusal::Revoked,
+                notify: false,
+            };
+        }
         let mut release_first = false;
         match &mut self.holder {
             Some(h) if h.session == session => {}
@@ -190,6 +202,20 @@ impl InputArbiter {
     /// Returns whether it held input (then run `ReleaseAll`).
     pub fn release(&mut self, session: SessionId) -> bool {
         self.last_notice.remove(&session);
+        self.revoked.remove(&session);
+        if self.holder.as_ref().is_some_and(|h| h.session == session) {
+            self.holder = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The control policy replaces `session`: from now on its input is
+    /// dropped. Returns whether it held input (then run `ReleaseAll`).
+    /// [`release`](Self::release) forgets it when the session ends.
+    pub fn revoke(&mut self, session: SessionId) -> bool {
+        self.revoked.insert(session);
         if self.holder.as_ref().is_some_and(|h| h.session == session) {
             self.holder = None;
             true
@@ -201,6 +227,8 @@ impl InputArbiter {
     /// Physical input on the local keyboard or mouse (stage 3 hooks).
     /// Returns true when remote input just started to yield and the holder
     /// had something pressed: run `ReleaseAll` so no key stays down.
+    // Called by the local input hooks (stage 3).
+    #[allow(dead_code)]
     pub fn on_local_input(&mut self, now: Instant) -> bool {
         let starting = !self.local_active(now);
         self.last_local_input = Some(now);
@@ -390,5 +418,34 @@ mod tests {
             assert_eq!(v, INJECT);
         }
         assert!(a.holder.as_ref().is_some_and(|h| h.held.len() == MAX_HELD));
+    }
+
+    #[test]
+    fn a_revoked_session_cannot_take_input() {
+        // Review L2: replaced sessions lose input at once, even if they
+        // were idle and would otherwise take it now.
+        let mut a = InputArbiter::default();
+        let t0 = Instant::now();
+        assert!(matches!(
+            a.on_remote_input(sid(1), &key(true), t0),
+            Verdict::Inject { .. }
+        ));
+        assert!(a.revoke(sid(1)), "it held input");
+        assert_eq!(a.holder(), None);
+        assert_eq!(
+            a.on_remote_input(sid(1), &key(false), t0),
+            Verdict::Drop {
+                refusal: Refusal::Revoked,
+                notify: false
+            }
+        );
+        // The new session takes input.
+        assert!(matches!(
+            a.on_remote_input(sid(2), &key(true), t0),
+            Verdict::Inject { .. }
+        ));
+        // Ending the old session forgets it.
+        assert!(!a.release(sid(1)));
+        assert!(!a.revoke(sid(3)));
     }
 }

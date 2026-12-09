@@ -181,6 +181,7 @@ impl FrameSource for DxgiSource {
 
 /// The process's private memory in MB (what Task Manager shows as
 /// "Memory"), logged per session to spot leaks across reconnects.
+#[cfg_attr(not(feature = "dev-lan"), allow(dead_code))]
 pub fn private_memory_mb() -> Option<u64> {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
