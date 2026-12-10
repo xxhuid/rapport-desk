@@ -1,11 +1,12 @@
-//! Folder permissions for the data directory
-//! (`docs/stage2-agent-design.md` §4.1): only the current user and SYSTEM.
+//! Folder permissions for the data directories
+//! (`docs/stage2-agent-design.md` §4.1, `docs/stage2-client-design.md`
+//! §4.1): only the current user and SYSTEM.
 //!
 //! A new folder on a non-system drive (D:) lets every signed-in user change
 //! it, so another user of the computer could edit `agent.toml` (the
 //! signaling address). The secrets themselves are DPAPI-protected for this
-//! user either way. Stage 3's installer sets the final permissions
-//! (`docs/security.md` §5.3.1).
+//! user either way. Stage 3's installer and service set the final
+//! permissions (`docs/security.md` §5.3.1).
 
 use std::path::Path;
 
@@ -18,6 +19,13 @@ pub fn restrict_to_user_and_system(dir: &Path) -> std::io::Result<()> {
 #[cfg(not(windows))]
 pub fn restrict_to_user_and_system(_dir: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+/// The current user's SID as a string (`S-1-5-21-...`): the name of the
+/// controller's per-user data directory (`docs/security.md` §5.3.1).
+#[cfg(windows)]
+pub fn current_user_sid() -> std::io::Result<String> {
+    windows::user_sid()
 }
 
 #[cfg(windows)]
@@ -41,7 +49,7 @@ mod windows {
     }
 
     /// The current user's SID as a string (`S-1-5-21-...`).
-    fn user_sid() -> std::io::Result<String> {
+    pub(super) fn user_sid() -> std::io::Result<String> {
         let mut token: HANDLE = std::ptr::null_mut();
         // SAFETY: GetCurrentProcess returns a pseudo handle; `token` is a
         // valid out pointer.
