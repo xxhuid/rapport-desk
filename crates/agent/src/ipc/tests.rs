@@ -434,6 +434,41 @@ async fn sessions_belong_to_their_connection() {
         refused(&one, Body::PeerOut(hangup(&b.id))).await,
         ErrorCode::PermissionDenied
     );
+    // Its first message must be its one connection request, well formed
+    // and for the same device (IPC security review M1): the signaling
+    // server would close the device's connection otherwise.
+    assert_eq!(
+        refused(&one, Body::PeerOut(hangup(&a.id))).await,
+        ErrorCode::UnexpectedMessage
+    );
+    let request = |target: &str| {
+        let key = IdentityKey::generate().unwrap();
+        let (_, req) = ControllerEstablish::with_session_id(
+            SessionId::from_bytes(&sid).unwrap(),
+            &key.public_key(),
+            target,
+            version_info(),
+        );
+        envelope(&sid, &a.id, peer_envelope::Body::ConnectRequest(req))
+    };
+    let garbage = envelope(
+        &sid,
+        &a.id,
+        peer_envelope::Body::ConnectRequest(vec![0xff; 3]),
+    );
+    assert_eq!(
+        refused(&one, Body::PeerOut(garbage)).await,
+        ErrorCode::MalformedMessage
+    );
+    assert_eq!(
+        refused(&one, Body::PeerOut(request(&b.id))).await,
+        ErrorCode::MalformedMessage
+    );
+    send(&one, request(&a.id)).await.unwrap();
+    assert_eq!(
+        refused(&one, Body::PeerOut(request(&a.id))).await,
+        ErrorCode::UnexpectedMessage
+    );
     send(&one, hangup(&a.id)).await.unwrap();
     // Closed, it is gone.
     one.request(Body::CloseLocalSession(CloseLocalSession {
@@ -456,6 +491,56 @@ async fn sessions_belong_to_their_connection() {
     ));
     // The other connection has its own allowance.
     open(&two, &a.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_out_has_a_device_wide_limit() {
+    let (a, url) = Agent::start(true).await;
+    let b = LocalAgent::start(&url).await;
+    // Two connections, each below its own limit, share the device's.
+    let mut conns = Vec::new();
+    for _ in 0..2 {
+        let (c, e) = b.connect(IpcTier::Normal).await;
+        let sid = open(&c, &a.id).await.unwrap();
+        let key = IdentityKey::generate().unwrap();
+        let (_, req) = ControllerEstablish::with_session_id(
+            SessionId::from_bytes(&sid).unwrap(),
+            &key.public_key(),
+            &a.id,
+            version_info(),
+        );
+        send(
+            &c,
+            envelope(&sid, &a.id, peer_envelope::Body::ConnectRequest(req)),
+        )
+        .await
+        .unwrap();
+        conns.push((c, e, sid));
+    }
+    let hangup = |sid: &[u8]| {
+        envelope(
+            sid,
+            &a.id,
+            peer_envelope::Body::Hangup(rapport_protocol::v1::Hangup::default()),
+        )
+    };
+    let mut sent = 2;
+    let limited = 'outer: loop {
+        for (c, _, sid) in &conns {
+            match send(c, hangup(sid)).await {
+                Ok(()) => sent += 1,
+                Err(e) => break 'outer e,
+            }
+            assert!(sent < 100, "never limited");
+        }
+    };
+    assert!(
+        matches!(limited, IpcError::Refused(ErrorCode::RateLimited)),
+        "{limited:?}"
+    );
+    // The burst, plus what refilled meanwhile; far below each connection's.
+    let burst = super::PEER_OUT_BURST as usize;
+    assert!((burst..burst + 4).contains(&sent), "{sent}");
 }
 
 #[tokio::test]

@@ -46,6 +46,8 @@ pub enum Owner {
 struct LocalRoute {
     owner: LocalId,
     target_device_id: String,
+    /// Its `ConnectRequest` went out (only one, and first).
+    requested: bool,
 }
 
 #[derive(Debug, Default)]
@@ -150,6 +152,7 @@ impl Router {
             LocalRoute {
                 owner,
                 target_device_id: target_device_id.to_owned(),
+                requested: false,
             },
         );
         Ok(())
@@ -166,10 +169,17 @@ impl Router {
         self.local.retain(|_, r| r.owner != owner);
     }
 
-    /// The owner and target of a local session.
-    pub fn local(&self, session_id: &[u8]) -> Option<(LocalId, &str)> {
+    /// The owner and target of a local session, and whether its
+    /// `ConnectRequest` went out.
+    pub fn local(&self, session_id: &[u8]) -> Option<(LocalId, &str, bool)> {
         let r = self.local.get(&sid(session_id)?)?;
-        Some((r.owner, r.target_device_id.as_str()))
+        Some((r.owner, r.target_device_id.as_str(), r.requested))
+    }
+
+    pub fn set_requested(&mut self, session_id: &[u8]) {
+        if let Some(r) = sid(session_id).and_then(|id| self.local.get_mut(&id)) {
+            r.requested = true;
+        }
     }
 
     /// Local sessions of `owner`, and of all local controllers.

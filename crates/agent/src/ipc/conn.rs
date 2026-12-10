@@ -19,43 +19,17 @@ use rapport_protocol::v1::{
 };
 use tokio::sync::{mpsc, watch};
 
-use super::{Duplex, OUT_QUEUE, ToHub};
+use super::{Bucket, Duplex, OUT_QUEUE, ToHub};
 use crate::router::LocalId;
 use rapport_protocol::v1::AgentStatus;
 
 /// The client must say hello this soon after connecting (design §6.2).
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
-/// `peer_out` per connection: a burst of this many, refilled at
-/// [`PEER_OUT_PER_S`] (design §4.3).
-pub const PEER_OUT_BURST: f64 = 200.0;
-pub const PEER_OUT_PER_S: f64 = 50.0;
-
-/// A token bucket.
-struct Bucket {
-    tokens: f64,
-    at: Instant,
-}
-
-impl Bucket {
-    fn new(now: Instant) -> Self {
-        Self {
-            tokens: PEER_OUT_BURST,
-            at: now,
-        }
-    }
-
-    fn take(&mut self, now: Instant) -> bool {
-        let dt = now.saturating_duration_since(self.at).as_secs_f64();
-        self.at = now;
-        self.tokens = (self.tokens + dt * PEER_OUT_PER_S).min(PEER_OUT_BURST);
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
+/// Requests one connection may hand to the main loop (every forwarded
+/// request, not only `peer_out`: each costs the main loop a turn; IPC
+/// security review L3). The device-wide limit for `peer_out` is in the hub.
+pub const FORWARD_BURST: f64 = 40.0;
+pub const FORWARD_PER_S: f64 = 20.0;
 
 /// What to do with one message from the client.
 #[derive(Debug, PartialEq)]
@@ -99,9 +73,9 @@ fn check(msg: IpcMessage, tier: IpcTier, bucket: &mut Bucket, now: Instant) -> S
     if !tier_allows(tier, required_tier(&body)) {
         return Step::Reply(error_reply(rid, ErrorCode::PermissionDenied, ""));
     }
-    match body {
-        Body::GetStatus(_) => Step::Status(rid),
-        Body::WatchStatus(w) => Step::Watch(rid, w.on),
+    let step = match body {
+        Body::GetStatus(_) => return Step::Status(rid),
+        Body::WatchStatus(w) => return Step::Watch(rid, w.on),
         Body::OpenLocalSession(o) => match DeviceId::parse(&o.target_device_id) {
             // The canonical form, as the signaling server writes it.
             Ok(d) => Step::Forward(
@@ -117,17 +91,16 @@ fn check(msg: IpcMessage, tier: IpcTier, bucket: &mut Bucket, now: Instant) -> S
         }
         Body::EndSession(ref e) if session_id(&e.session_id).is_some() => Step::Forward(rid, body),
         Body::CloseLocalSession(_) | Body::EndSession(_) => Step::Close("bad session ID"),
-        Body::PeerOut(mut env) => {
-            if !bucket.take(now) {
-                return Step::Reply(error_reply(rid, ErrorCode::RateLimited, ""));
-            }
-            match check_peer_out(&mut env) {
-                Ok(()) => Step::Forward(rid, Body::PeerOut(env)),
-                Err(code) => Step::Reply(error_reply(rid, code, "")),
-            }
-        }
+        Body::PeerOut(mut env) => match check_peer_out(&mut env) {
+            Ok(()) => Step::Forward(rid, Body::PeerOut(env)),
+            Err(code) => Step::Reply(error_reply(rid, code, "")),
+        },
         _ => Step::Reply(error_reply(rid, ErrorCode::UnexpectedMessage, "")),
+    };
+    if matches!(step, Step::Forward(..)) && !bucket.take(now) {
+        return Step::Reply(error_reply(rid, ErrorCode::RateLimited, ""));
     }
+    step
 }
 
 fn status_msg(request_id: u64, status: &watch::Receiver<AgentStatus>) -> IpcMessage {
@@ -202,7 +175,7 @@ pub async fn serve(
     });
 
     let mut watching = false;
-    let mut bucket = Bucket::new(Instant::now());
+    let mut bucket = Bucket::new(FORWARD_BURST, FORWARD_PER_S, Instant::now());
     let why = loop {
         let msg = tokio::select! {
             r = incoming.recv() => match r {
@@ -282,7 +255,7 @@ mod tests {
     #[test]
     fn checks_without_state() {
         let now = Instant::now();
-        let mut b = Bucket::new(now);
+        let mut b = Bucket::new(FORWARD_BURST, FORWARD_PER_S, now);
         let t = IpcTier::Normal;
         assert_eq!(
             check(req(1, Body::GetStatus(GetStatus {})), t, &mut b, now),
@@ -375,9 +348,9 @@ mod tests {
     }
 
     #[test]
-    fn peer_out_is_checked_and_rate_limited() {
+    fn forwarded_requests_are_checked_and_rate_limited() {
         let now = Instant::now();
-        let mut b = Bucket::new(now);
+        let mut b = Bucket::new(FORWARD_BURST, FORWARD_PER_S, now);
         let t = IpcTier::Normal;
         match check(req(1, ke1()), t, &mut b, now) {
             Step::Forward(1, Body::PeerOut(env)) => assert!(env.from_device_id.is_empty()),
@@ -392,25 +365,34 @@ mod tests {
             code(check(req(2, accept), t, &mut b, now)),
             ErrorCode::UnexpectedMessage
         );
-        // The burst minus the two above, then the limit.
-        for i in 0..198 {
-            assert!(matches!(
-                check(req(10 + i, ke1()), t, &mut b, now),
-                Step::Forward(..)
-            ));
+        // Refused requests cost nothing; status requests neither.
+        for i in 0..100 {
+            let r = check(req(3 + i, Body::GetStatus(GetStatus {})), t, &mut b, now);
+            assert_eq!(r, Step::Status(3 + i));
         }
+        // The burst minus the one above, mixing kinds, then the limit.
+        let open = || {
+            Body::OpenLocalSession(OpenLocalSession {
+                target_device_id: "12345678903".into(),
+            })
+        };
+        for i in 0..39 {
+            let body = if i % 2 == 0 { ke1() } else { open() };
+            let r = check(req(200 + i, body), t, &mut b, now);
+            assert!(matches!(r, Step::Forward(..)));
+        }
+        let r = check(req(300, open()), t, &mut b, now);
+        assert_eq!(code(r), ErrorCode::RateLimited);
         assert_eq!(
-            code(check(req(300, ke1()), t, &mut b, now)),
+            code(check(req(301, ke1()), t, &mut b, now)),
             ErrorCode::RateLimited
         );
-        // 20 ms later: one more.
-        let later = now + Duration::from_millis(20);
-        assert!(matches!(
-            check(req(301, ke1()), t, &mut b, later),
-            Step::Forward(..)
-        ));
+        // 50 ms later: one more.
+        let later = now + Duration::from_millis(50);
+        let r = check(req(302, ke1()), t, &mut b, later);
+        assert!(matches!(r, Step::Forward(..)));
         assert_eq!(
-            code(check(req(302, ke1()), t, &mut b, later)),
+            code(check(req(303, ke1()), t, &mut b, later)),
             ErrorCode::RateLimited
         );
     }

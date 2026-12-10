@@ -9,13 +9,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use prost::Message as _;
 use rapport_crypto::identity::PUBLIC_KEY_LEN;
 use rapport_crypto::{IdentityKey, SessionId};
 use rapport_keystore::SecretStore;
 use rapport_protocol::PROTOCOL_MAJOR;
 use rapport_protocol::v1::{
-    ConnectReject, ErrorCode, Hangup, IncomingSessionInfo, PeerEnvelope, TurnCredentials,
-    VersionInfo, peer_envelope, signal_message,
+    ConnectReject, ConnectRequest, ErrorCode, Hangup, IncomingSessionInfo, PeerEnvelope,
+    TurnCredentials, VersionInfo, peer_envelope, signal_message,
 };
 use rapport_session::establish::{AgentEstablish, FailureKind, IncomingRequest};
 use tokio::sync::{mpsc, oneshot};
@@ -168,7 +169,7 @@ impl Manager {
 
     /// The local controller that started session `session_id`, if any.
     pub fn local_owner(&self, session_id: &[u8]) -> Option<LocalId> {
-        self.router.local(session_id).map(|(owner, _)| owner)
+        self.router.local(session_id).map(|(owner, ..)| owner)
     }
 
     /// A new session for local controller `owner` to `target` (IPC
@@ -206,9 +207,12 @@ impl Manager {
 
     /// Sends an envelope for a local session (IPC `peer_out`, already
     /// checked by [`rapport_ipc::message::check_peer_out`]). The session
-    /// must belong to `owner` and go to its target.
-    pub fn send_local(&self, owner: LocalId, env: PeerEnvelope) -> Result<(), ErrorCode> {
-        let Some((o, target)) = self.router.local(&env.session_id) else {
+    /// must belong to `owner` and go to its target. Its first message is
+    /// its one `ConnectRequest`, which must name the same target: the
+    /// signaling server closes the whole device connection on a malformed
+    /// one (IPC security review M1), so it is checked here first.
+    pub fn send_local(&mut self, owner: LocalId, env: PeerEnvelope) -> Result<(), ErrorCode> {
+        let Some((o, target, requested)) = self.router.local(&env.session_id) else {
             return Err(ErrorCode::SessionUnknown);
         };
         if o != owner {
@@ -217,12 +221,33 @@ impl Manager {
         if target != env.to_device_id {
             return Err(ErrorCode::PermissionDenied);
         }
+        let is_request = match &env.body {
+            Some(peer_envelope::Body::ConnectRequest(raw)) => {
+                if requested {
+                    return Err(ErrorCode::UnexpectedMessage);
+                }
+                let ok = ConnectRequest::decode(raw.as_slice()).is_ok_and(|r| {
+                    r.target_device_id == target && r.controller_pk.len() == PUBLIC_KEY_LEN
+                });
+                if !ok {
+                    return Err(ErrorCode::MalformedMessage);
+                }
+                true
+            }
+            _ if !requested => return Err(ErrorCode::UnexpectedMessage),
+            _ => false,
+        };
+        let session_id = env.session_id.clone();
         self.signal
             .send(signal_message::Body::Peer(env))
             .map_err(|e| match e {
                 SendError::Offline => ErrorCode::SignalOffline,
                 SendError::Full => ErrorCode::RateLimited,
-            })
+            })?;
+        if is_request {
+            self.router.set_requested(&session_id);
+        }
+        Ok(())
     }
 
     fn reject(&self, env: &PeerEnvelope, code: ErrorCode, retry_after_s: u32) {

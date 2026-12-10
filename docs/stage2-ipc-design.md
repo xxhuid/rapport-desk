@@ -43,8 +43,8 @@
   ```
 
   `P` 不继承；先拒绝 `NETWORK`（`NU`），再允许 SYSTEM 和当前用户。没有列出的（匿名、其他用户、`ALL APP PACKAGES`）一律拒绝。不加完整性标签，沿用默认的"中完整性、禁止向上写"，低完整性进程（浏览器沙箱等）打不开。
-  阶段 3 换成 `D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GRGW;;;IU)`（SYSTEM + 交互式用户，`security.md` 5.2）。
-- 同时最多 8 个连接（`max_instances`）。控制端正常只有 1 个，余量留给 2.7 的设置窗口和调试工具。
+  阶段 3 换成 SYSTEM + 交互式用户（`security.md` 5.2），但**不能**照搬 `GRGW`：命名管道的 `GENERIC_WRITE` 含 `FILE_APPEND_DATA`，也就是 `FILE_CREATE_PIPE_INSTANCE`，交互式用户就能给 SYSTEM 服务的管道再建一个服务端实例，冒充 agent。届时 `IU` 只给 `FILE_GENERIC_READ | FILE_WRITE_DATA`，客户端对 agent 的鉴别也保留（安全审查 L6）。
+- 最多 8 个管道实例（`max_instances`），**始终留一个空闲实例在监听**，所以同时最多 7 个连接；第 8 个连上后立即被断开。这样管道对象一直存在，名字不会在"所有实例都关了"的间隙被别人抢先建成自己的管道（`FIRST_PIPE_INSTANCE` 只管第一个实例；安全审查 L1）。控制端正常只有 1 个，余量留给 2.7 的设置窗口和调试工具。
 - 用 tokio 自带的 `tokio::net::windows::named_pipe`，不加新依赖；`windows-sys` 增加 `Win32_System_Pipes`、`Win32_System_RemoteDesktop`（`ProcessIdToSessionId`）等 feature。
 
 ### 2.3 双方互相鉴别
@@ -56,7 +56,7 @@
 3. 取进程令牌：用户 SID 必须等于 agent 自己的用户（阶段 2）；`ProcessIdToSessionId` 得到它所在的 Windows 会话，用于第 5 节的分级；
 4. 任何一步失败 → 立即断开，记日志（进程 ID、路径、原因）。
 
-进程 ID 在连接建立的那一刻取，之后进程退出、ID 被复用也不影响：鉴别结果绑定在这个管道句柄上，不再按 ID 查。
+进程 ID 来自管道，但程序路径、用户和会话是随后按这个 ID 查的。如果对方把管道句柄交给别的进程后立刻退出，这个 ID 在中间可能被另一个进程复用，查到的就不是真正的对方。阶段 2 只有同一用户能打开管道，这样做得不到任何额外权限；阶段 3 起每个交互式用户都能打开，届时用户和会话改为从连接本身取（`ImpersonateNamedPipeClient`、`GetNamedPipeClientSessionId`），并检查进程的创建时间早于连接（安全审查 L2）。程序路径也改为比较**文件身份**（打开两边的文件，比较卷序列号和文件 ID），不再依赖检查时的路径规范化和大小写转换，同时要求客户端令牌的完整性级别不低于"中"（安全审查 L5）。
 
 **客户端鉴别 agent**（防止有人抢先占用管道名，冒充 agent 收下控制端的消息）：
 
@@ -217,8 +217,12 @@ message EndSession { bytes session_id = 1; }
 - `to_device_id` 必须等于打开会话时的目标；`from_device_id`、`peer_context` 由 agent 清空（信令本来也会覆盖或丢弃）；
 - 消息体只能是 C → A 方向的种类：`connect_request`、`opaque_ke1`、`opaque_ke3`、`spake2_msg`、`spake2_confirm`、`device_auth1`、`device_auth3`、`sealed`、`hangup`；其他（如 `session_established`、`connect_accept`）→ `UNEXPECTED_MESSAGE`；
 - 包成 `SignalMessage` 后不超过 64 KiB；
+- 每个本地会话的**第一条**必须是 `connect_request`，而且只能有一条：agent 先解码，`target_device_id` 必须等于打开会话时的目标，`controller_pk` 必须是 32 字节；否则 `MALFORMED_MESSAGE` 或 `UNEXPECTED_MESSAGE`。信令服务器遇到格式不对的 `connect_request` 会以致命错误断开**整台设备**的连接，所以不能原样转发（安全审查 M1）；
 - 信令不在线 → `SIGNAL_OFFLINE`，**不排队**（agent 设计 5.3：会话自己决定等还是放弃，信令恢复后不会发出过期消息）；
-- 每个连接每秒最多 50 条、突发 200 条（令牌桶），超出 → `RATE_LIMITED`。理由：信令按设备限流，本机一个失控的客户端不能把整台设备的信令配额用光，连累被控功能。
+- 限速分两层，超出都回 `RATE_LIMITED`：
+  - **全机**：所有连接的 `peer_out` 合计每秒 8 条、突发 20 条。信令服务器对每条设备连接的上限是每秒 20 条、突发 50 条，超出就**断开整条连接**；本机的合计额度远低于它，给心跳和别人控制本机的会话留出余量（安全审查 M1）。
+  - **每个连接**：要交给主循环处理的请求（`peer_out`、打开和关闭本地会话、断开被控会话）合计每秒 20 条、突发 40 条，状态查询不算。每条请求都要占主循环一圈，一个连接不能靠刷请求拖慢主循环（安全审查 L3）。
+  - 理由：信令按设备限流，本机一个失控的客户端不能把整台设备的信令配额用光，连累被控功能。
 
 ## 5. 权限分级
 
@@ -255,17 +259,19 @@ IPC 监听任务（Windows：管道；测试：内存）
 
 | 项目 | 上限 | 超出时 |
 |---|---|---|
-| 同时连接 | 8 | 操作系统拒绝新连接 |
+| 同时连接 | 7（8 个实例，留 1 个空闲） | 连上后立即断开 |
 | 每个连接打开的本地会话 | 4 | `RATE_LIMITED` |
 | 全机本地会话 | 16 | `RATE_LIMITED` |
 | 握手 | 连接后 5 秒内收到 `hello` | 断开 |
-| `peer_out` | 每秒 50 条，突发 200 条 | `RATE_LIMITED` |
+| `peer_out`（全机合计） | 每秒 8 条，突发 20 条 | `RATE_LIMITED` |
+| 交给主循环的请求（每个连接） | 每秒 20 条，突发 40 条 | `RATE_LIMITED` |
 
 阶段 2 界面一次只连一台（2.6），这些上限远高于正常用量，只防失控。2.6 的多会话结构约束第 3 条"一条信令连接（经 IPC）承载多个会话，按 `session_id` 分发"由这里满足：一个连接可以开多个本地会话。
 
 ### 6.3 连接断开
 
 - 这个连接打开的本地会话全部从路由里删掉（`remove_local_owner`），之后对方发来的消息按"不属于任何会话"丢弃。
+- 因为跟不上被断开的连接，它已经排队、还没处理的请求一律丢弃，不再执行（安全审查 L4）。
 - agent **不**代发 `Hangup`：如果 WebRTC 已经建好，画面和输入走的是控制端进程自己的连接，进程退出时 DTLS 一起断开，对端立刻知道；如果还在认证中，对端会按自己的超时结束。
 - 被控会话（别人控制本机）不受任何 IPC 连接断开的影响。
 

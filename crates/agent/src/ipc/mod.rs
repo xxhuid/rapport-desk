@@ -55,6 +55,45 @@ pub enum ToHub {
     Closed(LocalId),
 }
 
+/// `peer_out` from all local clients together: well below the signaling
+/// server's limit for the device's one connection (20/s, burst 50), which
+/// closes the connection when exceeded, so heartbeats and the sessions of
+/// controllers connecting to this device keep room (IPC security review
+/// M1).
+pub const PEER_OUT_BURST: f64 = 20.0;
+pub const PEER_OUT_PER_S: f64 = 8.0;
+
+/// A token bucket.
+pub struct Bucket {
+    tokens: f64,
+    burst: f64,
+    per_s: f64,
+    at: std::time::Instant,
+}
+
+impl Bucket {
+    pub fn new(burst: f64, per_s: f64, now: std::time::Instant) -> Self {
+        Self {
+            tokens: burst,
+            burst,
+            per_s,
+            at: now,
+        }
+    }
+
+    pub fn take(&mut self, now: std::time::Instant) -> bool {
+        let dt = now.saturating_duration_since(self.at).as_secs_f64();
+        self.at = now;
+        self.tokens = (self.tokens + dt * self.per_s).min(self.burst);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Messages from the hub waiting to be written to one client. A client
 /// that lets this fill up is disconnected (design §6.1).
 const OUT_QUEUE: usize = 256;
@@ -118,6 +157,8 @@ pub struct Hub {
     status: watch::Sender<AgentStatus>,
     next_id: u64,
     version: VersionInfo,
+    /// `peer_out` of all clients together.
+    peer_out: Bucket,
 }
 
 impl Hub {
@@ -132,6 +173,7 @@ impl Hub {
             status: watch::channel(AgentStatus::default()).0,
             next_id: 1,
             version,
+            peer_out: Bucket::new(PEER_OUT_BURST, PEER_OUT_PER_S, std::time::Instant::now()),
         }
     }
 
@@ -177,7 +219,18 @@ impl Hub {
                 request_id,
                 body,
             }) => {
-                let reply = request(manager, id, request_id, *body);
+                // Queued before the client was dropped: not carried out
+                // (IPC security review L4).
+                if !self.conns.contains_key(&id) {
+                    return;
+                }
+                let reply = if matches!(*body, Body::PeerOut(_))
+                    && !self.peer_out.take(std::time::Instant::now())
+                {
+                    error_reply(request_id, ErrorCode::RateLimited, "device-wide limit")
+                } else {
+                    request(manager, id, request_id, *body)
+                };
                 self.send(id, reply, manager);
             }
         }

@@ -8,8 +8,15 @@
 
 use std::path::{Path, PathBuf};
 
-/// The other process, taken from the pipe handle when the connection was
-/// made: later reuse of its process ID does not matter.
+/// The other process. Its ID comes from the pipe; the program path, user
+/// and session are then looked up by that ID, a moment later. A process
+/// that hands its pipe handle to another and exits could let the ID be
+/// reused by a different process in between. In stage 2 only the same
+/// user can open the pipe, so this gains nothing; stage 3, where every
+/// interactive user can, takes the user and session from the connection
+/// itself (`ImpersonateNamedPipeClient`, `GetNamedPipeClientSessionId`)
+/// and checks the process started before the connection (IPC security
+/// review L2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerInfo {
     pub pid: u32,
