@@ -1,5 +1,6 @@
-//! Run log files (`docs/stage2-agent-design.md` §8.3): one file per day,
-//! `logs\agent-YYYY-MM-DD.log` (UTC date) in the data directory, kept 14
+//! Run log files (`docs/stage2-agent-design.md` §8.3,
+//! `docs/stage2-client-design.md` §4.1): one file per day,
+//! `logs\<role>-YYYY-MM-DD.log` (UTC date) in the data directory, kept 14
 //! days and never more than 50 MB in total.
 //!
 //! The budget: earlier days together keep at most [`MAX_TOTAL`] −
@@ -13,10 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::data_dir::Role;
+
 pub const MAX_TOTAL: u64 = 50 * 1024 * 1024;
 pub const MAX_DAY: u64 = 10 * 1024 * 1024;
 pub const KEEP_DAYS: usize = 14;
-const PREFIX: &str = "agent-";
 const SUFFIX: &str = ".log";
 
 struct Current {
@@ -26,20 +28,32 @@ struct Current {
     full: bool,
 }
 
-#[derive(Default)]
 struct Inner {
+    prefix: &'static str,
     dir: Option<PathBuf>,
     current: Option<Current>,
 }
 
 /// Shared by the log layer; the directory is set once it is known (logging
 /// starts before the arguments are read).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct LogFiles {
     inner: Arc<Mutex<Inner>>,
 }
 
 impl LogFiles {
+    /// Files named after `role` (`agent-…`, `client-…`); nothing is
+    /// written until [`LogFiles::set_dir`].
+    pub fn new(role: Role) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                prefix: role.as_str(),
+                dir: None,
+                current: None,
+            })),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -58,11 +72,13 @@ impl LogFiles {
         let Some(dir) = inner.dir.clone() else {
             return Ok(());
         };
+        let prefix = inner.prefix;
         let day = day_number(now_s);
         if inner.current.as_ref().is_none_or(|c| c.day != day) {
             inner.current = None;
-            prune(&dir, &file_name(day));
-            let path = dir.join(file_name(day));
+            let name = file_name(prefix, day);
+            prune(&dir, prefix, &name);
+            let path = dir.join(name);
             let file = OpenOptions::new().create(true).append(true).open(&path)?;
             let written = file.metadata().map(|m| m.len()).unwrap_or(0);
             inner.current = Some(Current {
@@ -100,7 +116,7 @@ impl Write for LogWriter {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        // A full disk must not take the agent down: errors are swallowed.
+        // A full disk must not take the program down: errors are swallowed.
         let _ = self.0.write_line(buf, now);
         Ok(buf.len())
     }
@@ -118,9 +134,9 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogFiles {
     }
 }
 
-fn file_name(day: i64) -> String {
+fn file_name(prefix: &str, day: i64) -> String {
     let (y, m, d) = civil_from_days(day);
-    format!("{PREFIX}{y:04}-{m:02}-{d:02}{SUFFIX}")
+    format!("{prefix}-{y:04}-{m:02}-{d:02}{SUFFIX}")
 }
 
 fn day_number(unix_s: u64) -> i64 {
@@ -144,8 +160,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 /// Deletes old log files: more than [`KEEP_DAYS`] − 1 earlier days, then
 /// the oldest until earlier days fit in [`MAX_TOTAL`] − [`MAX_DAY`].
-/// `today` is never touched. Names sort by date.
-fn prune(dir: &Path, today: &str) {
+/// `today` and other roles' files are never touched. Names sort by date.
+fn prune(dir: &Path, prefix: &str, today: &str) {
+    let prefix = format!("{prefix}-");
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -153,7 +170,7 @@ fn prune(dir: &Path, today: &str) {
         .filter_map(Result::ok)
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            let ours = name.starts_with(PREFIX) && name.ends_with(SUFFIX) && name != today;
+            let ours = name.starts_with(&prefix) && name.ends_with(SUFFIX) && name != today;
             ours.then(|| (name, e.metadata().map(|m| m.len()).unwrap_or(0)))
         })
         .collect();
@@ -177,17 +194,25 @@ mod tests {
 
     const DAY: u64 = 86_400;
 
+    fn agent_file(day: i64) -> String {
+        file_name("agent", day)
+    }
+
     #[test]
     fn dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(file_name(day_number(1_798_675_200)), "agent-2026-12-31.log");
+        assert_eq!(
+            agent_file(day_number(1_798_675_200)),
+            "agent-2026-12-31.log"
+        );
+        assert_eq!(file_name("client", 0), "client-1970-01-01.log");
         assert_eq!(civil_from_days(day_number(951_782_400)), (2000, 2, 29));
     }
 
     #[test]
     fn writes_one_file_per_day() {
         let tmp = tempfile::tempdir().unwrap();
-        let logs = LogFiles::default();
+        let logs = LogFiles::new(Role::Agent);
         // Before the directory is known, lines go nowhere.
         logs.write_line(b"early\n", 0).unwrap();
         logs.set_dir(tmp.path()).unwrap();
@@ -207,7 +232,7 @@ mod tests {
     #[test]
     fn a_day_stops_at_its_limit() {
         let tmp = tempfile::tempdir().unwrap();
-        let logs = LogFiles::default();
+        let logs = LogFiles::new(Role::Agent);
         logs.set_dir(tmp.path()).unwrap();
         let line = vec![b'x'; 1024 * 1024];
         for _ in 0..12 {
@@ -225,28 +250,31 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         // 20 small earlier days: only the latest 13 stay (+ today = 14).
         for d in 0..20 {
-            std::fs::write(tmp.path().join(file_name(d)), b"x").unwrap();
+            std::fs::write(tmp.path().join(agent_file(d)), b"x").unwrap();
         }
         std::fs::write(tmp.path().join("other.txt"), b"keep").unwrap();
-        prune(tmp.path(), &file_name(20));
+        // Another role's files in the same folder are not counted or touched.
+        std::fs::write(tmp.path().join(file_name("client", 0)), b"x").unwrap();
+        prune(tmp.path(), "agent", &agent_file(20));
         let mut left: Vec<String> = std::fs::read_dir(tmp.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
-        assert_eq!(left.len(), KEEP_DAYS - 1 + 1, "{left:?}");
-        assert_eq!(left[0], file_name(7));
+        assert_eq!(left.len(), KEEP_DAYS - 1 + 2, "{left:?}");
+        assert_eq!(left[0], agent_file(7));
         assert!(left.contains(&"other.txt".to_owned()));
+        assert!(left.contains(&file_name("client", 0)));
 
         // Size: three 20 MB days do not fit in 40 MB; the oldest goes.
         let tmp = tempfile::tempdir().unwrap();
         for d in 0..3 {
-            let f = File::create(tmp.path().join(file_name(d))).unwrap();
+            let f = File::create(tmp.path().join(agent_file(d))).unwrap();
             f.set_len(20 * 1024 * 1024).unwrap();
         }
-        prune(tmp.path(), &file_name(3));
-        assert!(!tmp.path().join(file_name(0)).exists());
-        assert!(tmp.path().join(file_name(1)).exists());
-        assert!(tmp.path().join(file_name(2)).exists());
+        prune(tmp.path(), "agent", &agent_file(3));
+        assert!(!tmp.path().join(agent_file(0)).exists());
+        assert!(tmp.path().join(agent_file(1)).exists());
+        assert!(tmp.path().join(agent_file(2)).exists());
     }
 }
