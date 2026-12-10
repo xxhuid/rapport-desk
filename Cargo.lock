@@ -3754,6 +3754,7 @@ dependencies = [
 name = "rapport-client"
 version = "0.2.0"
 dependencies = [
+ "rapport-crypto",
  "rapport-decoder",
  "rapport-input",
  "rapport-protocol",

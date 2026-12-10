@@ -23,7 +23,13 @@ export interface Failure {
   detail: string | null;
 }
 
+/** Opaque ID of one session (32 hex digits). Every session command takes
+ * it and every session event carries it (docs/stage2-client-design.md 7.2):
+ * stage 2 shows one session at a time, but nothing here assumes it. */
+export type SessionId = string;
+
 export interface Stats {
+  session: SessionId;
   width: number;
   height: number;
   fps: number;
@@ -40,43 +46,55 @@ export interface Rect {
   height: number;
 }
 
-export function connect(host: string, code: string, viewOnly: boolean): Promise<void> {
+export function connect(host: string, code: string, viewOnly: boolean): Promise<SessionId> {
   return invoke("connect", { host, code, viewOnly });
 }
 
-export function disconnect(): Promise<void> {
-  return invoke("disconnect");
+export function disconnect(session: SessionId): Promise<void> {
+  return invoke("disconnect", { session });
 }
 
-/** Areas of the web UI that must stay visible above the video. */
-export function setOverlay(rects: Rect[]): Promise<void> {
-  return invoke("set_overlay", { rects });
+/** Areas of the web UI that must stay visible above the session's video. */
+export function setOverlay(session: SessionId, rects: Rect[]): Promise<void> {
+  return invoke("set_overlay", { session, rects });
 }
 
 /** Picture quality: auto picks the resolution from the bandwidth; clarity
  * allows the native resolution on fast links; smooth stays at 1080p. */
 export type QualityMode = "auto" | "clarity" | "smooth";
 
-export function setQuality(mode: QualityMode): Promise<void> {
-  return invoke("set_quality", { mode });
+export function setQuality(session: SessionId, mode: QualityMode): Promise<void> {
+  return invoke("set_quality", { session, mode });
 }
 
-export function focusVideo(): Promise<void> {
-  return invoke("focus_video");
+export function focusVideo(session: SessionId): Promise<void> {
+  return invoke("focus_video", { session });
 }
 
-export function onStats(f: (s: Stats) => void): Promise<UnlistenFn> {
-  return listen<Stats>("stats", (e) => f(e.payload));
+/** Statistics of one session, once a second. */
+export function onStats(session: SessionId, f: (s: Stats) => void): Promise<UnlistenFn> {
+  return listen<Stats>("stats", (e) => {
+    if (e.payload.session === session) f(e.payload);
+  });
 }
 
-/** True while the remote computer shows a UAC prompt or the lock screen,
- * which cannot be seen or controlled remotely yet; false when video resumes. */
-export function onSecureDesktop(f: (active: boolean) => void): Promise<UnlistenFn> {
-  return listen<boolean>("secure-desktop", (e) => f(e.payload));
+/** True while the session's remote computer shows a UAC prompt or the lock
+ * screen, which cannot be seen or controlled remotely yet; false when video
+ * resumes. */
+export function onSecureDesktop(
+  session: SessionId,
+  f: (active: boolean) => void,
+): Promise<UnlistenFn> {
+  return listen<{ session: SessionId; active: boolean }>("secure-desktop", (e) => {
+    if (e.payload.session === session) f(e.payload.active);
+  });
 }
 
-export function onEnded(f: (failure: Failure) => void): Promise<UnlistenFn> {
-  return listen<Failure>("session-ended", (e) => f(e.payload));
+/** The session ended by itself (not through `disconnect`). */
+export function onEnded(session: SessionId, f: (failure: Failure) => void): Promise<UnlistenFn> {
+  return listen<{ session: SessionId; failure: Failure }>("session-ended", (e) => {
+    if (e.payload.session === session) f(e.payload.failure);
+  });
 }
 
 export function asFailure(e: unknown): Failure {

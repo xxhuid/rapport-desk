@@ -15,6 +15,7 @@ workspace = true
 # never in release builds, removed in stage 2.
 dev-lan = [
     "rapport-session/dev-lan",
+    "dep:rapport-crypto",
     "dep:rapport-decoder",
     "dep:rapport-input",
     "dep:rapport-protocol",
@@ -32,6 +33,8 @@ tauri = { version = "2.13.0", features = [] }
 serde = { version = "1.0", features = ["derive"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# Session IDs (`SessionId`); the connection flow of task 2.6 uses more.
+rapport-crypto = { path = "../../../crates/crypto", optional = true }
 rapport-decoder = { path = "../../../crates/decoder", optional = true }
 rapport-input = { path = "../../../crates/input", optional = true }
 rapport-protocol = { path = "../../../crates/protocol", optional = true }
