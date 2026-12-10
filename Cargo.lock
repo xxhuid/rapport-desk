@@ -3719,6 +3719,7 @@ dependencies = [
  "rapport-encoder",
  "rapport-i18n",
  "rapport-input",
+ "rapport-ipc",
  "rapport-keystore",
  "rapport-protocol",
  "rapport-session",

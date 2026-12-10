@@ -7,12 +7,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rapport_crypto::IdentityKey;
+use rapport_ipc::IpcError;
 use rapport_keystore::{FileStore, SecretStore};
-use rapport_protocol::v1::{Platform, VersionInfo};
+use rapport_protocol::v1::{Platform, VersionInfo, ipc_message};
 use rapport_protocol::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
 use tokio::sync::{mpsc, watch};
 
 use crate::config::AgentConfig;
+use crate::ipc::{Accepted, Hub};
 use crate::logging::LogFiles;
 use crate::paths::AgentPaths;
 use crate::sessions::hooks::{AllowAll, LogAudit, MemoryLimiter};
@@ -63,6 +65,9 @@ fn options(args: &[String]) -> Res<Options> {
 
 pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
     let opt = options(args)?;
+    // The pipe name follows `--data-dir` as given, like the single-instance
+    // lock (IPC design §2.1).
+    let ipc_dir = opt.data_dir.clone();
     // Before the data directory is touched: two agents must not migrate
     // or use the same files at once (design §8.3).
     let Some(_instance) = single_instance(opt.data_dir.as_deref()) else {
@@ -157,7 +162,12 @@ pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
         };
         let agent = std::thread::Builder::new()
             .name("agent".into())
-            .spawn(move || rt.block_on(serve(client, key, state, deps, Some(link), stop)))?;
+            .spawn(move || {
+                rt.block_on(async {
+                    let ipc = crate::ipc::start(ipc_dir.as_deref());
+                    serve(client, key, state, deps, Some(link), ipc, stop).await;
+                });
+            })?;
         // Returns when the user quits or the agent stopped. Without a shell
         // (no indicator: security rule 5) the agent stops too, since
         // dropping `ctx` closes the command channel.
@@ -168,7 +178,10 @@ pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
     }
     // Other platforms get their shell with stage 3.
     #[cfg(not(windows))]
-    rt.block_on(serve(client, key, state, deps, None, stop));
+    rt.block_on(async {
+        let ipc = crate::ipc::start(ipc_dir.as_deref());
+        serve(client, key, state, deps, None, ipc, stop).await;
+    });
     Ok(())
 }
 
@@ -330,19 +343,22 @@ impl ViewKeeper {
 }
 
 /// Runs until `shutdown` completes, the shell asks to quit, or the
-/// signaling client stops for good.
+/// signaling client stops for good. `ipc`: verified local clients, or why
+/// there are none.
 pub async fn serve(
     cfg: ClientConfig,
     key: Arc<IdentityKey>,
     ids: Arc<dyn DeviceIdStore>,
     deps: Deps,
     shell: Option<ShellLink>,
+    ipc: Result<mpsc::Receiver<Accepted>, IpcError>,
     shutdown: impl Future<Output = ()>,
 ) {
     let known_id = ids.device_id();
     let (ev_tx, mut ev_rx) = mpsc::channel(EVENT_QUEUE);
     let (signal, _task) = signal::spawn(cfg, key, ids, ev_tx);
     let mut status = signal.status();
+    let version = deps.version.clone();
     let mut manager = Manager::new(deps, signal);
     let mut keeper = ViewKeeper {
         view: View {
@@ -352,13 +368,29 @@ pub async fn serve(
         link: shell,
         notices: 0,
     };
+    let ipc = match ipc {
+        Ok(rx) => Some(rx),
+        Err(IpcError::NameTaken) => {
+            // Being controlled does not need the IPC; carry on without it.
+            tracing::warn!("local IPC: another program holds the pipe name");
+            keeper.notice(Notice::PipeTaken);
+            None
+        }
+        Err(e) => {
+            tracing::warn!("local IPC unavailable: {e}");
+            None
+        }
+    };
+    let mut hub = Hub::new(ipc, version);
     keeper.publish();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
             () = &mut shutdown => break,
             cmd = next_command(&mut keeper.link) => match cmd {
-                Some(ShellCommand::EndSession(id)) => manager.end_by_local_user(&id),
+                Some(ShellCommand::EndSession(id)) => {
+                    manager.end_by_local_user(&id);
+                }
                 Some(ShellCommand::Quit) | None => break,
             },
             changed = status.changed() => {
@@ -370,16 +402,22 @@ pub async fn serve(
             }
             ev = ev_rx.recv() => match ev {
                 Some(ev) => {
-                    if let Some(n) = on_event(&mut manager, ev) {
+                    if let Some(n) = on_event(&mut manager, &mut hub, ev) {
                         keeper.notice(n);
                     }
                 }
                 None => break,
             },
             Some(msg) = manager.next() => manager.on_session(msg),
+            ev = hub.next() => hub.handle(ev, &mut manager),
         }
         keeper.view.sessions = manager.active();
         keeper.publish();
+        hub.set_status(crate::ipc::agent_status(
+            &status.borrow(),
+            keeper.view.device_id.as_deref(),
+            manager.active_info(),
+        ));
     }
     tracing::info!("shutting down");
     manager.shutdown().await;
@@ -396,14 +434,27 @@ async fn next_command(link: &mut Option<ShellLink>) -> Option<ShellCommand> {
 }
 
 /// Handles a signaling event; returns a notice for the shell, if any.
-fn on_event(manager: &mut Manager, ev: SignalEvent) -> Option<Notice> {
+/// Messages for sessions the local controller started go to it.
+fn on_event(manager: &mut Manager, hub: &mut Hub, ev: SignalEvent) -> Option<Notice> {
     match ev {
-        SignalEvent::Envelope(env) => manager.on_envelope(env),
-        SignalEvent::TurnCredentials(t) => manager.on_turn(t),
+        SignalEvent::Envelope(env) => {
+            if let Some((owner, env)) = manager.on_envelope(env) {
+                hub.event(owner, ipc_message::Body::PeerIn(env), manager);
+            }
+        }
+        SignalEvent::TurnCredentials(t) => {
+            if let Some((owner, t)) = manager.on_turn(t) {
+                hub.event(owner, ipc_message::Body::TurnCredentials(t), manager);
+            }
+        }
         SignalEvent::SessionError(e) => {
-            // The server could not deliver (the controller went offline);
-            // the session's own timeouts end it.
-            tracing::debug!("session error {}", e.code().as_str_name());
+            if let Some(owner) = manager.local_owner(&e.session_id) {
+                hub.event(owner, ipc_message::Body::Error(e), manager);
+            } else {
+                // The server could not deliver (the controller went
+                // offline); the session's own timeouts end it.
+                tracing::debug!("session error {}", e.code().as_str_name());
+            }
         }
         SignalEvent::Presence(p) => tracing::debug!("presence of {}: {}", p.device_id, p.online),
         SignalEvent::ClockSkew { seconds } => {

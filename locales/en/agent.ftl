@@ -30,6 +30,8 @@ agent-notice-upgrade = This version is too old for the server. Update { app-name
 agent-notice-invite-title = Invite code needed
 agent-notice-invite-required = The first time this computer goes online it needs an invite code from the server's administrator. Put it in invite_code in agent.toml in the data folder, or start with --invite.
 agent-notice-invite-invalid = The invite code is not valid, expired or used up. Ask the server's administrator for a new one and put it in invite_code in agent.toml.
+agent-notice-pipe-taken-title = Local channel in use
+agent-notice-pipe-taken = Another program holds the channel { app-name } uses on this computer. This computer can still be controlled remotely, but controlling other computers from here will not work until you restart it.
 
 agent-already-running = { app-name } is already running on this computer.
 agent-start-failed = { app-name } could not start: { $error }

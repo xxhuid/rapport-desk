@@ -9,13 +9,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use prost::Message as _;
 use rapport_crypto::identity::PUBLIC_KEY_LEN;
 use rapport_crypto::{IdentityKey, SessionId};
 use rapport_keystore::SecretStore;
 use rapport_protocol::PROTOCOL_MAJOR;
 use rapport_protocol::v1::{
-    ConnectReject, ErrorCode, Hangup, PeerEnvelope, TurnCredentials, VersionInfo, peer_envelope,
-    signal_message,
+    ConnectReject, ConnectRequest, ErrorCode, Hangup, IncomingSessionInfo, PeerEnvelope,
+    TurnCredentials, VersionInfo, peer_envelope, signal_message,
 };
 use rapport_session::establish::{AgentEstablish, FailureKind, IncomingRequest};
 use tokio::sync::{mpsc, oneshot};
@@ -28,8 +29,8 @@ use super::incoming::{
 };
 use super::policy::{ActiveSession, Decision, decide};
 use crate::auth_store::{self, StoredSecondFactor};
-use crate::router::{Owner, Route, Router};
-use crate::signal::{SignalHandle, Status};
+use crate::router::{LocalId, Owner, Route, Router};
+use crate::signal::{SendError, SignalHandle, Status};
 
 type Pk = [u8; PUBLIC_KEY_LEN];
 /// A controller as the slot rules count it: device ID (signed login at the
@@ -54,6 +55,16 @@ const MAX_KNOWN: usize = 256;
 const SESSION_QUEUE: usize = 64;
 /// How long a taken-over session gets to say goodbye.
 const TAKE_OVER_WAIT: Duration = Duration::from_secs(2);
+/// Sessions one local controller (IPC connection) may have open, and all
+/// of them together (`docs/stage2-ipc-design.md` §6.2).
+pub const MAX_LOCAL_PER_OWNER: usize = 4;
+pub const MAX_LOCAL: usize = 16;
+
+fn now_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 /// What the manager is built from.
 pub struct Deps {
@@ -83,6 +94,8 @@ struct Entry {
     device: String,
     controller_pk: Pk,
     phase: Phase,
+    /// When it became active (UTC seconds); for the IPC status.
+    active_since_s: Option<u64>,
 }
 
 pub struct Manager {
@@ -117,12 +130,14 @@ impl Manager {
         self.from_rx.recv().await
     }
 
-    pub fn on_envelope(&mut self, env: PeerEnvelope) {
+    /// Routes an envelope from the signaling server. One for a session the
+    /// local controller started is handed back for the IPC.
+    pub fn on_envelope(&mut self, env: PeerEnvelope) -> Option<(LocalId, PeerEnvelope)> {
         match self.router.route(env) {
             Route::NewIncoming(env) => self.on_request(env),
             Route::Incoming(env) => {
                 let Ok(id) = SessionId::from_bytes(&env.session_id) else {
-                    return;
+                    return None;
                 };
                 if let Some(e) = self.sessions.get(&id)
                     && e.tx.try_send(ToSession::Envelope(env)).is_err()
@@ -130,21 +145,109 @@ impl Manager {
                     tracing::debug!("session {id:?} is not keeping up; message dropped");
                 }
             }
-            // The local controller's sessions arrive with task 2.5.
-            Route::Local(..) => tracing::debug!("message for a local session dropped"),
+            Route::Local(owner, env) => return Some((owner, env)),
             Route::Drop(why) => tracing::debug!("dropped envelope: {why}"),
+        }
+        None
+    }
+
+    /// TURN credentials; those for a local session are handed back.
+    pub fn on_turn(&mut self, t: TurnCredentials) -> Option<(LocalId, TurnCredentials)> {
+        match self.router.owner(&t.session_id) {
+            Some(Owner::Incoming) => {
+                if let Ok(id) = SessionId::from_bytes(&t.session_id)
+                    && let Some(e) = self.sessions.get(&id)
+                {
+                    let _ = e.tx.try_send(ToSession::Turn(t));
+                }
+                None
+            }
+            Some(Owner::Local(owner)) => Some((owner, t)),
+            None => None,
         }
     }
 
-    pub fn on_turn(&mut self, t: TurnCredentials) {
-        if self.router.owner(&t.session_id) != Some(Owner::Incoming) {
-            return;
+    /// The local controller that started session `session_id`, if any.
+    pub fn local_owner(&self, session_id: &[u8]) -> Option<LocalId> {
+        self.router.local(session_id).map(|(owner, ..)| owner)
+    }
+
+    /// A new session for local controller `owner` to `target` (IPC
+    /// `OpenLocalSession`); returns its ID, chosen here so the controller
+    /// cannot pick one that collides with another session.
+    pub fn open_local(&mut self, owner: LocalId, target: &str) -> Result<SessionId, ErrorCode> {
+        let (mine, all) = self.router.local_counts(owner);
+        if mine >= MAX_LOCAL_PER_OWNER || all >= MAX_LOCAL {
+            return Err(ErrorCode::RateLimited);
         }
-        if let Ok(id) = SessionId::from_bytes(&t.session_id)
-            && let Some(e) = self.sessions.get(&id)
-        {
-            let _ = e.tx.try_send(ToSession::Turn(t));
+        // A collision of 128 random bits does not happen; retrying keeps
+        // the code simple anyway.
+        for _ in 0..3 {
+            let id = SessionId::random().map_err(|_| ErrorCode::Internal)?;
+            if self.router.add_local(id.as_bytes(), owner, target).is_ok() {
+                return Ok(id);
+            }
         }
+        Err(ErrorCode::Internal)
+    }
+
+    /// Ends local session `session_id` if `owner` started it.
+    pub fn close_local(&mut self, owner: LocalId, session_id: &[u8]) -> bool {
+        if self.local_owner(session_id) != Some(owner) {
+            return false;
+        }
+        self.router.remove_local(session_id);
+        true
+    }
+
+    /// A local controller went away: forget its sessions.
+    pub fn drop_local_owner(&mut self, owner: LocalId) {
+        self.router.remove_local_owner(owner);
+    }
+
+    /// Sends an envelope for a local session (IPC `peer_out`, already
+    /// checked by [`rapport_ipc::message::check_peer_out`]). The session
+    /// must belong to `owner` and go to its target. Its first message is
+    /// its one `ConnectRequest`, which must name the same target: the
+    /// signaling server closes the whole device connection on a malformed
+    /// one (IPC security review M1), so it is checked here first.
+    pub fn send_local(&mut self, owner: LocalId, env: PeerEnvelope) -> Result<(), ErrorCode> {
+        let Some((o, target, requested)) = self.router.local(&env.session_id) else {
+            return Err(ErrorCode::SessionUnknown);
+        };
+        if o != owner {
+            return Err(ErrorCode::SessionUnknown);
+        }
+        if target != env.to_device_id {
+            return Err(ErrorCode::PermissionDenied);
+        }
+        let is_request = match &env.body {
+            Some(peer_envelope::Body::ConnectRequest(raw)) => {
+                if requested {
+                    return Err(ErrorCode::UnexpectedMessage);
+                }
+                let ok = ConnectRequest::decode(raw.as_slice()).is_ok_and(|r| {
+                    r.target_device_id == target && r.controller_pk.len() == PUBLIC_KEY_LEN
+                });
+                if !ok {
+                    return Err(ErrorCode::MalformedMessage);
+                }
+                true
+            }
+            _ if !requested => return Err(ErrorCode::UnexpectedMessage),
+            _ => false,
+        };
+        let session_id = env.session_id.clone();
+        self.signal
+            .send(signal_message::Body::Peer(env))
+            .map_err(|e| match e {
+                SendError::Offline => ErrorCode::SignalOffline,
+                SendError::Full => ErrorCode::RateLimited,
+            })?;
+        if is_request {
+            self.router.set_requested(&session_id);
+        }
+        Ok(())
     }
 
     fn reject(&self, env: &PeerEnvelope, code: ErrorCode, retry_after_s: u32) {
@@ -292,6 +395,7 @@ impl Manager {
                 device,
                 controller_pk: pk,
                 phase: Phase::Establishing,
+                active_since_s: None,
             },
         );
     }
@@ -376,12 +480,14 @@ impl Manager {
             Decision::Admit => {
                 if let Some(e) = self.sessions.get_mut(&session) {
                     e.phase = Phase::Active;
+                    e.active_since_s = Some(now_s());
                 }
                 let _ = admit.send(Admission::Admit);
             }
             Decision::Replace(old) => {
                 if let Some(e) = self.sessions.get_mut(&session) {
                     e.phase = Phase::Active;
+                    e.active_since_s = Some(now_s());
                 }
                 let mut waits = Vec::new();
                 for (id, _reason) in old {
@@ -435,6 +541,24 @@ impl Manager {
 
     /// Active sessions and their controllers' device IDs (for the
     /// indicator), in a stable order.
+    /// Active sessions for the IPC status: who, since when, with input.
+    pub fn active_info(&self) -> Vec<IncomingSessionInfo> {
+        let holder = self.shared.arbiter().holder();
+        self.active()
+            .into_iter()
+            .map(|(id, device)| IncomingSessionInfo {
+                session_id: id.as_bytes().to_vec(),
+                controller_device_id: device,
+                started_at_s: self
+                    .sessions
+                    .get(&id)
+                    .and_then(|e| e.active_since_s)
+                    .unwrap_or(0),
+                has_input: holder == Some(id),
+            })
+            .collect()
+    }
+
     pub fn active(&self) -> Vec<(SessionId, String)> {
         let mut v: Vec<(SessionId, String)> = self
             .sessions
@@ -451,9 +575,10 @@ impl Manager {
     /// Its input stops at once; the session then says goodbye over DTLS.
     /// One that does not end in time is stopped, as with a take-over, so
     /// the button works even when the session task is stuck.
-    pub fn end_by_local_user(&self, session: &SessionId) {
+    /// `false` if there is no such session.
+    pub fn end_by_local_user(&self, session: &SessionId) -> bool {
         let Some(e) = self.sessions.get(session) else {
-            return;
+            return false;
         };
         tracing::info!("session {session:?}: the local user ends it");
         if self.shared.arbiter().revoke(*session)
@@ -477,6 +602,7 @@ impl Manager {
                 )
                 .await;
         });
+        true
     }
 
     /// Ends every session (the agent is stopping) and waits briefly for

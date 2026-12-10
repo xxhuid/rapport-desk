@@ -259,27 +259,43 @@ impl PipeListener {
     /// Waits for the next connection. The second value says who connected,
     /// or why that could not be found out (then drop the stream). Only
     /// errors of the listener itself are `Err`.
+    ///
+    /// One instance always stays free and listening, so at most
+    /// [`MAX_CONNECTIONS`]` - 1` clients are connected at once: the pipe
+    /// object then never disappears, and nobody can create a pipe of the
+    /// same name with their own access list between two of our instances
+    /// (`first_pipe_instance` only guards the first; IPC security review
+    /// L1). The next instance is always created before the current one
+    /// may close.
     pub async fn accept(&mut self) -> io::Result<(ServerStream, Result<PeerInfo, IpcError>)> {
         loop {
             let server = match self.next.take() {
                 Some(s) => s,
-                None => match create(&self.name, &self.descriptor, false) {
-                    Ok(s) => s,
-                    // All instances in use: wait for one to close.
-                    Err(e) if is(&e, ERROR_PIPE_BUSY) => {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                },
+                // Not reached: every path below leaves a free instance.
+                None => create(&self.name, &self.descriptor, false)?,
             };
-            if let Err(e) = server.connect().await {
+            let connected = server.connect().await;
+            match create(&self.name, &self.descriptor, false) {
+                Ok(next) => self.next = Some(next),
+                // `server` is the last instance there may be: turn this
+                // client away and listen on it again, so one stays free.
+                // (Dropping it would not free it while the client still
+                // holds its end.)
+                Err(e) if is(&e, ERROR_PIPE_BUSY) => {
+                    if connected.is_ok() {
+                        tracing::warn!("local IPC: too many connections; one refused");
+                    }
+                    server.disconnect()?;
+                    self.next = Some(server);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            if let Err(e) = connected {
                 // The client went away before we saw it.
                 tracing::debug!("pipe connect failed: {e}");
                 continue;
             }
-            // Have the next instance ready before looking at this client.
-            self.next = create(&self.name, &self.descriptor, false).ok();
             let peer = client_pid(&server)
                 .and_then(process_info)
                 .map_err(|e| IpcError::PeerRejected(format!("cannot identify the client: {e}")));
@@ -419,22 +435,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn several_clients_are_served() {
+    async fn one_instance_stays_free_so_the_name_is_never_released() {
+        use tokio::io::AsyncReadExt;
         let name = unique_name();
         let mut listener = PipeListener::bind(&name).unwrap();
-        let server = tokio::spawn(async move {
-            let mut kept = Vec::new();
-            for _ in 0..3 {
+        let (kept_tx, mut kept_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
                 let (s, peer) = listener.accept().await.unwrap();
                 assert!(peer.is_ok());
-                kept.push(s);
+                if kept_tx.send(s).is_err() {
+                    break;
+                }
             }
-            kept.len()
         });
         let mut clients = Vec::new();
-        for _ in 0..3 {
-            clients.push(connect(&name).await.unwrap());
+        for _ in 0..MAX_CONNECTIONS - 1 {
+            clients.push(connect(&name).await.unwrap().0);
         }
-        assert_eq!(server.await.unwrap(), 3);
+        let mut kept = Vec::new();
+        for _ in 0..MAX_CONNECTIONS - 1 {
+            kept.push(kept_rx.recv().await.unwrap());
+        }
+        // One too many: connected to the free instance, then turned away.
+        let (mut extra, _) = connect(&name).await.unwrap();
+        let mut b = [0u8; 1];
+        assert!(matches!(extra.read(&mut b).await, Ok(0) | Err(_)));
+        // With every client gone, the pipe object still exists: nobody can
+        // create a first instance of that name.
+        drop(kept);
+        drop(clients);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(matches!(
+            PipeListener::bind(&name),
+            Err(IpcError::NameTaken)
+        ));
+        // And new clients are served again.
+        let _c = connect(&name).await.unwrap();
+        assert!(kept_rx.recv().await.is_some());
     }
 }

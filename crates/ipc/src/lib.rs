@@ -31,5 +31,6 @@ pub const IPC_VERSION: u32 = 1;
 /// `IpcMessage` field header around a forwarded envelope (design §4.1).
 pub const MAX_FRAME_BYTES: usize = rapport_protocol::MAX_MESSAGE_BYTES + 256;
 
-/// Connections the agent accepts at once (design §6.2).
+/// Pipe instances (design §6.2). One always stays free and listening, so
+/// `MAX_CONNECTIONS - 1` clients can be connected at once.
 pub const MAX_CONNECTIONS: usize = 8;

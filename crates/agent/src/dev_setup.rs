@@ -14,7 +14,15 @@
 //! rapport-agent dev-setup totp on   [--data-dir DIR]
 //! rapport-agent dev-setup totp off  [--data-dir DIR]
 //! rapport-agent dev-setup show      [--data-dir DIR]
+//! rapport-agent dev-setup ipc-status [--data-dir DIR] [--pipe NAME] [--no-check]
+//! rapport-agent dev-setup ipc-squat  [--data-dir DIR] [--pipe NAME]
 //! ```
+//!
+//! `ipc-status` connects to the running agent's local IPC like the
+//! controller will (task 2.5) and prints what it gets; `--no-check` skips
+//! checking which program serves the pipe, so the agent's own refusal can
+//! be seen. `ipc-squat` holds the pipe name until Ctrl+C, to test how the
+//! agent and the client react to an impostor (IPC design §7.4).
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -41,35 +49,54 @@ enum Command {
     TotpOn,
     TotpOff,
     Show,
+    IpcStatus { pipe: Option<String>, check: bool },
+    IpcSquat { pipe: Option<String> },
 }
 
 fn parse(args: &[String]) -> Res<(Command, Option<PathBuf>)> {
     let mut words = Vec::new();
     let mut data_dir = None;
+    let mut pipe = None;
+    let mut check = true;
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        if a == "--data-dir" {
-            data_dir = Some(it.next().ok_or("--data-dir needs a value")?.into());
-        } else {
-            words.push(a.as_str());
+        match a.as_str() {
+            "--data-dir" => data_dir = Some(it.next().ok_or("--data-dir needs a value")?.into()),
+            "--pipe" => pipe = Some(it.next().ok_or("--pipe needs a value")?.clone()),
+            "--no-check" => check = false,
+            _ => words.push(a.as_str()),
         }
     }
+    let ipc_flags = pipe.is_some() || !check;
     let cmd = match words.as_slice() {
         ["password"] => Command::Password,
         ["totp", "on"] => Command::TotpOn,
         ["totp", "off"] => Command::TotpOff,
         ["show"] => Command::Show,
+        ["ipc-status"] => Command::IpcStatus { pipe, check },
+        ["ipc-squat"] => Command::IpcSquat { pipe },
         _ => {
-            return Err(
-                "usage: dev-setup password | totp on | totp off | show [--data-dir DIR]".into(),
-            );
+            return Err("usage: dev-setup password | totp on | totp off | show \
+                 | ipc-status [--pipe NAME] [--no-check] | ipc-squat [--pipe NAME] \
+                 [--data-dir DIR]"
+                .into());
         }
     };
+    if !matches!(cmd, Command::IpcStatus { .. } | Command::IpcSquat { .. }) && ipc_flags {
+        return Err("--pipe and --no-check are for ipc-status and ipc-squat".into());
+    }
     Ok((cmd, data_dir))
 }
 
 pub fn run(args: &[String]) -> Res<()> {
     let (cmd, data_dir) = parse(args)?;
+    match cmd {
+        Command::IpcStatus { pipe, check } => {
+            return ipc_status(pipe_name(pipe, data_dir.as_deref())?, check);
+        }
+        Command::IpcSquat { pipe } => return ipc_squat(pipe_name(pipe, data_dir.as_deref())?),
+        _ => {}
+    }
     let paths = crate::run::open_data_dir(data_dir)?;
     let store: Arc<dyn SecretStore> = Arc::new(FileStore::for_current_user(paths.secrets_dir())?);
     auth_store::use_lock_file(paths.totp_lock_file());
@@ -109,6 +136,7 @@ pub fn run(args: &[String]) -> Res<()> {
             auth_store::disable_totp(&*store)?;
             println!("TOTP turned off.");
         }
+        Command::IpcStatus { .. } | Command::IpcSquat { .. } => {}
         Command::Show => {
             let state = AgentState::load(&paths.state_file(), &agent_pk.to_bytes())?;
             println!(
@@ -130,6 +158,86 @@ pub fn run(args: &[String]) -> Res<()> {
         }
     }
     Ok(())
+}
+
+/// `--pipe`, or the pipe the agent for this user (and data directory)
+/// listens on. The data directory is not opened: the agent has it.
+fn pipe_name(pipe: Option<String>, data_dir: Option<&std::path::Path>) -> Res<String> {
+    match pipe {
+        Some(p) => Ok(p),
+        None => Ok(rapport_ipc::name::pipe_name(
+            &rapport_ipc::pipe::current_user_sid()?,
+            data_dir,
+        )),
+    }
+}
+
+fn runtime() -> Res<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?)
+}
+
+fn ipc_status(name: String, check: bool) -> Res<()> {
+    use rapport_ipc::{ExpectedPeer, PeerCheck, PeerInfo};
+    use rapport_protocol::v1::{GetStatus, ipc_message::Body};
+
+    struct Anyone;
+    impl PeerCheck for Anyone {
+        fn check(&self, _: &PeerInfo) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    println!("pipe:          {name}");
+    runtime()?.block_on(async {
+        let agent_check: Box<dyn PeerCheck> = if check {
+            Box::new(ExpectedPeer::sibling(
+                &rapport_ipc::peer::agent_exe_name(),
+                vec![rapport_ipc::pipe::current_user_sid()?],
+            )?)
+        } else {
+            println!("(not checking which program serves the pipe)");
+            Box::new(Anyone)
+        };
+        let (client, _events) =
+            rapport_ipc::client::connect(&name, &*agent_check, crate::run::version_info()).await?;
+        let tier = client.welcome().tier().as_str_name();
+        println!("tier:          {tier}");
+        match client.request(Body::GetStatus(GetStatus {})).await? {
+            Body::Status(s) => {
+                println!("signaling:     {}", s.signal().as_str_name());
+                println!("device ID:     {}", s.device_id);
+                if s.offline_reason != 0 {
+                    println!("offline:       {}", s.offline_reason().as_str_name());
+                }
+                println!("sessions:      {}", s.sessions.len());
+                for x in &s.sessions {
+                    println!(
+                        "  from {} since {} input {}",
+                        x.controller_device_id, x.started_at_s, x.has_input
+                    );
+                }
+            }
+            other => println!("unexpected reply {other:?}"),
+        }
+        Ok(())
+    })
+}
+
+fn ipc_squat(name: String) -> Res<()> {
+    runtime()?.block_on(async {
+        let mut listener = rapport_ipc::pipe::PipeListener::bind(&name)?;
+        println!("holding {name}; start the agent now. Ctrl+C to stop.");
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => return Ok(()),
+                r = listener.accept() => {
+                    let (_stream, peer) = r?;
+                    println!("a client connected: {peer:?}; closing it");
+                }
+            }
+        }
+    })
 }
 
 /// Reads one line from the console without echoing it.
@@ -218,5 +326,27 @@ mod tests {
         assert!(parse(&args("totp")).is_err());
         assert!(parse(&args("password extra")).is_err());
         assert!(parse(&args("show --data-dir")).is_err());
+        assert_eq!(
+            parse(&args("ipc-status")).unwrap().0,
+            Command::IpcStatus {
+                pipe: None,
+                check: true
+            }
+        );
+        assert_eq!(
+            parse(&args("ipc-status --pipe p --no-check")).unwrap().0,
+            Command::IpcStatus {
+                pipe: Some("p".into()),
+                check: false
+            }
+        );
+        assert_eq!(
+            parse(&args("ipc-squat --pipe p")).unwrap().0,
+            Command::IpcSquat {
+                pipe: Some("p".into())
+            }
+        );
+        assert!(parse(&args("show --pipe p")).is_err());
+        assert!(parse(&args("ipc-status --pipe")).is_err());
     }
 }

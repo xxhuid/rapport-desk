@@ -26,6 +26,7 @@ getrandom = "0.4.3"
 prost = "0.14.6"
 rapport-crypto = { version = "0.2.0", path = "../crypto" }
 rapport-i18n = { version = "0.2.0", path = "../i18n" }
+rapport-ipc = { version = "0.2.0", path = "../ipc" }
 rapport-keystore = { version = "0.2.0", path = "../keystore" }
 rapport-protocol = { version = "0.2.0", path = "../protocol" }
 rapport-session = { version = "0.2.0", path = "../session" }
@@ -75,3 +76,5 @@ hmac = "0.13.0"
 sha1 = "0.11.0"
 rapport-signal-server = { version = "0.2.0", path = "../signal-server" }
 tempfile = "3"
+# Paused clock for the IPC timeout tests.
+tokio = { version = "1.54.1", features = ["test-util"] }

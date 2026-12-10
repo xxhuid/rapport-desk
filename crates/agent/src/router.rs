@@ -46,6 +46,8 @@ pub enum Owner {
 struct LocalRoute {
     owner: LocalId,
     target_device_id: String,
+    /// Its `ConnectRequest` went out (only one, and first).
+    requested: bool,
 }
 
 #[derive(Debug, Default)]
@@ -135,8 +137,6 @@ impl Router {
 
     /// Registers a session the local controller starts, before its
     /// `ConnectRequest` goes out.
-    // Local sessions arrive with the IPC (task 2.5).
-    #[allow(dead_code)]
     pub fn add_local(
         &mut self,
         session_id: &[u8],
@@ -152,12 +152,12 @@ impl Router {
             LocalRoute {
                 owner,
                 target_device_id: target_device_id.to_owned(),
+                requested: false,
             },
         );
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn remove_local(&mut self, session_id: &[u8]) {
         if let Some(id) = sid(session_id) {
             self.local.remove(&id);
@@ -165,9 +165,27 @@ impl Router {
     }
 
     /// Forgets every session of a local controller that went away.
-    #[allow(dead_code)]
     pub fn remove_local_owner(&mut self, owner: LocalId) {
         self.local.retain(|_, r| r.owner != owner);
+    }
+
+    /// The owner and target of a local session, and whether its
+    /// `ConnectRequest` went out.
+    pub fn local(&self, session_id: &[u8]) -> Option<(LocalId, &str, bool)> {
+        let r = self.local.get(&sid(session_id)?)?;
+        Some((r.owner, r.target_device_id.as_str(), r.requested))
+    }
+
+    pub fn set_requested(&mut self, session_id: &[u8]) {
+        if let Some(r) = sid(session_id).and_then(|id| self.local.get_mut(&id)) {
+            r.requested = true;
+        }
+    }
+
+    /// Local sessions of `owner`, and of all local controllers.
+    pub fn local_counts(&self, owner: LocalId) -> (usize, usize) {
+        let mine = self.local.values().filter(|r| r.owner == owner).count();
+        (mine, self.local.len())
     }
 }
 
