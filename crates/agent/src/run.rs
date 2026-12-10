@@ -63,7 +63,7 @@ pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
     // The Run entry starts the program without `--data-dir`: only the
     // default installation manages it.
     let manages_autostart = opt.data_dir.is_none() && !cfg!(debug_assertions);
-    let paths = open_data_dir(opt.data_dir)?;
+    let (paths, moved_from) = prepare_data_dir(opt.data_dir)?;
     if let Err(e) = logs.set_dir(&paths.logs_dir()) {
         tracing::warn!(
             "cannot write log files to {}: {e}",
@@ -82,6 +82,7 @@ pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
             ""
         }
     );
+    log_move(&paths, moved_from.as_ref());
     let cfg = AgentConfig::load_or_create(&paths.config_file())?;
     if manages_autostart {
         // Every start: a moved program gets its path corrected.
@@ -203,27 +204,43 @@ fn platform_host() -> Option<Arc<Host>> {
 
 /// The data directory: `--data-dir` as given, or the default for this
 /// build (created, checked, and filled from the old location once).
+#[cfg(feature = "dev-setup")]
 pub fn open_data_dir(arg: Option<PathBuf>) -> Res<AgentPaths> {
+    let (paths, moved_from) = prepare_data_dir(arg)?;
+    log_move(&paths, moved_from.as_ref());
+    Ok(paths)
+}
+
+/// As [`open_data_dir`], but the move is only reported back: the caller
+/// logs it once the log files are open (it happens before they are).
+fn prepare_data_dir(arg: Option<PathBuf>) -> Res<(AgentPaths, Option<AgentPaths>)> {
     if let Some(d) = arg {
         let paths = AgentPaths::new(d);
         crate::paths::prepare(&paths, None)?;
-        return Ok(paths);
+        return Ok((paths, None));
     }
     let d = crate::paths::defaults()?;
     crate::paths::prepare(&d.data, d.restrict.as_deref())?;
-    if let Some(legacy) = &d.legacy {
+    let mut moved_from = None;
+    if let Some(legacy) = d.legacy {
         let open = |dir: &std::path::Path| -> Result<Box<dyn SecretStore>, rapport_keystore::KeystoreError> {
             Ok(Box::new(FileStore::for_current_user(dir)?))
         };
-        if crate::migrate::migrate(legacy, &d.data, &open)? == crate::migrate::Outcome::Moved {
-            tracing::info!(
-                "moved the agent data from {} to {}",
-                legacy.dir().display(),
-                d.data.dir().display()
-            );
+        if crate::migrate::migrate(&legacy, &d.data, &open)? == crate::migrate::Outcome::Moved {
+            moved_from = Some(legacy);
         }
     }
-    Ok(d.data)
+    Ok((d.data, moved_from))
+}
+
+fn log_move(paths: &AgentPaths, moved_from: Option<&AgentPaths>) {
+    if let Some(legacy) = moved_from {
+        tracing::info!(
+            "moved the agent data from {} to {}",
+            legacy.dir().display(),
+            paths.dir().display()
+        );
+    }
 }
 
 pub fn version_info() -> VersionInfo {
