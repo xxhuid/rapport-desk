@@ -26,17 +26,18 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 rapport-controller = { path = "../../../crates/controller" }
 rapport-crypto = { path = "../../../crates/crypto" }
-rapport-decoder = { path = "../../../crates/decoder" }
-rapport-input = { path = "../../../crates/input" }
 rapport-ipc = { path = "../../../crates/ipc" }
 rapport-keystore = { path = "../../../crates/keystore" }
 rapport-protocol = { path = "../../../crates/protocol" }
-rapport-session = { path = "../../../crates/session" }
-rapport-transport = { path = "../../../crates/transport" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 zeroize = "1.9.2"
 
 [target."cfg(windows)".dependencies]
+# The session itself (video, input, WebRTC) runs on Windows only so far.
+rapport-decoder = { path = "../../../crates/decoder" }
+rapport-input = { path = "../../../crates/input" }
+rapport-session = { path = "../../../crates/session" }
+rapport-transport = { path = "../../../crates/transport" }
 windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_UI_Shell"] }
 windows-sys = { version = "0.101", features = ["Win32_Media", "Win32_System_Threading"] }
 

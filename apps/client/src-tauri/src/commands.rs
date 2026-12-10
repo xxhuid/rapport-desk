@@ -15,9 +15,14 @@ use std::sync::Mutex;
 /// of [`ConnectError::reason`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
+    // Ends of a running session (Windows only so far).
+    #[cfg_attr(not(windows), allow(dead_code))]
     Hangup,
+    #[cfg_attr(not(windows), allow(dead_code))]
     SessionLost,
+    #[cfg_attr(not(windows), allow(dead_code))]
     ConnectionLost,
+    #[cfg_attr(not(windows), allow(dead_code))]
     Security,
     // The stage 1 LAN pairing (`dev-lan` builds).
     #[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
@@ -32,6 +37,7 @@ pub enum Reason {
     AlreadyConnected,
     BadDeviceId,
     BadCodeFormat,
+    #[cfg_attr(not(windows), allow(dead_code))]
     TakenOver,
     Cancelled,
     IdentityExpired,
@@ -329,7 +335,7 @@ pub async fn disconnect(state: tauri::State<'_, Client>, session: String) -> Res
         a.hang_up().await;
     }
     #[cfg(not(windows))]
-    drop(active);
+    let _ = active;
     Ok(())
 }
 
@@ -395,6 +401,7 @@ pub fn set_quality(
 }
 
 /// A session ID as the UI sees it: 32 lowercase hex digits, opaque there.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn session_hex(id: &SessionId) -> String {
     to_hex(id.as_bytes())
 }
