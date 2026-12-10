@@ -162,9 +162,9 @@ message WatchStatus { bool on = 1; }
 
 enum SignalState {
   SIGNAL_STATE_UNSPECIFIED = 0;
-  SIGNAL_CONNECTING = 1;
-  SIGNAL_ONLINE = 2;
-  SIGNAL_OFFLINE = 3;
+  SIGNAL_STATE_CONNECTING = 1;   // 带 STATE 前缀：proto 的枚举值在包内共享命名空间，
+  SIGNAL_STATE_ONLINE = 2;       // 不加会和 ErrorCode.SIGNAL_OFFLINE 冲突（实现时发现）
+  SIGNAL_STATE_OFFLINE = 3;
 }
 
 message AgentStatus {

@@ -61,6 +61,7 @@ enum ErrorCode {
   ENDED_BY_PEER = 62;
   ENDED_BY_LOCAL_USER = 63;
   TAKEN_OVER = 64;                // 会话空闲，已被其他控制端接替（协议 6.9）
+  SIGNAL_OFFLINE = 70;            // 本机与信令的连接断开，消息没有发出（只用于本机 IPC）
 }
 
 message Error {
