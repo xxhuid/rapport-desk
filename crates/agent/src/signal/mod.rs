@@ -5,8 +5,10 @@ mod client;
 pub mod url;
 
 // Status types are consumed by the tray (task 2.4 step 5) and the tests.
+#[cfg(test)]
+pub use client::NoInvite;
 #[allow(unused_imports)]
 pub use client::{
-    ClientConfig, DeviceIdStore, OfflineReason, SendError, SignalEvent, SignalHandle, Status,
-    Timing, spawn,
+    ClientConfig, DeviceIdStore, InviteSource, OfflineReason, SendError, SignalEvent, SignalHandle,
+    Status, Timing, spawn,
 };

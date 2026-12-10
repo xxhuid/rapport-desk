@@ -26,8 +26,8 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use crate::run::version_info;
 use crate::signal::url;
 use crate::signal::{
-    ClientConfig, DeviceIdStore, OfflineReason, SendError, SignalEvent, SignalHandle, Status,
-    Timing, spawn,
+    ClientConfig, DeviceIdStore, InviteSource, NoInvite, OfflineReason, SendError, SignalEvent,
+    SignalHandle, Status, Timing, spawn,
 };
 
 pub(crate) const WAIT: Duration = Duration::from_secs(10);
@@ -55,7 +55,9 @@ pub(crate) fn client_config(urls: &[String]) -> ClientConfig {
             handshake: Duration::from_secs(2),
             stable_after: Duration::from_secs(60),
             upgrade_retry: Duration::from_secs(3600),
+            invite_poll: Duration::from_millis(50),
         },
+        invite: Arc::new(NoInvite),
     }
 }
 
@@ -65,6 +67,7 @@ pub(crate) async fn real_server() -> String {
         database = ":memory:"
         server_id = "test"
         min_client_version = "0.2.0"
+        registration = "open"
         [turn]
         secret_files = ["unused"]
         [[turn.servers]]
@@ -492,4 +495,159 @@ async fn routes_messages_and_session_errors() {
     // Outgoing messages go out while online.
     h.send(Body::Peer(PeerEnvelope::default())).unwrap();
     assert!(matches!(take(&mut ws).await, Some(Body::Peer(_))));
+}
+
+/// An invite source the test can change while the client runs.
+#[derive(Debug, Default)]
+struct TestInvite {
+    code: Mutex<Option<rapport_protocol::invite::InviteCode>>,
+    used: Mutex<u32>,
+    rejected: Mutex<Vec<String>>,
+}
+
+impl TestInvite {
+    fn set(&self, code: &str) {
+        *self.code.lock().unwrap() = rapport_protocol::invite::InviteCode::parse(code);
+    }
+}
+
+impl InviteSource for TestInvite {
+    fn invite_code(&self) -> Option<rapport_protocol::invite::InviteCode> {
+        self.code.lock().unwrap().clone()
+    }
+    fn used(&self, _: &rapport_protocol::invite::InviteCode) {
+        *self.used.lock().unwrap() += 1;
+        *self.code.lock().unwrap() = None;
+    }
+    fn rejected(&self, code: &rapport_protocol::invite::InviteCode) {
+        self.rejected.lock().unwrap().push(code.as_str().to_owned());
+    }
+}
+
+fn spawn_invite_client(
+    url: &str,
+    ids: Arc<MemIds>,
+    invite: Arc<TestInvite>,
+) -> (SignalHandle, mpsc::Receiver<SignalEvent>) {
+    let key = Arc::new(IdentityKey::generate().unwrap());
+    let (tx, rx) = mpsc::channel(16);
+    let mut cfg = client_config(&[url.to_owned()]);
+    cfg.invite = invite;
+    let (h, _task) = spawn(cfg, key, ids, tx);
+    (h, rx)
+}
+
+fn refuse(code: ErrorCode) -> Body {
+    Body::Error(ErrorMsg {
+        code: code.into(),
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn registration_sends_the_invite_code_and_uses_it_up() {
+    let (url, mut conns) = fake_server().await;
+    let invite = Arc::new(TestInvite::default());
+    invite.set("abcd-efgh-2345-6789");
+    let (h, _rx) = spawn_invite_client(&url, Arc::new(MemIds::default()), invite.clone());
+    let mut ws = accept(&mut conns).await;
+    let Body::Register(r) = greet(&mut ws, now_s()).await else {
+        panic!("expected Register");
+    };
+    assert_eq!(r.invite_code, "ABCDEFGH23456789");
+    put(
+        &mut ws,
+        Body::Registered(Registered {
+            device_id: "12345678903".into(),
+        }),
+    )
+    .await;
+    online(&h).await;
+    assert_eq!(*invite.used.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn login_does_not_send_or_use_the_invite_code() {
+    let (url, mut conns) = fake_server().await;
+    let invite = Arc::new(TestInvite::default());
+    invite.set("abcd-efgh-2345-6789");
+    let (h, _rx) = spawn_invite_client(&url, known_ids(), invite.clone());
+    let mut ws = accept(&mut conns).await;
+    log_in(&mut ws, 30).await;
+    online(&h).await;
+    assert_eq!(*invite.used.lock().unwrap(), 0);
+    assert!(invite.invite_code().is_some());
+}
+
+#[tokio::test]
+async fn invite_required_waits_for_a_code_then_registers() {
+    let (url, mut conns) = fake_server().await;
+    let invite = Arc::new(TestInvite::default());
+    let (h, _rx) = spawn_invite_client(&url, Arc::new(MemIds::default()), invite.clone());
+    let mut ws = accept(&mut conns).await;
+    let Body::Register(r) = greet(&mut ws, now_s()).await else {
+        panic!("expected Register");
+    };
+    assert!(r.invite_code.is_empty());
+    put(&mut ws, refuse(ErrorCode::InviteRequired)).await;
+    wait_status(&h, |s| *s == Status::Offline(OfflineReason::InviteRequired)).await;
+    // No automatic retry without a code (the next one is an hour away).
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), conns.recv())
+            .await
+            .is_err(),
+        "no reconnect without an invite code"
+    );
+    // A code appears (agent.toml edited): registers soon.
+    invite.set("2345-6789-ABCD-EFGH");
+    let mut ws = accept(&mut conns).await;
+    let Body::Register(r) = greet(&mut ws, now_s()).await else {
+        panic!("expected Register");
+    };
+    assert_eq!(r.invite_code, "23456789ABCDEFGH");
+    put(&mut ws, refuse(ErrorCode::InviteInvalid)).await;
+    wait_status(&h, |s| *s == Status::Offline(OfflineReason::InviteInvalid)).await;
+    assert_eq!(
+        *invite.rejected.lock().unwrap(),
+        vec!["23456789ABCDEFGH".to_owned()]
+    );
+    // The same refused code is not sent again straight away.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), conns.recv())
+            .await
+            .is_err(),
+        "no retry with the refused code"
+    );
+    invite.set("3456-789A-BCDE-FGHJ");
+    let mut ws = accept(&mut conns).await;
+    assert!(matches!(greet(&mut ws, now_s()).await, Body::Register(_)));
+    put(
+        &mut ws,
+        Body::Registered(Registered {
+            device_id: "12345678903".into(),
+        }),
+    )
+    .await;
+    online(&h).await;
+    assert_eq!(*invite.used.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn unknown_device_without_a_code_stops_at_invite_required() {
+    let (url, mut conns) = fake_server().await;
+    let invite = Arc::new(TestInvite::default());
+    let (h, _rx) = spawn_invite_client(&url, known_ids(), invite);
+    let mut ws = accept(&mut conns).await;
+    assert!(matches!(greet(&mut ws, now_s()).await, Body::Login(_)));
+    put(&mut ws, refuse(ErrorCode::DeviceUnknown)).await;
+    let mut ws = accept(&mut conns).await;
+    assert!(matches!(greet(&mut ws, now_s()).await, Body::Register(_)));
+    put(&mut ws, refuse(ErrorCode::InviteRequired)).await;
+    wait_status(&h, |s| *s == Status::Offline(OfflineReason::InviteRequired)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), conns.recv())
+            .await
+            .is_err(),
+        "the re-registration path does not retry either"
+    );
 }

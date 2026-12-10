@@ -1,10 +1,13 @@
 //! `agent.toml`: user-editable settings, no secrets
 //! (`docs/stage2-agent-design.md` §4.1, §5.1).
 
+use std::fmt;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use rapport_protocol::invite::InviteCode;
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::signal::url::{self, Endpoint};
 
@@ -17,6 +20,11 @@ signal_urls = []
 
 # Start the agent when this user signs in.
 autostart = true
+
+# Invite code for this computer's first registration, from the signaling
+# server's administrator (only needed once). Removed from this file
+# automatically after it has been used.
+# invite_code = "XXXX-XXXX-XXXX-XXXX"
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +34,26 @@ pub struct AgentConfig {
     pub signal_urls: Vec<String>,
     #[serde(default = "default_true")]
     pub autostart: bool,
+    /// ADR 0004; read when registering ([`Self::read_invite_code`]).
+    #[serde(default, skip_serializing)]
+    pub invite_code: Option<InviteField>,
+}
+
+/// `invite_code` as written in the file: a secret, never printed. Kept as
+/// text so a mistyped code does not stop the agent from starting.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InviteField(Zeroizing<String>);
+
+impl<'de> Deserialize<'de> for InviteField {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Self(Zeroizing::new(String::deserialize(d)?)))
+    }
+}
+
+impl fmt::Debug for InviteField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
 }
 
 fn default_true() -> bool {
@@ -69,14 +97,39 @@ impl AgentConfig {
                 });
             }
         };
-        Self::parse(&text).map_err(|message| ConfigError::Invalid {
-            path: shown,
-            message,
-        })
+        let text = Zeroizing::new(text);
+        match Self::parse_lenient(&text) {
+            Ok((cfg, None)) => Ok(cfg),
+            Ok((cfg, Some(message))) => {
+                tracing::warn!("{shown}: ignoring the invite_code line: {message}");
+                Ok(cfg)
+            }
+            Err(message) => Err(ConfigError::Invalid {
+                path: shown,
+                message,
+            }),
+        }
     }
 
+    /// As [`Self::parse`], but a broken `invite_code` line (say, the code
+    /// without quotes) does not make the whole file unusable: an already
+    /// registered agent must not stay offline, and the tray must still
+    /// work. The file is then read without that line, and the error comes
+    /// back as a warning. Registering reports it too (`read_invite_code`).
+    fn parse_lenient(text: &str) -> Result<(Self, Option<String>), String> {
+        match Self::parse(text) {
+            Ok(cfg) => Ok((cfg, None)),
+            Err(message) => match Self::parse(&without_invite_code(text, None)) {
+                Ok(cfg) => Ok((cfg, Some(message))),
+                Err(_) => Err(message),
+            },
+        }
+    }
+
+    /// Parses `agent.toml`. Errors give the position and the reason only,
+    /// never the offending text: it may be an invite code (ADR 0004).
     pub fn parse(text: &str) -> Result<Self, String> {
-        let cfg: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        let cfg: Self = toml::from_str(text).map_err(|e| describe(text, &e))?;
         cfg.endpoints()?;
         Ok(cfg)
     }
@@ -87,28 +140,152 @@ impl AgentConfig {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_autostart(path: &Path, on: bool) -> Result<(), ConfigError> {
         let shown = path.display().to_string();
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: shown.clone(),
-            source,
-        })?;
-        let new = with_autostart(&text, on);
-        Self::parse(&new).map_err(|message| ConfigError::Invalid {
+        let text =
+            Zeroizing::new(
+                std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+                    path: shown.clone(),
+                    source,
+                })?,
+            );
+        let new = Zeroizing::new(with_autostart(&text, on));
+        Self::parse_lenient(&new).map_err(|message| ConfigError::Invalid {
             path: shown.clone(),
             message,
         })?;
-        std::fs::write(path, new).map_err(|source| ConfigError::Io {
-            path: shown,
-            source,
-        })
+        write(path, &shown, new.as_bytes())
+    }
+
+    /// The invite code in the file at `path`: `Ok(None)` if there is none
+    /// (or it is empty), `Err` if the file cannot be read or the code is
+    /// malformed.
+    pub fn read_invite_code(path: &Path) -> Result<Option<InviteCode>, String> {
+        let text = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| e.to_string())?);
+        let cfg = Self::parse(&text)?;
+        match cfg.invite_code {
+            None => Ok(None),
+            Some(InviteField(raw)) if raw.trim().is_empty() => Ok(None),
+            Some(InviteField(raw)) => InviteCode::parse(&raw)
+                .map(Some)
+                .ok_or_else(|| "invite_code is not a valid invite code".to_owned()),
+        }
+    }
+
+    /// Removes the `invite_code` line holding `used` once that code has
+    /// been used; a different code written meanwhile, comments and other
+    /// settings stay.
+    pub fn clear_invite_code(path: &Path, used: &InviteCode) -> Result<(), ConfigError> {
+        let shown = path.display().to_string();
+        let text =
+            Zeroizing::new(
+                std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+                    path: shown.clone(),
+                    source,
+                })?,
+            );
+        let new = without_invite_code(&text, Some(used));
+        if new.as_str() == text.as_str() {
+            return Ok(());
+        }
+        Self::parse_lenient(&new).map_err(|message| ConfigError::Invalid {
+            path: shown.clone(),
+            message,
+        })?;
+        write(path, &shown, new.as_bytes())
     }
 
     /// The signaling addresses, validated.
     pub fn endpoints(&self) -> Result<Vec<Endpoint>, String> {
         self.signal_urls
             .iter()
-            .map(|u| url::parse(u).map_err(|e| format!("signal_urls: {u}: {e}")))
+            .enumerate()
+            // By position, not text: a pasted invite code must not reach the
+            // log through here either.
+            .map(|(i, u)| url::parse(u).map_err(|e| format!("signal_urls entry {}: {e}", i + 1)))
             .collect()
     }
+}
+
+/// "line N, column M: reason", without the source text.
+fn describe(text: &str, e: &toml::de::Error) -> String {
+    match e.span() {
+        Some(span) => {
+            let before = text.get(..span.start).unwrap_or(text);
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            format!("line {line}, column {column}: {}", redact(e.message()))
+        }
+        None => redact(e.message()),
+    }
+}
+
+/// `message` with everything between quotes or backticks replaced by `…`:
+/// TOML errors quote values ("invalid type: string \"…\"") and unknown
+/// keys, and an invite code pasted in the wrong place could be either.
+fn redact(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut open: Option<char> = None;
+    for c in message.chars() {
+        match open {
+            Some(q) if c == q => {
+                out.push('…');
+                out.push(c);
+                open = None;
+            }
+            Some(_) => {}
+            None => {
+                out.push(c);
+                if c == '"' || c == '`' {
+                    open = Some(c);
+                }
+            }
+        }
+    }
+    if open.is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// Replaces the file in one step (temporary file, then rename), so a crash
+/// cannot leave it cut short.
+fn write(path: &Path, shown: &str, data: &[u8]) -> Result<(), ConfigError> {
+    rapport_keystore::write_atomic(path, data).map_err(|e| ConfigError::Io {
+        path: shown.to_owned(),
+        source: match e {
+            rapport_keystore::KeystoreError::Io(io) => io,
+            other => std::io::Error::other(other.to_string()),
+        },
+    })
+}
+
+/// `text` without its `invite_code` lines: all of them, or with `only`
+/// just those holding that code.
+fn without_invite_code(text: &str, only: Option<&InviteCode>) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(text.len()));
+    for l in text.lines() {
+        let value = l
+            .trim_start()
+            .strip_prefix("invite_code")
+            .and_then(|rest| rest.trim_start().strip_prefix('='));
+        let is_invite = match (value, only) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(v), Some(code)) => quoted(v).and_then(InviteCode::parse).as_ref() == Some(code),
+        };
+        if !is_invite {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The contents of the first quoted string in `v` (`"..."` or `'...'`).
+fn quoted(v: &str) -> Option<&str> {
+    let v = v.trim_start();
+    let q = v.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let rest = &v[1..];
+    rest.find(q).map(|end| &rest[..end])
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -161,6 +338,121 @@ mod tests {
         std::fs::write(&path, "signal_urls = [\"wss://s.example/v1/ws\"]\n").unwrap();
         let cfg = AgentConfig::load_or_create(&path).unwrap();
         assert_eq!(cfg.signal_urls.len(), 1);
+    }
+
+    #[test]
+    fn invite_code_is_read_and_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        AgentConfig::load_or_create(&path).unwrap();
+        // The template only mentions it in a comment.
+        assert_eq!(AgentConfig::read_invite_code(&path).unwrap(), None);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!("{text}invite_code = \"abcd-efgh-2345-6789\"\n"),
+        )
+        .unwrap();
+        let code = AgentConfig::read_invite_code(&path).unwrap().unwrap();
+        assert_eq!(code.as_str(), "ABCDEFGH23456789");
+        let cfg = AgentConfig::load_or_create(&path).unwrap();
+        assert!(!format!("{cfg:?}").contains("abcd"));
+
+        AgentConfig::clear_invite_code(&path, &code).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(!after.contains("abcd"));
+        assert!(after.contains("# invite_code = \"XXXX"));
+        assert!(after.contains("autostart = true"));
+        assert_eq!(AgentConfig::read_invite_code(&path).unwrap(), None);
+        // Nothing to clear: the file is left alone.
+        AgentConfig::clear_invite_code(&path, &code).unwrap();
+        // A different code written meanwhile is kept.
+        std::fs::write(&path, "invite_code = 'ZZZZ-YYYY-XXXX-WWWW' # new\n").unwrap();
+        AgentConfig::clear_invite_code(&path, &code).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("ZZZZ"));
+        let other = InviteCode::parse("ZZZZYYYYXXXXWWWW").unwrap();
+        AgentConfig::clear_invite_code(&path, &other).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("ZZZZ"));
+        assert!(!dir.path().join("agent.toml.tmp").exists());
+    }
+
+    #[test]
+    fn a_broken_invite_line_is_not_logged_and_does_not_stop_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        // The most natural mistake: no quotes.
+        std::fs::write(
+            &path,
+            "autostart = false\ninvite_code = ABCD-EFGH-2345-6789\n",
+        )
+        .unwrap();
+        let err = AgentConfig::read_invite_code(&path).unwrap_err();
+        assert!(!err.contains("ABCD"), "{err}");
+        assert!(err.starts_with("line 2, column 15:"), "{err}");
+        // Starts anyway, with the other settings.
+        let cfg = AgentConfig::load_or_create(&path).unwrap();
+        assert!(!cfg.autostart);
+        assert!(cfg.invite_code.is_none());
+        // A file broken elsewhere still fails, without quoting it either.
+        std::fs::write(&path, "autostart = ABCD-EFGH\n").unwrap();
+        let err = AgentConfig::load_or_create(&path).unwrap_err().to_string();
+        assert!(!err.contains("ABCD"), "{err}");
+        // A code pasted as the value or the name of another setting.
+        for text in [
+            "autostart = \"ABCD-EFGH-2345-6789\"\n",
+            "signal_urls = \"ABCD-EFGH-2345-6789\"\n",
+            "ABCD-EFGH-2345-6789 = 1\n",
+            "signal_urls = [\"ABCD-EFGH-2345-6789\"]\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let err = AgentConfig::load_or_create(&path).unwrap_err().to_string();
+            assert!(!err.contains("ABCD"), "{text}: {err}");
+            assert!(err.contains("line 1") || err.contains("entry 1"), "{err}");
+        }
+    }
+
+    #[test]
+    fn redact_hides_quoted_text() {
+        assert_eq!(
+            redact("invalid type: string \"SECRET\", expected a boolean"),
+            "invalid type: string \"…\", expected a boolean"
+        );
+        assert_eq!(redact("unknown field `SECRET`"), "unknown field `…`");
+        assert_eq!(redact("cut \"SECR"), "cut \"…");
+        assert_eq!(redact("no quotes"), "no quotes");
+    }
+
+    #[test]
+    fn autostart_can_be_switched_despite_a_broken_invite_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        std::fs::write(
+            &path,
+            "autostart = true\ninvite_code = ABCD-EFGH-2345-6789\n",
+        )
+        .unwrap();
+        AgentConfig::set_autostart(&path, false).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("autostart = false"));
+        // The broken line is left for the owner to fix.
+        assert!(after.contains("invite_code = ABCD"));
+    }
+
+    #[test]
+    fn malformed_or_empty_invite_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        std::fs::write(&path, "invite_code = \"ABC\"\n").unwrap();
+        // The agent still starts; only registering reports the problem.
+        assert!(AgentConfig::load_or_create(&path).is_ok());
+        assert!(AgentConfig::read_invite_code(&path).is_err());
+        std::fs::write(&path, "invite_code = \" \"\n").unwrap();
+        assert_eq!(AgentConfig::read_invite_code(&path).unwrap(), None);
+        assert_eq!(
+            without_invite_code("a = 1\n  invite_code= \"x\"\ninvite_codes = 2\n", None).as_str(),
+            "a = 1\ninvite_codes = 2\n"
+        );
     }
 
     #[test]

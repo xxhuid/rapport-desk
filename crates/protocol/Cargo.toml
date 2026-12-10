@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 prost = "0.14.6"
 thiserror = "2.0.21"
+zeroize = "1.9.2"
 
 [build-dependencies]
 prost-build = "0.14.6"

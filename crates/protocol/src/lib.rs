@@ -4,6 +4,7 @@
 
 pub mod channel;
 pub mod device_id;
+pub mod invite;
 
 pub use channel::Channel;
 

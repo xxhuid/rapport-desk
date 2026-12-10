@@ -11,6 +11,10 @@ database = "/var/lib/rapport/signal.db"
 server_id = "sig-1"
 min_client_version = "0.2.0"
 download_url = "https://example.com/rapport/download"
+# Who may register a new device (ADR 0004): "invite" (default) needs an
+# invite code or an allow-key entry; "open" lets anyone register.
+# Invite codes: rapport-signal-server signal.toml invite create --note "..."
+registration = "invite"
 
 [turn]
 # coturn static-auth-secret files (0400). The first signs new credentials;

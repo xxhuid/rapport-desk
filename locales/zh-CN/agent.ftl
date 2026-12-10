@@ -8,6 +8,8 @@ agent-status-online = 在线，可以被远程控制
 agent-status-offline = 离线，正在重新连接…
 agent-status-revoked = 已被服务器移除，无法再被连接
 agent-status-upgrade = 需要更新，更新前无法被连接
+agent-status-invite-required = 需要邀请码才能上线
+agent-status-invite-invalid = 邀请码无效、已过期或已用完
 agent-status-controlled = { $peer } 正在远程控制
 
 agent-menu-device-id = 设备 ID：{ $id }（点击复制）
@@ -25,6 +27,9 @@ agent-notice-revoked-title = 设备已被移除
 agent-notice-revoked = 服务器已移除这台设备，它不能再被远程控制。
 agent-notice-upgrade-title = 需要更新
 agent-notice-upgrade = 当前版本过旧，服务器不再接受。请更新{ app-name }后才能再被连接。
+agent-notice-invite-title = 需要邀请码
+agent-notice-invite-required = 这台电脑第一次上线需要服务器管理员给的邀请码。请把它填进数据目录下 agent.toml 的 invite_code，或用 --invite 参数启动。
+agent-notice-invite-invalid = 邀请码无效、已过期或已用完。请向服务器管理员要一个新的，填进 agent.toml 的 invite_code。
 
 agent-already-running = { app-name }已在这台电脑上运行。
 agent-start-failed = { app-name }无法启动：{ $error }

@@ -34,9 +34,23 @@ pub struct FileConfig {
     /// Sent with `UPGRADE_REQUIRED` as `args.download_url`.
     #[serde(default)]
     pub download_url: String,
+    /// Who may register a new device (`docs/protocol.md` §4.2, ADR 0004).
+    #[serde(default)]
+    pub registration: RegistrationMode,
     pub turn: FileTurnConfig,
     #[serde(default)]
     pub limits: Limits,
+}
+
+/// `registration = "invite" | "open"`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistrationMode {
+    /// A new device needs an invite code (or an `allow-key` entry).
+    #[default]
+    Invite,
+    /// Anyone may register (development, closed networks).
+    Open,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -219,6 +233,7 @@ pub struct Config {
     pub server_id: String,
     pub min_client_version: Version,
     pub download_url: String,
+    pub registration: RegistrationMode,
     /// Signs new TURN credentials.
     pub turn_secret: TurnSecret,
     pub turn_servers: Vec<TurnServerConfig>,
@@ -248,14 +263,22 @@ pub enum ConfigError {
     BadLimit(&'static str, &'static str),
 }
 
-impl Config {
-    /// Reads the TOML file at `path` and the secret files it names.
-    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+impl FileConfig {
+    /// Reads and parses the TOML file only (the admin commands need no
+    /// secrets).
+    pub fn read(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_owned(),
             source,
         })?;
-        let file: FileConfig = toml::from_str(&text)?;
+        Ok(toml::from_str(&text)?)
+    }
+}
+
+impl Config {
+    /// Reads the TOML file at `path` and the secret files it names.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let file = FileConfig::read(path)?;
         let first = file
             .turn
             .secret_files
@@ -291,6 +314,7 @@ impl Config {
             min_client_version: Version::parse(&file.min_client_version)
                 .ok_or(ConfigError::BadVersion)?,
             download_url: file.download_url,
+            registration: file.registration,
             turn_secret,
             turn_servers: file.turn.servers,
             limits: file.limits,
@@ -343,6 +367,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn registration_mode_is_invite_or_open() {
+        #[derive(Deserialize)]
+        struct M {
+            registration: RegistrationMode,
+        }
+        let m: M = toml::from_str("registration = \"open\"").expect("open");
+        assert_eq!(m.registration, RegistrationMode::Open);
+        let m: M = toml::from_str("registration = \"invite\"").expect("invite");
+        assert_eq!(m.registration, RegistrationMode::Invite);
+        assert!(toml::from_str::<M>("registration = \"anyone\"").is_err());
+    }
+
+    #[test]
     fn parses_versions() {
         assert_eq!(Version::parse("0.3.2"), Some(Version(0, 3, 2)));
         assert_eq!(Version::parse("1.0.0-beta.1"), Some(Version(1, 0, 0)));
@@ -370,6 +407,8 @@ mod tests {
         let cfg = Config::from_file(file, TurnSecret::new(b"k".to_vec())).expect("valid");
         assert_eq!(cfg.listen, default_listen());
         assert_eq!(cfg.limits.max_watches, 20);
+        // Invite-only unless the file says otherwise (ADR 0004).
+        assert_eq!(cfg.registration, RegistrationMode::Invite);
         assert_eq!(cfg.turn_servers.len(), 1);
         assert!(!format!("{cfg:?}").contains("\"k\""));
     }

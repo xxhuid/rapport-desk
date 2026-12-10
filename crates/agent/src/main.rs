@@ -25,6 +25,7 @@ mod dev_setup;
 #[cfg(all(feature = "dev-setup", not(debug_assertions)))]
 compile_error!("the dev-setup feature is for debug builds only");
 mod identity;
+mod invite;
 #[cfg(all(windows, feature = "dev-lan"))]
 mod lan;
 mod logging;

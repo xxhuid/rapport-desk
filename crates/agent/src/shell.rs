@@ -33,10 +33,16 @@ pub enum ViewStatus {
 /// Shown once as a balloon (design §8.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
-    ClockSkew { seconds: i64 },
-    DeviceIdChanged { device_id: String },
+    ClockSkew {
+        seconds: i64,
+    },
+    DeviceIdChanged {
+        device_id: String,
+    },
     Revoked,
     UpgradeRequired,
+    /// `InviteRequired` or `InviteInvalid` (ADR 0004).
+    Invite(OfflineReason),
 }
 
 /// From the shell to the agent.
@@ -107,6 +113,12 @@ pub fn texts(l: &Localizer, v: &View) -> Texts {
         (None, ViewStatus::Offline(OfflineReason::UpgradeRequired)) => {
             l.format("agent-status-upgrade", None)
         }
+        (None, ViewStatus::Offline(OfflineReason::InviteRequired)) => {
+            l.format("agent-status-invite-required", None)
+        }
+        (None, ViewStatus::Offline(OfflineReason::InviteInvalid)) => {
+            l.format("agent-status-invite-invalid", None)
+        }
     };
     let device_id = match &v.device_id {
         Some(id) => l.format("agent-menu-device-id", Some(&one("id", display_id(id)))),
@@ -151,6 +163,17 @@ pub fn notice_text(l: &Localizer, n: &Notice) -> (String, String) {
         Notice::UpgradeRequired => (
             l.format("agent-notice-upgrade-title", None),
             l.format("agent-notice-upgrade", None),
+        ),
+        Notice::Invite(r) => (
+            l.format("agent-notice-invite-title", None),
+            l.format(
+                if *r == OfflineReason::InviteInvalid {
+                    "agent-notice-invite-invalid"
+                } else {
+                    "agent-notice-invite-required"
+                },
+                None,
+            ),
         ),
     }
 }
@@ -201,6 +224,8 @@ mod tests {
                 ViewStatus::Offline(OfflineReason::Disconnected),
                 ViewStatus::Offline(OfflineReason::Revoked),
                 ViewStatus::Offline(OfflineReason::UpgradeRequired),
+                ViewStatus::Offline(OfflineReason::InviteRequired),
+                ViewStatus::Offline(OfflineReason::InviteInvalid),
             ] {
                 let v = View {
                     status,
@@ -229,6 +254,8 @@ mod tests {
                 },
                 Notice::Revoked,
                 Notice::UpgradeRequired,
+                Notice::Invite(OfflineReason::InviteRequired),
+                Notice::Invite(OfflineReason::InviteInvalid),
             ] {
                 let (title, text) = notice_text(&l, &n);
                 resolved(&title);

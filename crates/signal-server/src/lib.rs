@@ -6,10 +6,12 @@
 //! kind of message each envelope carries.
 #![forbid(unsafe_code)]
 
+pub mod admin;
 pub mod config;
 pub mod conn;
 pub mod hub;
 pub mod ids;
+pub mod invite;
 pub mod limits;
 pub mod net;
 pub mod server;
