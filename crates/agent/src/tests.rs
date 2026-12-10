@@ -502,6 +502,7 @@ async fn routes_messages_and_session_errors() {
 struct TestInvite {
     code: Mutex<Option<rapport_protocol::invite::InviteCode>>,
     used: Mutex<u32>,
+    rejected: Mutex<Vec<String>>,
 }
 
 impl TestInvite {
@@ -514,9 +515,12 @@ impl InviteSource for TestInvite {
     fn invite_code(&self) -> Option<rapport_protocol::invite::InviteCode> {
         self.code.lock().unwrap().clone()
     }
-    fn used(&self) {
+    fn used(&self, _: &rapport_protocol::invite::InviteCode) {
         *self.used.lock().unwrap() += 1;
         *self.code.lock().unwrap() = None;
+    }
+    fn rejected(&self, code: &rapport_protocol::invite::InviteCode) {
+        self.rejected.lock().unwrap().push(code.as_str().to_owned());
     }
 }
 
@@ -603,6 +607,10 @@ async fn invite_required_waits_for_a_code_then_registers() {
     assert_eq!(r.invite_code, "23456789ABCDEFGH");
     put(&mut ws, refuse(ErrorCode::InviteInvalid)).await;
     wait_status(&h, |s| *s == Status::Offline(OfflineReason::InviteInvalid)).await;
+    assert_eq!(
+        *invite.rejected.lock().unwrap(),
+        vec!["23456789ABCDEFGH".to_owned()]
+    );
     // The same refused code is not sent again straight away.
     assert!(
         tokio::time::timeout(Duration::from_millis(500), conns.recv())

@@ -13,8 +13,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -62,8 +63,9 @@ pub enum InviteGiven {
     None,
     /// Not a well-formed code: refused like an unknown one.
     Malformed,
-    /// SHA-256 of the canonical code.
-    Hash([u8; 32]),
+    /// SHA-256 of the canonical code; finds an unused code as well as the
+    /// code does, so it is wiped too.
+    Hash(Zeroizing<[u8; 32]>),
 }
 
 impl std::fmt::Debug for Admission {
@@ -214,6 +216,16 @@ pub struct AllowedKey {
     pub added_at_s: u64,
 }
 
+/// One administrator action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminEvent {
+    pub at_s: u64,
+    /// The operating-system user who ran the command.
+    pub actor: String,
+    pub action: String,
+    pub detail: String,
+}
+
 pub struct SqliteStore {
     conn: Mutex<Connection>,
 }
@@ -277,6 +289,13 @@ impl SqliteStore {
                  used_at_s BIGINT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS invite_uses_by_invite ON invite_uses (invite_id);
+             -- What administrators did (ADR 0004 audit); kept for good.
+             CREATE TABLE IF NOT EXISTS admin_events (
+                 at_s   BIGINT NOT NULL,
+                 actor  TEXT NOT NULL,
+                 action TEXT NOT NULL,
+                 detail TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS allowed_keys (
                  public_key BLOB PRIMARY KEY,
                  device_id  TEXT,
@@ -369,7 +388,7 @@ impl SqliteStore {
             ));
         }
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let matches: Vec<(i64, String, i64, i64, Option<i64>)> = {
             let mut stmt = tx.prepare(
                 "SELECT id, code_hash, uses_left, expires_at_s, cancelled_at_s FROM invites",
@@ -470,6 +489,40 @@ impl SqliteStore {
             .collect())
     }
 
+    /// Records an administrator's action (`detail` must hold no secret:
+    /// invites are named by their hash prefix).
+    pub fn record_admin(
+        &self,
+        actor: &str,
+        action: &str,
+        detail: &str,
+        now_s: u64,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "INSERT INTO admin_events (at_s, actor, action, detail) VALUES (?1, ?2, ?3, ?4)",
+            params![to_i64(now_s), actor, action, detail],
+        )?;
+        Ok(())
+    }
+
+    /// Administrators' actions, oldest first.
+    pub fn admin_events(&self) -> StoreResult<Vec<AdminEvent>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT at_s, actor, action, detail FROM admin_events ORDER BY at_s, rowid")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(AdminEvent {
+                    at_s: to_u64(r.get(0)?),
+                    actor: r.get(1)?,
+                    action: r.get(2)?,
+                    detail: r.get(3)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
     /// Withdraws an `allow-key`. `false` if the key was not listed.
     pub fn disallow_key(&self, public_key: &[u8; 32]) -> StoreResult<bool> {
         let n = self.lock().execute(
@@ -558,7 +611,9 @@ impl Store for SqliteStore {
         next_id: &mut dyn FnMut() -> Option<String>,
     ) -> StoreResult<Registration> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
+        // IMMEDIATE: take the write lock now, so an admin command writing
+        // between our read and our write cannot fail this with SQLITE_BUSY.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<String> = tx
             .query_row(
                 "SELECT device_id FROM devices WHERE public_key = ?1",
@@ -617,7 +672,7 @@ impl Store for SqliteStore {
                     (
                         id,
                         Admitted::Invite {
-                            hash_prefix: hash_prefix(hash),
+                            hash_prefix: hash_prefix(hash.as_slice()),
                         },
                     )
                 }
@@ -705,7 +760,7 @@ mod tests {
     const OPEN: Admission = Admission::Open;
 
     fn with(hash: [u8; 32]) -> Admission {
-        Admission::Invite(InviteGiven::Hash(hash))
+        Admission::Invite(InviteGiven::Hash(Zeroizing::new(hash)))
     }
 
     fn invite(s: &SqliteStore, hash: [u8; 32], uses: u32, expires_at_s: u64) -> StoreResult<()> {

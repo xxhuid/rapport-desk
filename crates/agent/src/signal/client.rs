@@ -51,8 +51,10 @@ pub trait DeviceIdStore: Send + Sync {
 /// registration, so a code added later is picked up without a restart.
 pub trait InviteSource: Send + Sync + std::fmt::Debug {
     fn invite_code(&self) -> Option<InviteCode>;
-    /// A registration that sent this code succeeded: it is used up.
-    fn used(&self);
+    /// A registration that sent `code` succeeded: it is used up.
+    fn used(&self, code: &InviteCode);
+    /// The server refused `code` (`INVITE_INVALID`): do not offer it again.
+    fn rejected(&self, code: &InviteCode);
 }
 
 /// No invite code (tests against open servers).
@@ -65,7 +67,8 @@ impl InviteSource for NoInvite {
     fn invite_code(&self) -> Option<InviteCode> {
         None
     }
-    fn used(&self) {}
+    fn used(&self, _: &InviteCode) {}
+    fn rejected(&self, _: &InviteCode) {}
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +194,7 @@ pub fn spawn(
         out: out_rx,
         status: status_tx,
         previous_id: None,
+        sent_invite: None,
     };
     let task = tokio::spawn(client.run());
     (
@@ -232,6 +236,8 @@ struct Client {
     status: watch::Sender<Status>,
     /// The ID before a forced re-registration, to report a change.
     previous_id: Option<String>,
+    /// The invite code the last `Register` carried.
+    sent_invite: Option<InviteCode>,
 }
 
 impl Client {
@@ -280,7 +286,12 @@ impl Client {
                         }
                     );
                     self.status.send_replace(Status::Offline(reason));
-                    let sent = self.cfg.invite.invite_code();
+                    let sent = self.sent_invite.take();
+                    if let Some(code) = &sent
+                        && reason == OfflineReason::InviteInvalid
+                    {
+                        self.cfg.invite.rejected(code);
+                    }
                     if !self.wait_for_new_invite(sent).await {
                         return;
                     }
@@ -436,6 +447,7 @@ impl Client {
         } else {
             None
         };
+        self.sent_invite.clone_from(&invite);
         let request = match &known {
             Some(id) => Body::Login(Login {
                 device_id: id.clone(),
@@ -474,11 +486,12 @@ impl Client {
                         "server assigned an invalid device ID".into(),
                     ));
                 }
-                if invite.is_some() {
+                if let Some(code) = &invite {
                     // Also when the server knew the key and used nothing:
                     // the code did its job either way.
-                    self.cfg.invite.used();
+                    self.cfg.invite.used(code);
                 }
+                self.sent_invite = None;
                 let previous = self.previous_id.take();
                 if let Err(e) = self.ids.set_device_id(Some(r.device_id.clone())) {
                     // Without the ID saved the next start registers again and
@@ -658,7 +671,14 @@ async fn open(ep: &Endpoint) -> Result<Ws, String> {
 }
 
 async fn send(ws: &mut Ws, body: Body) -> Result<(), String> {
-    let msg = SignalMessage { body: Some(body) }.encode_to_vec();
+    let mut message = SignalMessage { body: Some(body) };
+    let msg = message.encode_to_vec();
+    // The invite code in a `Register` is a secret (ADR 0004). The encoded
+    // frame goes to the WebSocket library, which does not wipe it.
+    if let Some(Body::Register(r)) = &mut message.body {
+        zeroize::Zeroize::zeroize(&mut r.invite_code);
+    }
+    drop(message);
     if msg.len() > MAX_MESSAGE_BYTES {
         return Err(format!(
             "outgoing message of {} bytes is too large",

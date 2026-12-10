@@ -8,7 +8,11 @@
 //! rapport-signal-server <config.toml> allow-key <device-pk-hex> [--device-id ID] [--note TEXT]
 //! rapport-signal-server <config.toml> allow-key --list
 //! rapport-signal-server <config.toml> allow-key --remove <device-pk-hex>
+//! rapport-signal-server <config.toml> audit
 //! ```
+//!
+//! Every change (create, cancel, allow, remove) is recorded in the
+//! database with the operating-system user who ran it; `audit` lists them.
 //!
 //! An invite code is printed once, when created, and stored only as a
 //! hash; afterwards it is named by the first 8 hex digits of that hash.
@@ -29,7 +33,8 @@ usage:
   rapport-signal-server <config.toml> invite cancel <hash-prefix>
   rapport-signal-server <config.toml> allow-key <device-pk-hex> [--device-id ID] [--note TEXT]
   rapport-signal-server <config.toml> allow-key --list
-  rapport-signal-server <config.toml> allow-key --remove <device-pk-hex>";
+  rapport-signal-server <config.toml> allow-key --remove <device-pk-hex>
+  rapport-signal-server <config.toml> audit";
 
 /// ADR 0004 defaults: one use, valid for 7 days.
 const DEFAULT_USES: u32 = 1;
@@ -40,14 +45,43 @@ const MAX_NOTE_CHARS: usize = 200;
 
 type Res = Result<(), String>;
 
-/// Runs one command; `args` follow the configuration file.
-pub fn run(store: &SqliteStore, args: &[String], now_s: u64, out: &mut dyn Write) -> Res {
+/// Who ran the command, for the audit record: the operating-system user.
+pub fn os_user() -> String {
+    let name = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_default();
+    let name: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+    if name.is_empty() {
+        "unknown".into()
+    } else {
+        name
+    }
+}
+
+/// Runs one command; `args` follow the configuration file. `actor` is
+/// recorded with every change.
+pub fn run(
+    store: &SqliteStore,
+    args: &[String],
+    now_s: u64,
+    actor: &str,
+    out: &mut dyn Write,
+) -> Res {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let audit = |action: &str, detail: &str| {
+        store
+            .record_admin(actor, action, detail, now_s)
+            .map_err(text)
+    };
     match args.as_slice() {
-        ["invite", "create", rest @ ..] => create(store, rest, now_s, out),
+        ["invite", "create", rest @ ..] => {
+            let detail = create(store, rest, now_s, out)?;
+            audit("invite create", &detail)
+        }
         ["invite", "list"] => list(store, now_s, out),
         ["invite", "cancel", prefix] => {
             let p = store.cancel_invite(prefix, now_s).map_err(text)?;
+            audit("invite cancel", &format!("invite {p}"))?;
             say(
                 out,
                 &format!("cancelled invite {p}; devices it registered stay registered"),
@@ -56,14 +90,36 @@ pub fn run(store: &SqliteStore, args: &[String], now_s: u64, out: &mut dyn Write
         ["allow-key", "--list"] => list_keys(store, out),
         ["allow-key", "--remove", pk] => {
             if store.disallow_key(&public_key(pk)?).map_err(text)? {
+                audit(
+                    "allow-key remove",
+                    &format!("key {}", pk.to_ascii_lowercase()),
+                )?;
                 say(out, "removed")
             } else {
                 Err("that key is not in the list".into())
             }
         }
-        ["allow-key", pk, rest @ ..] if !pk.starts_with("--") => allow(store, pk, rest, now_s, out),
+        ["allow-key", pk, rest @ ..] if !pk.starts_with("--") => {
+            let detail = allow(store, pk, rest, now_s, out)?;
+            audit("allow-key", &detail)
+        }
+        ["audit"] => list_audit(store, out),
         _ => Err(USAGE.into()),
     }
+}
+
+fn list_audit(store: &SqliteStore, out: &mut dyn Write) -> Res {
+    let events = store.admin_events().map_err(text)?;
+    if events.is_empty() {
+        return say(out, "no admin actions recorded");
+    }
+    for e in events {
+        say(
+            out,
+            &format!("{}  {}  {}  {}", utc(e.at_s), e.actor, e.action, e.detail),
+        )?;
+    }
+    Ok(())
 }
 
 fn text(e: StoreError) -> String {
@@ -100,7 +156,13 @@ fn note(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
-fn create(store: &SqliteStore, rest: &[&str], now_s: u64, out: &mut dyn Write) -> Res {
+/// Returns the audit detail (no secret: the hash prefix names the invite).
+fn create(
+    store: &SqliteStore,
+    rest: &[&str],
+    now_s: u64,
+    out: &mut dyn Write,
+) -> Result<String, String> {
     let mut uses = DEFAULT_USES;
     let mut days = DEFAULT_DAYS;
     let mut text_note = String::new();
@@ -137,17 +199,21 @@ fn create(store: &SqliteStore, rest: &[&str], now_s: u64, out: &mut dyn Write) -
             now_s,
         )
         .map_err(text)?;
+    let id = crate::store::hash_prefix(&hash);
     say(
         out,
         &format!(
             "invite code: {}\n\
-             uses: {uses}, expires {} (UTC), id {}\n\
+             uses: {uses}, expires {} (UTC), id {id}\n\
              This is the only time the code is shown; the server keeps only its hash.",
             code.display().as_str(),
             utc(expires_at_s),
-            crate::store::hash_prefix(&hash),
         ),
-    )
+    )?;
+    Ok(format!(
+        "invite {id}, uses {uses}, expires {}",
+        utc(expires_at_s)
+    ))
 }
 
 fn status_name(s: InviteStatus) -> &'static str {
@@ -208,7 +274,14 @@ fn public_key(hex: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
-fn allow(store: &SqliteStore, pk: &str, rest: &[&str], now_s: u64, out: &mut dyn Write) -> Res {
+/// Returns the audit detail.
+fn allow(
+    store: &SqliteStore,
+    pk: &str,
+    rest: &[&str],
+    now_s: u64,
+    out: &mut dyn Write,
+) -> Result<String, String> {
     let key = public_key(pk)?;
     let mut device_id = None;
     let mut text_note = String::new();
@@ -226,7 +299,12 @@ fn allow(store: &SqliteStore, pk: &str, rest: &[&str], now_s: u64, out: &mut dyn
     say(
         out,
         "allowed: this key can register once without an invite code",
-    )
+    )?;
+    Ok(format!(
+        "key {}, device ID {}",
+        pk.to_ascii_lowercase(),
+        device_id.as_deref().unwrap_or("-")
+    ))
 }
 
 fn list_keys(store: &SqliteStore, out: &mut dyn Write) -> Res {
@@ -285,7 +363,7 @@ mod tests {
     fn cmd(store: &SqliteStore, line: &str, now_s: u64) -> Result<String, String> {
         let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
         let mut out = Vec::new();
-        run(store, &args, now_s, &mut out)?;
+        run(store, &args, now_s, "tester", &mut out)?;
         Ok(String::from_utf8(out).expect("utf-8"))
     }
 
@@ -388,6 +466,31 @@ mod tests {
                 .expect("list")
                 .contains("no allowed")
         );
+    }
+
+    #[test]
+    fn changes_are_audited_without_the_code() {
+        let s = SqliteStore::in_memory().expect("db");
+        let out = cmd(&s, "invite create --uses 2", 0).expect("create");
+        let code = code_in(&out);
+        let id = crate::store::hash_prefix(&invite::hash(&code));
+        cmd(&s, &format!("invite cancel {id}"), 1).expect("cancel");
+        let pk = "cd".repeat(32);
+        cmd(&s, &format!("allow-key {pk}"), 2).expect("allow");
+        cmd(&s, &format!("allow-key --remove {pk}"), 3).expect("remove");
+        // Reading changes nothing.
+        cmd(&s, "invite list", 4).expect("list");
+        let log = cmd(&s, "audit", 5).expect("audit");
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 4, "{log}");
+        assert!(lines[0].contains("tester  invite create  invite ") && lines[0].contains(&id));
+        assert!(lines[1].contains("invite cancel") && lines[1].contains(&id));
+        assert!(lines[2].contains("allow-key  key cdcd"));
+        assert!(lines[3].contains("allow-key remove"));
+        assert!(!log.contains(code.as_str()) && !log.contains(&code.display()[..9]));
+        // Failed commands are not recorded.
+        assert!(cmd(&s, "invite cancel 00000000", 6).is_err());
+        assert_eq!(cmd(&s, "audit", 7).expect("audit").lines().count(), 4);
     }
 
     #[test]

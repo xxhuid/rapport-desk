@@ -21,7 +21,7 @@ pub fn admission(mode: RegistrationMode, raw: &str) -> Admission {
         RegistrationMode::Open => Admission::Open,
         RegistrationMode::Invite if raw.is_empty() => Admission::Invite(InviteGiven::None),
         RegistrationMode::Invite => match InviteCode::parse(raw) {
-            Some(code) => Admission::Invite(InviteGiven::Hash(hash(&code))),
+            Some(code) => Admission::Invite(InviteGiven::Hash(Zeroizing::new(hash(&code)))),
             None => Admission::Invite(InviteGiven::Malformed),
         },
     }

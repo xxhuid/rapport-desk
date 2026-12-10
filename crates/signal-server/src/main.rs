@@ -29,7 +29,14 @@ fn run_admin(path: &std::path::Path, args: &[String]) -> anyhow::Result<()> {
     let store = SqliteStore::open(&file.database)
         .with_context(|| format!("opening {}", file.database.display()))?;
     let now_s = rapport_signal_server::conn::unix_now_s();
-    admin::run(&store, args, now_s, &mut std::io::stdout().lock()).map_err(anyhow::Error::msg)
+    admin::run(
+        &store,
+        args,
+        now_s,
+        &admin::os_user(),
+        &mut std::io::stdout().lock(),
+    )
+    .map_err(anyhow::Error::msg)
 }
 
 #[tokio::main]
