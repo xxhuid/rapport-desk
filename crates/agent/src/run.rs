@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use rapport_crypto::IdentityKey;
 use rapport_ipc::IpcError;
+use rapport_keystore::data_dir;
+use rapport_keystore::logging::LogFiles;
 use rapport_keystore::{FileStore, SecretStore};
 use rapport_protocol::v1::{Platform, VersionInfo, ipc_message};
 use rapport_protocol::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
@@ -15,7 +17,6 @@ use tokio::sync::{mpsc, watch};
 
 use crate::config::AgentConfig;
 use crate::ipc::{Accepted, Hub};
-use crate::logging::LogFiles;
 use crate::paths::AgentPaths;
 use crate::sessions::hooks::{AllowAll, LogAudit, MemoryLimiter};
 use crate::sessions::host::Host;
@@ -243,21 +244,22 @@ pub fn open_data_dir(arg: Option<PathBuf>) -> Res<AgentPaths> {
 fn prepare_data_dir(arg: Option<PathBuf>) -> Res<(AgentPaths, Option<AgentPaths>)> {
     if let Some(d) = arg {
         let paths = AgentPaths::new(d);
-        crate::paths::prepare(&paths, None)?;
+        data_dir::prepare(paths.data(), &[])?;
         return Ok((paths, None));
     }
-    let d = crate::paths::defaults()?;
-    crate::paths::prepare(&d.data, d.restrict.as_deref())?;
+    let d = data_dir::defaults(data_dir::Role::Agent)?;
+    data_dir::prepare(&d.data, &d.restrict)?;
+    let data = AgentPaths::from(d.data);
     let mut moved_from = None;
-    if let Some(legacy) = d.legacy {
+    if let Some(legacy) = d.legacy.map(AgentPaths::from) {
         let open = |dir: &std::path::Path| -> Result<Box<dyn SecretStore>, rapport_keystore::KeystoreError> {
             Ok(Box::new(FileStore::for_current_user(dir)?))
         };
-        if crate::migrate::migrate(&legacy, &d.data, &open)? == crate::migrate::Outcome::Moved {
+        if crate::migrate::migrate(&legacy, &data, &open)? == crate::migrate::Outcome::Moved {
             moved_from = Some(legacy);
         }
     }
-    Ok((d.data, moved_from))
+    Ok((data, moved_from))
 }
 
 fn log_move(paths: &AgentPaths, moved_from: Option<&AgentPaths>) {

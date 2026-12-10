@@ -14,7 +14,6 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod acl;
 mod auth_store;
 mod autostart;
 mod config;
@@ -29,7 +28,6 @@ mod invite;
 mod ipc;
 #[cfg(all(windows, feature = "dev-lan"))]
 mod lan;
-mod logging;
 // Built everywhere so its tests run on every platform. Only Windows has a
 // frame source so far (AGENTS.md §2), so elsewhere it is used by tests only.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -55,6 +53,8 @@ mod session_tests;
 #[cfg(test)]
 mod tests;
 
+use rapport_keystore::data_dir::Role;
+use rapport_keystore::logging::LogFiles;
 use tracing_subscriber::prelude::*;
 
 /// Shows the log on a console too (release builds have none by default).
@@ -79,8 +79,8 @@ fn attach_console() {
 
 /// Starts logging: to the daily files once their directory is known, and
 /// to the console when there is one.
-fn init_logging(console: bool) -> logging::LogFiles {
-    let files = logging::LogFiles::default();
+fn init_logging(console: bool) -> LogFiles {
+    let files = LogFiles::new(Role::Agent);
     // Library logs (webrtc-rs ICE probing unreachable virtual adapters, for
     // example) are hidden by default; RUST_LOG overrides, e.g. RUST_LOG=debug.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()

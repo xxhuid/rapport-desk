@@ -1,10 +1,10 @@
 import { Localized, useLocalization } from "@fluent/react";
 import { useState, type FormEvent } from "react";
-import { asFailure, connect, type Failure } from "./api";
+import { asFailure, connect, type Failure, type SessionId } from "./api";
 import { LanguagePicker } from "./LanguagePicker";
 
 interface Props {
-  onConnected: (host: string, viewOnly: boolean) => void;
+  onConnected: (session: SessionId, host: string, viewOnly: boolean) => void;
   onFailed: (failure: Failure) => void;
 }
 
@@ -21,8 +21,8 @@ export function ConnectPage({ onConnected, onFailed }: Props) {
     e.preventDefault();
     setBusy(true);
     try {
-      await connect(host.trim(), code.trim(), viewOnly);
-      onConnected(host.trim(), viewOnly);
+      const session = await connect(host.trim(), code.trim(), viewOnly);
+      onConnected(session, host.trim(), viewOnly);
     } catch (err) {
       onFailed(asFailure(err));
     } finally {

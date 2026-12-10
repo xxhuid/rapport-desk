@@ -1,20 +1,22 @@
-//! One remote-control session (stage 1 LAN development mode).
+//! A remote-control session once its connection is up
+//! (`docs/stage2-client-design.md` §9): video window, rendering, input and
+//! the session protocol. How the connection was made (`dev_lan` pairing,
+//! later the signaling flow) ends at [`run`].
 //!
-//! Threads: the network task runs on Tauri's tokio runtime; decoding and
-//! presenting run on a dedicated render thread; the video window and its
-//! input handling live on the main (UI) thread.
+//! Every session has its own network task (on Tauri's tokio runtime), its
+//! own render thread with its own decoder, and its own video window on the
+//! main (UI) thread. Nothing here assumes there is only one session.
 
-use crate::commands::{Failure, Reason, internal};
+use crate::commands::{Client, Failure, Reason, internal, session_hex};
 use crate::video;
+use rapport_crypto::SessionId;
 use rapport_input::MouseButton;
 use rapport_protocol::Channel;
 use rapport_protocol::v1::{ErrorCode, NoticeKind, Permission, QualityMode};
-use rapport_session::dev_lan;
 use rapport_session::{ControllerEvent, ControllerSession};
-use rapport_transport::{Event, Peer, Role, TransportConfig, sdp_fingerprint};
+use rapport_transport::{Event, Peer};
 use serde::Serialize;
 use std::collections::HashSet;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -33,10 +35,28 @@ pub enum ToNet {
     Hangup,
 }
 
-/// UI event: `true` while the agent shows the secure desktop (UAC prompt,
-/// lock screen), which it cannot capture or control; `false` when video
-/// resumes.
+/// UI event ([`SecureDesktop`]): the agent shows the secure desktop (UAC
+/// prompt, lock screen), which it cannot capture or control, or video
+/// resumed.
 pub const SECURE_DESKTOP_EVENT: &str = "secure-desktop";
+/// UI event ([`Stats`]), once a second per session.
+pub const STATS_EVENT: &str = "stats";
+/// UI event ([`Ended`]): the session ended by itself (not by `disconnect`).
+pub const ENDED_EVENT: &str = "session-ended";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecureDesktop {
+    pub session: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ended {
+    pub session: String,
+    pub failure: Failure,
+}
 
 /// Network task -> render thread.
 pub enum ToRender {
@@ -69,6 +89,7 @@ impl VideoSize {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stats {
+    pub session: String,
     pub width: u32,
     pub height: u32,
     pub fps: f64,
@@ -76,7 +97,7 @@ pub struct Stats {
     pub hardware_decode: bool,
 }
 
-/// Handle kept in the application state while a session runs.
+/// Handle kept in the client's session table while a session runs.
 pub struct Active {
     net: mpsc::UnboundedSender<ToNet>,
     done: oneshot::Receiver<()>,
@@ -95,41 +116,19 @@ impl Active {
     }
 }
 
-fn parse_target(host: &str) -> (String, u16) {
-    match host.parse::<SocketAddr>() {
-        Ok(a) => (a.ip().to_string(), a.port()),
-        Err(_) => (host.to_owned(), dev_lan::DEFAULT_PORT),
-    }
-}
-
-pub async fn start(
+/// Takes over a connected peer: creates the session's video window and
+/// render thread, adds the session to the client's table and starts its
+/// network task. `expected_fp` is the agent's DTLS fingerprint from its
+/// authenticated answer; the connection is dropped if the peer's
+/// certificate does not match it.
+pub async fn run(
     app: AppHandle,
-    host: &str,
-    code: &str,
+    session: SessionId,
+    peer: Arc<Peer>,
+    events: mpsc::Receiver<Event>,
+    expected_fp: [u8; 32],
     view_only: bool,
-) -> Result<Active, Failure> {
-    let (peer, events) = Peer::new(TransportConfig::new(Role::Controller))
-        .await
-        .map_err(internal)?;
-    let peer = Arc::new(peer);
-    peer.create_offer().await.map_err(internal)?;
-    let offer = peer
-        .local_sdp_after_gathering(Duration::from_secs(10))
-        .await
-        .map_err(internal)?;
-
-    let (target, port) = parse_target(host);
-    let code = code.to_owned();
-    tracing::info!("pairing with {target}:{port}");
-    let answer = tokio::task::spawn_blocking(move || {
-        dev_lan::controller_pair((target.as_str(), port), &code, &offer)
-    })
-    .await
-    .map_err(internal)?
-    .map_err(pairing_failure)?;
-    peer.accept_answer(&answer).await.map_err(internal)?;
-    let expected_fp = sdp_fingerprint(&answer).map_err(|e| Failure::with(Reason::Security, e))?;
-
+) -> Result<(), Failure> {
     let (net_tx, net_rx) = mpsc::unbounded_channel();
     let size = VideoSize::default();
 
@@ -142,7 +141,7 @@ pub async fn start(
     {
         let (net, size) = (net_tx.clone(), size.clone());
         app.run_on_main_thread(move || {
-            let _ = tx.send(video::create(parent, net, view_only, size).map_err(internal));
+            let _ = tx.send(video::create(session, parent, net, view_only, size).map_err(internal));
         })
         .map_err(internal)?;
     }
@@ -153,53 +152,93 @@ pub async fn start(
         let (app, net, size) = (app.clone(), net_tx.clone(), size.clone());
         std::thread::Builder::new()
             .name("rapport-render".into())
-            .spawn(move || video::render_loop(hwnd, render_rx, net, size, app))
+            .spawn(move || video::render_loop(session, hwnd, render_rx, net, size, app))
     };
     let renderer = match renderer {
         Ok(r) => r,
         Err(e) => {
-            let _ = app.run_on_main_thread(video::destroy);
+            let _ = app.run_on_main_thread(move || video::destroy(session));
             return Err(internal(e));
         }
     };
 
     let (done_tx, done_rx) = oneshot::channel();
+    // In the table before the task starts, so a session that fails at once
+    // is still removed from it.
+    if let Some(state) = app.try_state::<Client>()
+        && let Ok(mut sessions) = state.sessions.lock()
+    {
+        sessions.insert(
+            session,
+            Active {
+                net: net_tx.clone(),
+                done: done_rx,
+            },
+        );
+    }
     tauri::async_runtime::spawn(async move {
-        let failure = net_loop(&peer, events, net_rx, &render_tx, &app, expected_fp).await;
+        let ctx = Ctx {
+            app: &app,
+            session,
+            peer: &peer,
+            to_render: &render_tx,
+        };
+        let failure = net_loop(&ctx, events, net_rx, expected_fp).await;
         let _ = peer.close().await;
         // Stop the renderer before its window disappears.
         drop(render_tx);
         let _ = tokio::task::spawn_blocking(move || renderer.join()).await;
-        let _ = app.run_on_main_thread(video::destroy);
+        let _ = app.run_on_main_thread(move || video::destroy(session));
         if let Some(f) = failure {
             tracing::info!("session ended: {:?} {:?}", f.reason, f.detail);
-            if let Some(state) = app.try_state::<crate::commands::Client>()
-                && let Ok(mut a) = state.active.lock()
+            if let Some(state) = app.try_state::<Client>()
+                && let Ok(mut sessions) = state.sessions.lock()
             {
-                *a = None;
+                sessions.remove(&session);
             }
-            let _ = app.emit("session-ended", f);
+            let _ = app.emit(
+                ENDED_EVENT,
+                Ended {
+                    session: session_hex(&session),
+                    failure: f,
+                },
+            );
         } else {
             tracing::info!("session ended locally");
         }
         let _ = done_tx.send(());
     });
+    Ok(())
+}
 
-    Ok(Active {
-        net: net_tx,
-        done: done_rx,
-    })
+/// What the network task needs besides its channels.
+struct Ctx<'a> {
+    app: &'a AppHandle,
+    session: SessionId,
+    peer: &'a Peer,
+    to_render: &'a std::sync::mpsc::Sender<ToRender>,
+}
+
+impl Ctx<'_> {
+    fn secure_desktop(&self, active: bool) {
+        let _ = self.app.emit(
+            SECURE_DESKTOP_EVENT,
+            SecureDesktop {
+                session: session_hex(&self.session),
+                active,
+            },
+        );
+    }
 }
 
 /// Runs until the session ends; `None` means we hung up ourselves.
 async fn net_loop(
-    peer: &Peer,
+    ctx: &Ctx<'_>,
     mut events: mpsc::Receiver<Event>,
     mut from_ui: mpsc::UnboundedReceiver<ToNet>,
-    to_render: &std::sync::mpsc::Sender<ToRender>,
-    app: &AppHandle,
     expected_fp: [u8; 32],
 ) -> Option<Failure> {
+    let (peer, to_render, session_id) = (ctx.peer, ctx.to_render, ctx.session);
     let mut session =
         ControllerSession::new(Instant::now(), vec![Permission::View, Permission::Input], 0);
     let mut active_display = 1u32;
@@ -244,7 +283,7 @@ async fn net_loop(
                                         if !secure_desktop {
                                             tracing::info!("notice from agent: {name}");
                                             secure_desktop = true;
-                                            let _ = app.emit(SECURE_DESKTOP_EVENT, true);
+                                            ctx.secure_desktop(true);
                                         }
                                     } else {
                                         tracing::info!("notice from agent: {name}");
@@ -272,9 +311,9 @@ async fn net_loop(
                                     hotspot: (s.hotspot_x, s.hotspot_y),
                                     rgba: s.rgba.clone(),
                                 };
-                                let _ = app.run_on_main_thread(move || video::add_cursor(&shape));
+                                let _ = ctx.app.run_on_main_thread(move || video::add_cursor(session_id, &shape));
                             }
-                            let _ = app.run_on_main_thread(move || video::set_cursor(shape_id, visible));
+                            let _ = ctx.app.run_on_main_thread(move || video::set_cursor(session_id, shape_id, visible));
                         }
                     }
                     Event::VideoFrame { data, .. } => {
@@ -284,7 +323,7 @@ async fn net_loop(
                             // until the next notice at most 2 s later.
                             tracing::info!("video resumed after the secure desktop");
                             secure_desktop = false;
-                            let _ = app.emit(SECURE_DESKTOP_EVENT, false);
+                            ctx.secure_desktop(false);
                         }
                         let _ = to_render.send(ToRender::Video(data));
                     }
@@ -342,53 +381,9 @@ async fn net_loop(
     }
 }
 
-/// Pairing errors the user can act on get their own reason (and no English
-/// detail); anything else stays a generic pairing failure with the detail.
-fn pairing_failure(e: std::io::Error) -> Failure {
-    use std::io::ErrorKind as K;
-    match e.kind() {
-        K::PermissionDenied => Failure::new(Reason::WrongPairingCode),
-        K::ConnectionRefused
-        | K::TimedOut
-        | K::HostUnreachable
-        | K::NetworkUnreachable
-        | K::AddrNotAvailable => Failure::new(Reason::AgentUnreachable),
-        _ => Failure::with(Reason::PairingFailed, e),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pairing_errors_get_actionable_reasons() {
-        use std::io::{Error, ErrorKind};
-        let r = |k| pairing_failure(Error::new(k, "x"));
-        let wrong = r(ErrorKind::PermissionDenied);
-        assert_eq!(wrong.reason, Reason::WrongPairingCode);
-        assert!(wrong.detail.is_none());
-        for k in [ErrorKind::ConnectionRefused, ErrorKind::TimedOut] {
-            assert_eq!(r(k).reason, Reason::AgentUnreachable);
-        }
-        let other = pairing_failure(Error::other("malformed reply"));
-        assert_eq!(other.reason, Reason::PairingFailed);
-        assert_eq!(other.detail.as_deref(), Some("malformed reply"));
-    }
-
-    #[test]
-    fn target_defaults_to_the_dev_lan_port() {
-        assert_eq!(
-            parse_target("192.168.1.23"),
-            ("192.168.1.23".into(), dev_lan::DEFAULT_PORT)
-        );
-        assert_eq!(parse_target("10.0.0.5:5000"), ("10.0.0.5".into(), 5000));
-        assert_eq!(parse_target("[::1]:47601"), ("::1".into(), 47601));
-        assert_eq!(
-            parse_target("agent.lan"),
-            ("agent.lan".into(), dev_lan::DEFAULT_PORT)
-        );
-    }
 
     #[test]
     fn video_size_round_trips_and_has_a_default() {

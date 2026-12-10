@@ -3,7 +3,12 @@
 //! Nothing here returns user-visible text: failures carry a reason code that
 //! the UI localizes, plus an optional technical detail for diagnosis.
 
+#[cfg(all(windows, feature = "dev-lan"))]
+use rapport_crypto::SessionId;
 use serde::{Deserialize, Serialize};
+#[cfg(all(windows, feature = "dev-lan"))]
+use std::collections::HashMap;
+#[cfg(all(windows, feature = "dev-lan"))]
 use std::sync::Mutex;
 
 // Builds without the session code construct only a few variants.
@@ -59,13 +64,12 @@ pub struct Rect {
     pub height: i32,
 }
 
-/// Application state shared by the commands.
+/// Application state shared by the commands: the running sessions, by
+/// session ID (`docs/stage2-client-design.md` §8).
 #[derive(Default)]
 pub struct Client {
     #[cfg(all(windows, feature = "dev-lan"))]
-    pub active: Mutex<Option<crate::session::Active>>,
-    #[cfg(not(all(windows, feature = "dev-lan")))]
-    pub active: Mutex<Option<()>>,
+    pub sessions: Mutex<HashMap<SessionId, crate::session::Active>>,
 }
 
 #[tauri::command]
@@ -75,15 +79,16 @@ pub async fn connect(
     host: String,
     code: String,
     view_only: bool,
-) -> Result<(), Failure> {
+) -> Result<String, Failure> {
     #[cfg(all(windows, feature = "dev-lan"))]
     {
-        if state.active.lock().map_err(internal)?.is_some() {
+        // Stage 2 shows one session at a time (milestones 2.6); the session
+        // code itself does not assume it.
+        if !state.sessions.lock().map_err(internal)?.is_empty() {
             return Err(Failure::new(Reason::AlreadyConnected));
         }
-        let active = crate::session::start(app, &host, &code, view_only).await?;
-        *state.active.lock().map_err(internal)? = Some(active);
-        Ok(())
+        let id = crate::dev_lan::connect(app, &host, &code, view_only).await?;
+        Ok(session_hex(&id))
     }
     #[cfg(not(all(windows, feature = "dev-lan")))]
     {
@@ -97,20 +102,28 @@ pub async fn connect(
 }
 
 #[tauri::command]
-pub async fn disconnect(state: tauri::State<'_, Client>) -> Result<(), Failure> {
-    let active = state.active.lock().map_err(internal)?.take();
+pub async fn disconnect(state: tauri::State<'_, Client>, session: String) -> Result<(), Failure> {
     #[cfg(all(windows, feature = "dev-lan"))]
-    if let Some(a) = active {
-        a.hang_up().await;
+    {
+        let id = parse_session(&session)?;
+        let active = state.sessions.lock().map_err(internal)?.remove(&id);
+        if let Some(a) = active {
+            a.hang_up().await;
+        }
     }
     #[cfg(not(all(windows, feature = "dev-lan")))]
-    let _ = active;
+    let _ = (state, session);
     Ok(())
 }
 
-/// Web UI areas (the toolbar) that must stay visible above the video.
+/// Web UI areas (the toolbar) that must stay visible above the session's
+/// video.
 #[tauri::command]
-pub fn set_overlay(app: tauri::AppHandle, rects: Vec<Rect>) -> Result<(), Failure> {
+pub fn set_overlay(
+    app: tauri::AppHandle,
+    session: String,
+    rects: Vec<Rect>,
+) -> Result<(), Failure> {
     if rects.len() > 16 {
         return Err(Failure::with(
             Reason::Internal,
@@ -118,46 +131,92 @@ pub fn set_overlay(app: tauri::AppHandle, rects: Vec<Rect>) -> Result<(), Failur
         ));
     }
     #[cfg(all(windows, feature = "dev-lan"))]
-    app.run_on_main_thread(move || crate::video::set_overlay(&rects))
-        .map_err(internal)?;
+    {
+        let id = parse_session(&session)?;
+        app.run_on_main_thread(move || crate::video::set_overlay(id, &rects))
+            .map_err(internal)?;
+    }
     #[cfg(not(all(windows, feature = "dev-lan")))]
-    let _ = (app, rects);
+    let _ = (app, session, rects);
     Ok(())
 }
 
-/// Gives keyboard focus to the video so keys go to the remote computer.
+/// Gives keyboard focus to the session's video so keys go to its remote
+/// computer.
 #[tauri::command]
-pub fn focus_video(app: tauri::AppHandle) -> Result<(), Failure> {
+pub fn focus_video(app: tauri::AppHandle, session: String) -> Result<(), Failure> {
     #[cfg(all(windows, feature = "dev-lan"))]
-    app.run_on_main_thread(crate::video::focus)
-        .map_err(internal)?;
+    {
+        let id = parse_session(&session)?;
+        app.run_on_main_thread(move || crate::video::focus(id))
+            .map_err(internal)?;
+    }
     #[cfg(not(all(windows, feature = "dev-lan")))]
-    let _ = app;
+    let _ = (app, session);
     Ok(())
 }
 
-/// Picture quality mode for the running session (`docs/milestones.md` 1.6):
+/// Picture quality mode for a running session (`docs/milestones.md` 1.6):
 /// "auto", "clarity" or "smooth".
 #[tauri::command]
-pub fn set_quality(state: tauri::State<'_, Client>, mode: String) -> Result<(), Failure> {
+pub fn set_quality(
+    state: tauri::State<'_, Client>,
+    session: String,
+    mode: String,
+) -> Result<(), Failure> {
     #[cfg(all(windows, feature = "dev-lan"))]
     {
         use rapport_protocol::v1::QualityMode;
+        let id = parse_session(&session)?;
         let mode = match mode.as_str() {
             "auto" => QualityMode::QualityAuto,
             "clarity" => QualityMode::QualityClarity,
             "smooth" => QualityMode::QualitySmooth,
             _ => return Err(Failure::with(Reason::Internal, "unknown quality mode")),
         };
-        if let Some(a) = state.active.lock().map_err(internal)?.as_ref() {
+        if let Some(a) = state.sessions.lock().map_err(internal)?.get(&id) {
             a.send(crate::session::ToNet::Quality(mode));
         }
     }
     #[cfg(not(all(windows, feature = "dev-lan")))]
-    let _ = (state, mode);
+    let _ = (state, session, mode);
     Ok(())
 }
 
+/// A session ID as the UI sees it: 32 lowercase hex digits, opaque there.
+#[cfg(all(windows, feature = "dev-lan"))]
+pub fn session_hex(id: &SessionId) -> String {
+    to_hex(id.as_bytes())
+}
+
+#[cfg(all(windows, feature = "dev-lan"))]
+fn parse_session(s: &str) -> Result<SessionId, Failure> {
+    from_hex(s)
+        .and_then(|b| SessionId::from_bytes(&b).ok())
+        .ok_or_else(|| Failure::with(Reason::Internal, "malformed session id"))
+}
+
+#[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
+fn to_hex(bytes: &[u8; 16]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Exactly 32 hex digits (either case); anything else is refused.
+#[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
+fn from_hex(s: &str) -> Option<[u8; 16]> {
+    let s = s.as_bytes();
+    if s.len() != 32 {
+        return None;
+    }
+    let digit = |c: u8| char::from(c).to_digit(16);
+    let mut out = [0u8; 16];
+    for (o, [hi, lo]) in out.iter_mut().zip(s.as_chunks::<2>().0) {
+        *o = u8::try_from(digit(*hi)? * 16 + digit(*lo)?).ok()?;
+    }
+    Some(out)
+}
+
+#[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
 pub fn internal(e: impl std::fmt::Display) -> Failure {
     Failure::with(Reason::Internal, e)
 }
@@ -221,6 +280,30 @@ mod tests {
         assert_eq!(v["detail"], "bad fingerprint");
         let v = serde_json::to_value(Failure::new(Reason::Internal)).expect("serializes");
         assert!(v["detail"].is_null());
+    }
+
+    #[test]
+    fn session_ids_round_trip_as_hex() {
+        let id: [u8; 16] = std::array::from_fn(|i| (i as u8) * 17);
+        let hex = to_hex(&id);
+        assert_eq!(hex, "00112233445566778899aabbccddeeff");
+        assert_eq!(from_hex(&hex), Some(id));
+        assert_eq!(from_hex(&hex.to_uppercase()), Some(id));
+    }
+
+    #[test]
+    fn malformed_session_ids_are_refused() {
+        for bad in [
+            "",
+            "00",
+            "00112233445566778899aabbccddeef",
+            "00112233445566778899aabbccddeeff00",
+            "0011223344556677889gaabbccddeeff",
+            "+0112233445566778899aabbccddeeff",
+            "00112233445566778899aabbccddeeé",
+        ] {
+            assert_eq!(from_hex(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

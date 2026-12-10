@@ -1,14 +1,14 @@
 import { useLocalization } from "@fluent/react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useState } from "react";
-import type { Failure } from "./api";
+import type { Failure, SessionId } from "./api";
 import { ConnectPage } from "./ConnectPage";
 import { EndedPage } from "./EndedPage";
 import { SessionView } from "./SessionView";
 
 type Page =
   | { kind: "connect" }
-  | { kind: "session"; host: string; viewOnly: boolean }
+  | { kind: "session"; session: SessionId; host: string; viewOnly: boolean }
   | { kind: "ended"; failure: Failure; duringSession: boolean };
 
 export function App() {
@@ -23,13 +23,17 @@ export function App() {
     case "connect":
       return (
         <ConnectPage
-          onConnected={(host, viewOnly) => setPage({ kind: "session", host, viewOnly })}
+          onConnected={(session, host, viewOnly) =>
+            setPage({ kind: "session", session, host, viewOnly })
+          }
           onFailed={(failure) => setPage({ kind: "ended", failure, duringSession: false })}
         />
       );
     case "session":
       return (
         <SessionView
+          key={page.session}
+          session={page.session}
           host={page.host}
           viewOnly={page.viewOnly}
           onEnded={(failure) => setPage({ kind: "ended", failure, duringSession: true })}

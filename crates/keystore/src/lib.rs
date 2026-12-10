@@ -12,6 +12,11 @@
 //! user-scope files.
 //!
 //! Secrets never pass through `Debug` or error messages.
+//!
+//! The crate also owns the rest of the local data that agent and controller
+//! share (`docs/stage2-client-design.md` §12 decision 2): where the data
+//! directory is ([`data_dir`]), its folder permissions ([`acl`]) and the
+//! daily log files ([`logging`]).
 
 use std::collections::HashMap;
 use std::fs;
@@ -22,8 +27,11 @@ use std::sync::Mutex;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+pub mod acl;
+pub mod data_dir;
 #[cfg(windows)]
 mod dpapi;
+pub mod logging;
 
 /// The secrets Rapport stores. A closed set: names are never built from
 /// input, so they cannot point outside the store's directory.

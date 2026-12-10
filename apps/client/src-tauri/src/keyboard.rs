@@ -4,7 +4,9 @@
 //! locally. Ctrl+Alt+Home gives the keyboard back (milestones 1.7).
 //!
 //! The hook runs in a helper process: this executable started again with
-//! `--keyboard-hook`. While a process hosting WebView2 owns a low-level
+//! `--keyboard-hook`. There is one helper for the whole process, whatever
+//! the number of sessions; its keys go to the session whose video window
+//! has the focus (`keyroute`, `docs/stage2-client-design.md` §8.2). While a process hosting WebView2 owns a low-level
 //! keyboard hook and is in the foreground, Windows calls no low-level hook at
 //! all, its own or anyone else's; without one in the process, hooks work.
 //! Measured on Windows 11 (2026-12-04): an in-process hook saw 0 of 2 test
@@ -20,14 +22,16 @@
 //! On the release shortcut the helper posts [`WM_RELEASE_KEYBOARD`] to the
 //! video window. Nothing here logs which key was pressed (AGENTS.md section 6).
 
+use crate::keyroute::{KeySink, KeyboardRouter};
 use crate::session::ToNet;
+use rapport_crypto::SessionId;
 use rapport_input::keymap::{pc_to_hid, special};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use tokio::sync::mpsc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -61,29 +65,45 @@ mod hid {
     pub const NUM_LOCK: u32 = 0x53;
 }
 
-/// The top-level and video windows (as integers: HWND is not `Send`). Set in
-/// the main process by `KeyboardHook::start`, in the helper by `on`.
+/// The capture target in the helper process (as integers: HWND is not
+/// `Send`), set by `on`. One pair: the helper captures for one window at a
+/// time.
 static ROOT: AtomicIsize = AtomicIsize::new(0);
 static VIDEO: AtomicIsize = AtomicIsize::new(0);
 
 // ---------------------------------------------------------------- main side
 
-/// The helper's standard input, while a helper runs.
-static HELPER_IN: Mutex<Option<ChildStdin>> = Mutex::new(None);
+impl KeySink for mpsc::UnboundedSender<ToNet> {
+    fn key(&self, hid: u32, down: bool) {
+        let _ = self.send(ToNet::Key { hid, down });
+    }
+}
+
+type Router = KeyboardRouter<SessionId, mpsc::UnboundedSender<ToNet>>;
+
+/// Which session gets the hook's keys (design §8.2).
+static ROUTER: LazyLock<Mutex<Router>> = LazyLock::new(Mutex::default);
+
+/// The one helper process, while any session takes keys.
+static HELPER: Mutex<Option<Helper>> = Mutex::new(None);
+
+fn router() -> MutexGuard<'static, Router> {
+    ROUTER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn helper() -> MutexGuard<'static, Option<Helper>> {
+    HELPER.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The running helper; dropping it ends the helper and removes the hook.
-pub struct KeyboardHook {
+struct Helper {
     child: Child,
+    stdin: Option<ChildStdin>,
     reader: Option<JoinHandle<()>>,
 }
 
-impl KeyboardHook {
-    /// Starts the helper for one session's video window.
-    pub fn start(video: HWND, net: mpsc::UnboundedSender<ToNet>) -> Option<Self> {
-        // SAFETY: reading the top-level ancestor of our own window.
-        let root = unsafe { GetAncestor(video, GA_ROOT) };
-        ROOT.store(root.0 as isize, Ordering::SeqCst);
-        VIDEO.store(video.0 as isize, Ordering::SeqCst);
+impl Helper {
+    fn start() -> Option<Self> {
         let exe = std::env::current_exe()
             .inspect_err(|e| tracing::warn!("keyboard helper not started: {e}"))
             .ok()?;
@@ -101,9 +121,6 @@ impl KeyboardHook {
             let _ = child.wait();
             return None;
         };
-        if let Ok(mut h) = HELPER_IN.lock() {
-            *h = Some(stdin);
-        }
         let reader = std::thread::Builder::new()
             .name("rapport-keyboard".into())
             .spawn(move || {
@@ -111,7 +128,7 @@ impl KeyboardHook {
                     let Ok(line) = line else { break };
                     match parse_key_line(&line) {
                         Some((hid, down)) => {
-                            let _ = net.send(ToNet::Key { hid, down });
+                            router().key(hid, down);
                         }
                         None => tracing::warn!("keyboard helper: unexpected message ignored"),
                     }
@@ -119,16 +136,26 @@ impl KeyboardHook {
             })
             .ok();
         tracing::debug!("keyboard helper started");
-        Some(Self { child, reader })
+        Some(Self {
+            child,
+            stdin: Some(stdin),
+            reader,
+        })
+    }
+
+    fn send(&mut self, line: &str) {
+        if let Some(stdin) = self.stdin.as_mut()
+            && let Err(e) = stdin.write_all(line.as_bytes())
+        {
+            tracing::warn!("keyboard helper unreachable: {e}");
+        }
     }
 }
 
-impl Drop for KeyboardHook {
+impl Drop for Helper {
     fn drop(&mut self) {
         // Closing its input makes the helper exit; kill covers a stuck one.
-        if let Ok(mut h) = HELPER_IN.lock() {
-            *h = None;
-        }
+        self.stdin = None;
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(r) = self.reader.take() {
@@ -138,23 +165,62 @@ impl Drop for KeyboardHook {
     }
 }
 
-/// Called by the video window on WM_SETFOCUS / WM_KILLFOCUS.
-pub fn set_active(active: bool) {
-    tracing::debug!("keyboard capture {}", if active { "on" } else { "off" });
-    let line = if active {
-        format!(
-            "on {} {}\n",
-            ROOT.load(Ordering::SeqCst),
-            VIDEO.load(Ordering::SeqCst)
-        )
-    } else {
-        String::from("off\n")
+/// A session that takes keys (not view-only). Starts the helper with the
+/// first one. Returns false if the hook cannot run: keys then reach the
+/// session only through its window (no system shortcuts).
+pub fn register(session: SessionId, net: mpsc::UnboundedSender<ToNet>) -> bool {
+    let mut h = helper();
+    if h.is_none() {
+        *h = Helper::start();
+    }
+    if h.is_none() {
+        return false;
+    }
+    router().add(session, net);
+    true
+}
+
+/// The session ended (UI thread, before its window is destroyed). Stops
+/// the helper after the last one.
+pub fn unregister(session: SessionId) {
+    let (had_focus, empty) = {
+        let mut r = router();
+        (r.remove(session), r.is_empty())
     };
-    if let Ok(mut h) = HELPER_IN.lock()
-        && let Some(stdin) = h.as_mut()
-        && let Err(e) = stdin.write_all(line.as_bytes())
-    {
-        tracing::warn!("keyboard helper unreachable: {e}");
+    let mut h = helper();
+    if had_focus && let Some(helper) = h.as_mut() {
+        helper.send("off\n");
+    }
+    // Dropped outside both locks: its reader thread takes the router lock.
+    let stopped = if empty { h.take() } else { None };
+    drop(h);
+    drop(stopped);
+}
+
+/// Called by a session's video window on WM_SETFOCUS (`Some`) and
+/// WM_KILLFOCUS (`None`). Focus leaves one window before it reaches the
+/// next, so the keys held for the old session are released first.
+pub fn set_focus(target: Option<(SessionId, HWND)>) {
+    tracing::debug!(
+        "keyboard capture {}",
+        if target.is_some() { "on" } else { "off" }
+    );
+    let session = target.map(|(s, _)| s);
+    let taken = {
+        let mut r = router();
+        r.focus(session);
+        r.focused().is_some()
+    };
+    let line = match target {
+        Some((_, video)) if taken => {
+            // SAFETY: reading the top-level ancestor of our own window.
+            let root = unsafe { GetAncestor(video, GA_ROOT) };
+            format!("on {} {}\n", root.0 as isize, video.0 as isize)
+        }
+        _ => String::from("off\n"),
+    };
+    if let Some(helper) = helper().as_mut() {
+        helper.send(&line);
     }
 }
 

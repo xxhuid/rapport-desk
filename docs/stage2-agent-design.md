@@ -416,7 +416,7 @@ pub struct Subscription {
 - `--console` 参数：附加到启动它的控制台（没有就新开一个），日志同时输出到那里。调试构建始终有控制台。
 
 **日志**
-- 自己写一个按天分文件的写入器（`logging.rs`），不引入 `tracing-appender`（第 10 节决定 4 的调整）：要同时限制天数和总量，`tracing-appender` 只能按个数保留。
+- 自己写一个按天分文件的写入器（`logging.rs`，2.6 起与控制端共用，移到 `crates/keystore`），不引入 `tracing-appender`（第 10 节决定 4 的调整）：要同时限制天数和总量，`tracing-appender` 只能按个数保留。
 - 文件 `logs\agent-YYYY-MM-DD.log`（UTC 日期，行内时间也是 UTC），在数据目录下（4.1；默认 `<程序所在目录>\data\machine\logs\`）。保留 14 天且总量不超过 50 MB：当天的文件最多 10 MB，写满后记一行说明并停写；换天时删掉超出天数的旧文件，再从最旧的删起，直到之前各天合计不超过 40 MB。磁盘写满等错误不影响 agent 运行。
 - 真机测试时把这个目录打包发回。
 - 只记元数据：设备 ID、会话 ID、消息类型、结果码、耗时。

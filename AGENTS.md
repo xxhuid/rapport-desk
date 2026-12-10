@@ -20,7 +20,7 @@
 | 被控端 Agent | Windows | macOS、Linux（X11） |
 
 - 每台电脑装同一个客户端，**既能控制别人、也能被控制**。
-- 平台相关代码只允许出现在 `capture`、`encoder`、`decoder`、`input`、`keystore`（机密存储）、`ipc`（本机命名管道）、`agent`（服务宿主部分）和 `apps/client` 的平台适配层，用 trait + `#[cfg(target_os = ...)]` 隔离。其他 crate 必须能在三个平台上编译。
+- 平台相关代码只允许出现在 `capture`、`encoder`、`decoder`、`input`、`keystore`（机密存储、目录权限）、`ipc`（本机命名管道）、`agent`（服务宿主部分）和 `apps/client` 的平台适配层，用 trait + `#[cfg(target_os = ...)]` 隔离。其他 crate 必须能在三个平台上编译。
 - CI 从第一天起在 Windows / macOS / Linux 三平台构建（未实现的平台模块返回 `Unsupported` 错误即可，但必须能编译）。
 
 ## 3. 技术栈
@@ -58,7 +58,7 @@ rapport-desk/
 │   ├── encoder/         # 硬件编码 + OpenH264
 │   ├── decoder/         # 控制端解码 + 原生显示（ADR 0002）
 │   ├── input/           # 键鼠注入（按平台）
-│   ├── keystore/        # 机密存储 SecretStore（按平台：Windows DPAPI）
+│   ├── keystore/        # 本地数据：机密存储 SecretStore（按平台：Windows DPAPI）、数据目录、目录权限、日志文件
 │   ├── ipc/             # 本机 IPC：控制端 ↔ 被控端（Windows 命名管道）
 │   ├── agent/           # 被控端：系统服务 + 工作进程
 │   ├── controller/      # 控制端连接：本机被控端通道、控制端密钥、地址簿、连接流程

@@ -11,10 +11,12 @@ import {
   setQuality,
   type Failure,
   type QualityMode,
+  type SessionId,
   type Stats,
 } from "./api";
 
 interface Props {
+  session: SessionId;
   host: string;
   viewOnly: boolean;
   onEnded: (failure: Failure) => void;
@@ -24,7 +26,7 @@ interface Props {
 // The remote screen is a native child window drawn by Rust on top of this
 // page (ADR 0002). Only the toolbar's rectangle is cut out of it, so the
 // toolbar must report where it is whenever it moves or changes size.
-export function SessionView({ host, viewOnly, onEnded: ended, onClosed }: Props) {
+export function SessionView({ session, host, viewOnly, onEnded: ended, onClosed }: Props) {
   const toolbar = useRef<HTMLDivElement>(null);
   const [stats, setStats] = useState<Stats | null>(null);
   const [showStats, setShowStats] = useState(true);
@@ -36,19 +38,19 @@ export function SessionView({ host, viewOnly, onEnded: ended, onClosed }: Props)
 
   useEffect(() => {
     const subs = [
-      onStats(setStats),
-      onSecureDesktop(setSecureDesktop),
-      onEnded((f) => {
+      onStats(session, setStats),
+      onSecureDesktop(session, setSecureDesktop),
+      onEnded(session, (f) => {
         if (!closing.current) ended(f);
       }),
     ];
     // Window activation and focus taken by WebView2 are handled in Rust
     // (video.rs), which also honours Ctrl+Alt+Home.
-    void focusVideo();
+    void focusVideo(session);
     return () => {
       for (const s of subs) void s.then((unlisten) => unlisten());
     };
-  }, [ended]);
+  }, [session, ended]);
 
   useEffect(() => {
     if (!showHint) return;
@@ -62,7 +64,7 @@ export function SessionView({ host, viewOnly, onEnded: ended, onClosed }: Props)
     const report = () => {
       const r = el.getBoundingClientRect();
       const k = window.devicePixelRatio;
-      void setOverlay([
+      void setOverlay(session, [
         {
           x: Math.floor(r.left * k),
           y: Math.floor(r.top * k),
@@ -79,13 +81,13 @@ export function SessionView({ host, viewOnly, onEnded: ended, onClosed }: Props)
       ro.disconnect();
       window.removeEventListener("resize", report);
     };
-  }, []);
+  }, [session]);
 
   const toggleFullscreen = async () => {
     const w = getCurrentWindow();
     await w.setFullscreen(!(await w.isFullscreen()));
     setFullscreen(await w.isFullscreen());
-    void focusVideo();
+    void focusVideo(session);
   };
 
   const cycleQuality = () => {
@@ -96,15 +98,15 @@ export function SessionView({ host, viewOnly, onEnded: ended, onClosed }: Props)
     };
     const mode = next[quality];
     setQualityMode(mode);
-    void setQuality(mode);
-    void focusVideo();
+    void setQuality(session, mode);
+    void focusVideo(session);
   };
 
   const hangUp = async () => {
     closing.current = true;
     const w = getCurrentWindow();
     if (await w.isFullscreen()) await w.setFullscreen(false);
-    await disconnect();
+    await disconnect(session);
     onClosed();
   };
 
@@ -146,7 +148,7 @@ export function SessionView({ host, viewOnly, onEnded: ended, onClosed }: Props)
           className={showStats ? "toggle on" : "toggle"}
           onClick={() => {
             setShowStats(!showStats);
-            void focusVideo();
+            void focusVideo(session);
           }}
         >
           <Localized id="toolbar-stats">
