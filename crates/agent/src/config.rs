@@ -83,6 +83,8 @@ impl AgentConfig {
 
     /// Turns autostart on or off in the file (the tray's menu item). Only the
     /// `autostart` line changes; comments and other settings stay.
+    // Only the Windows tray has the menu item yet.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_autostart(path: &Path, on: bool) -> Result<(), ConfigError> {
         let shown = path.display().to_string();
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
@@ -109,6 +111,7 @@ impl AgentConfig {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn with_autostart(text: &str, on: bool) -> String {
     let line = format!("autostart = {on}");
     let mut found = false;
