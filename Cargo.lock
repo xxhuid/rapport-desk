@@ -3852,6 +3852,7 @@ version = "0.2.0"
 dependencies = [
  "tempfile",
  "thiserror 2.0.21",
+ "tracing-subscriber",
  "windows-sys 0.101.0",
  "zeroize",
 ]
