@@ -1,10 +1,13 @@
 //! `agent.toml`: user-editable settings, no secrets
 //! (`docs/stage2-agent-design.md` §4.1, §5.1).
 
+use std::fmt;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use rapport_protocol::invite::InviteCode;
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::signal::url::{self, Endpoint};
 
@@ -17,6 +20,11 @@ signal_urls = []
 
 # Start the agent when this user signs in.
 autostart = true
+
+# Invite code for this computer's first registration, from the signaling
+# server's administrator (only needed once). Removed from this file
+# automatically after it has been used.
+# invite_code = "XXXX-XXXX-XXXX-XXXX"
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +34,26 @@ pub struct AgentConfig {
     pub signal_urls: Vec<String>,
     #[serde(default = "default_true")]
     pub autostart: bool,
+    /// ADR 0004; read when registering ([`Self::read_invite_code`]).
+    #[serde(default, skip_serializing)]
+    pub invite_code: Option<InviteField>,
+}
+
+/// `invite_code` as written in the file: a secret, never printed. Kept as
+/// text so a mistyped code does not stop the agent from starting.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InviteField(Zeroizing<String>);
+
+impl<'de> Deserialize<'de> for InviteField {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Self(Zeroizing::new(String::deserialize(d)?)))
+    }
+}
+
+impl fmt::Debug for InviteField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
 }
 
 fn default_true() -> bool {
@@ -102,6 +130,46 @@ impl AgentConfig {
         })
     }
 
+    /// The invite code in the file at `path`: `Ok(None)` if there is none
+    /// (or it is empty), `Err` if the file cannot be read or the code is
+    /// malformed.
+    pub fn read_invite_code(path: &Path) -> Result<Option<InviteCode>, String> {
+        let text = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| e.to_string())?);
+        let cfg = Self::parse(&text)?;
+        match cfg.invite_code {
+            None => Ok(None),
+            Some(InviteField(raw)) if raw.trim().is_empty() => Ok(None),
+            Some(InviteField(raw)) => InviteCode::parse(&raw)
+                .map(Some)
+                .ok_or_else(|| "invite_code is not a valid invite code".to_owned()),
+        }
+    }
+
+    /// Removes the `invite_code` line once the code has been used; comments
+    /// and other settings stay.
+    pub fn clear_invite_code(path: &Path) -> Result<(), ConfigError> {
+        let shown = path.display().to_string();
+        let text =
+            Zeroizing::new(
+                std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+                    path: shown.clone(),
+                    source,
+                })?,
+            );
+        let new = without_invite_code(&text);
+        if new.as_str() == text.as_str() {
+            return Ok(());
+        }
+        Self::parse(&new).map_err(|message| ConfigError::Invalid {
+            path: shown.clone(),
+            message,
+        })?;
+        std::fs::write(path, new.as_bytes()).map_err(|source| ConfigError::Io {
+            path: shown,
+            source,
+        })
+    }
+
     /// The signaling addresses, validated.
     pub fn endpoints(&self) -> Result<Vec<Endpoint>, String> {
         self.signal_urls
@@ -109,6 +177,21 @@ impl AgentConfig {
             .map(|u| url::parse(u).map_err(|e| format!("signal_urls: {u}: {e}")))
             .collect()
     }
+}
+
+fn without_invite_code(text: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(text.len()));
+    for l in text.lines() {
+        let key = l.trim_start();
+        let is_invite = key
+            .strip_prefix("invite_code")
+            .is_some_and(|rest| rest.trim_start().starts_with('='));
+        if !is_invite {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -161,6 +244,51 @@ mod tests {
         std::fs::write(&path, "signal_urls = [\"wss://s.example/v1/ws\"]\n").unwrap();
         let cfg = AgentConfig::load_or_create(&path).unwrap();
         assert_eq!(cfg.signal_urls.len(), 1);
+    }
+
+    #[test]
+    fn invite_code_is_read_and_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        AgentConfig::load_or_create(&path).unwrap();
+        // The template only mentions it in a comment.
+        assert_eq!(AgentConfig::read_invite_code(&path).unwrap(), None);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!("{text}invite_code = \"abcd-efgh-2345-6789\"\n"),
+        )
+        .unwrap();
+        let code = AgentConfig::read_invite_code(&path).unwrap().unwrap();
+        assert_eq!(code.as_str(), "ABCDEFGH23456789");
+        let cfg = AgentConfig::load_or_create(&path).unwrap();
+        assert!(!format!("{cfg:?}").contains("abcd"));
+
+        AgentConfig::clear_invite_code(&path).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(!after.contains("abcd"));
+        assert!(after.contains("# invite_code = \"XXXX"));
+        assert!(after.contains("autostart = true"));
+        assert_eq!(AgentConfig::read_invite_code(&path).unwrap(), None);
+        // Nothing to clear: the file is left alone.
+        AgentConfig::clear_invite_code(&path).unwrap();
+    }
+
+    #[test]
+    fn malformed_or_empty_invite_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        std::fs::write(&path, "invite_code = \"ABC\"\n").unwrap();
+        // The agent still starts; only registering reports the problem.
+        assert!(AgentConfig::load_or_create(&path).is_ok());
+        assert!(AgentConfig::read_invite_code(&path).is_err());
+        std::fs::write(&path, "invite_code = \" \"\n").unwrap();
+        assert_eq!(AgentConfig::read_invite_code(&path).unwrap(), None);
+        assert_eq!(
+            without_invite_code("a = 1\n  invite_code= \"x\"\ninvite_codes = 2\n").as_str(),
+            "a = 1\ninvite_codes = 2\n"
+        );
     }
 
     #[test]

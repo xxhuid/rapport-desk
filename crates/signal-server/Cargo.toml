@@ -23,6 +23,8 @@ rapport-protocol = { version = "0.2.0", path = "../protocol" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 sha1 = "0.11.0"
+sha2 = "0.11.3"
+subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 toml = "1.2.3"

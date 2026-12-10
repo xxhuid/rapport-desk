@@ -34,6 +34,9 @@ struct Options {
     data_dir: Option<PathBuf>,
     /// Started by the Run entry at sign-in (design §8.3).
     autostart: bool,
+    /// For the first registration (ADR 0004); else `invite_code` in
+    /// `agent.toml`.
+    invite: Option<rapport_protocol::invite::InviteCode>,
 }
 
 fn options(args: &[String]) -> Res<Options> {
@@ -45,6 +48,13 @@ fn options(args: &[String]) -> Res<Options> {
                 o.data_dir = Some(it.next().ok_or("--data-dir needs a value")?.into());
             }
             "--autostart" => o.autostart = true,
+            "--invite" => {
+                let raw = it.next().ok_or("--invite needs a value")?;
+                o.invite = Some(
+                    rapport_protocol::invite::InviteCode::parse(raw)
+                        .ok_or("--invite: not a valid invite code (XXXX-XXXX-XXXX-XXXX)")?,
+                );
+            }
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
@@ -103,6 +113,10 @@ pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
         version: version_info(),
         locale: rapport_i18n::system_locale().to_owned(),
         timing: Timing::default(),
+        invite: Arc::new(crate::invite::InviteFile::new(
+            opt.invite,
+            paths.config_file(),
+        )),
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -306,6 +320,9 @@ impl ViewKeeper {
                 ViewStatus::Offline(OfflineReason::UpgradeRequired) => {
                     self.notice(Notice::UpgradeRequired)
                 }
+                ViewStatus::Offline(
+                    r @ (OfflineReason::InviteRequired | OfflineReason::InviteInvalid),
+                ) => self.notice(Notice::Invite(r)),
                 _ => {}
             }
         }
@@ -418,6 +435,10 @@ mod tests {
         assert_eq!(o.data_dir, Some(PathBuf::from("x")));
         assert!(options(&["--data-dir".into()]).is_err());
         assert!(options(&["--bogus".into()]).is_err());
+        let o = options(&["--invite".into(), "abcd-efgh-2345-6789".into()]).unwrap();
+        assert_eq!(o.invite.unwrap().as_str(), "ABCDEFGH23456789");
+        assert!(options(&["--invite".into(), "abc".into()]).is_err());
+        assert!(options(&["--invite".into()]).is_err());
     }
 
     #[test]

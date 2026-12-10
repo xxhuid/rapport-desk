@@ -15,6 +15,7 @@ use rapport_crypto::IdentityKey;
 use rapport_crypto::identity::{sign_login, sign_register};
 use rapport_protocol::MAX_MESSAGE_BYTES;
 use rapport_protocol::device_id::DeviceId;
+use rapport_protocol::invite::InviteCode;
 use rapport_protocol::v1::{
     ClientHello, ErrorCode, Heartbeat, Login, PeerEnvelope, Presence, Register, SignalMessage,
     TurnCredentials, VersionInfo, signal_message::Body,
@@ -45,6 +46,28 @@ pub trait DeviceIdStore: Send + Sync {
     fn set_device_id(&self, id: Option<String>) -> std::io::Result<()>;
 }
 
+/// Where the invite code for a first registration comes from (`--invite`,
+/// `invite_code` in `agent.toml`; ADR 0004). Asked again before every
+/// registration, so a code added later is picked up without a restart.
+pub trait InviteSource: Send + Sync + std::fmt::Debug {
+    fn invite_code(&self) -> Option<InviteCode>;
+    /// A registration that sent this code succeeded: it is used up.
+    fn used(&self);
+}
+
+/// No invite code (tests against open servers).
+#[cfg(test)]
+#[derive(Debug)]
+pub struct NoInvite;
+
+#[cfg(test)]
+impl InviteSource for NoInvite {
+    fn invite_code(&self) -> Option<InviteCode> {
+        None
+    }
+    fn used(&self) {}
+}
+
 #[derive(Debug, Clone)]
 pub struct Timing {
     pub connect: Duration,
@@ -52,8 +75,11 @@ pub struct Timing {
     pub handshake: Duration,
     /// A connection that stayed up this long resets the backoff.
     pub stable_after: Duration,
-    /// Retry interval after `UPGRADE_REQUIRED` / `PROTOCOL_UNSUPPORTED`.
+    /// Retry interval after `UPGRADE_REQUIRED` / `PROTOCOL_UNSUPPORTED`,
+    /// and after `INVITE_REQUIRED` / `INVITE_INVALID` (ADR 0004).
     pub upgrade_retry: Duration,
+    /// While waiting for an invite code: how often to look for a new one.
+    pub invite_poll: Duration,
 }
 
 impl Default for Timing {
@@ -63,6 +89,7 @@ impl Default for Timing {
             handshake: Duration::from_secs(10),
             stable_after: Duration::from_secs(60),
             upgrade_retry: Duration::from_secs(30 * 60),
+            invite_poll: Duration::from_secs(10),
         }
     }
 }
@@ -73,6 +100,7 @@ pub struct ClientConfig {
     pub version: VersionInfo,
     pub locale: String,
     pub timing: Timing,
+    pub invite: Arc<dyn InviteSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +118,10 @@ pub enum OfflineReason {
     Revoked,
     /// This version is too old for the server; retried rarely.
     UpgradeRequired,
+    /// Registering needs an invite code and none was given.
+    InviteRequired,
+    /// The invite code was unknown, expired or used up.
+    InviteInvalid,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -184,6 +216,8 @@ enum Outcome {
     Reregister,
     Revoked,
     UpgradeRequired,
+    /// Registration refused for want of a usable invite code.
+    Invite(OfflineReason),
     /// Another connection logged in with this device key.
     Replaced,
     Shutdown,
@@ -232,6 +266,25 @@ impl Client {
                     self.status
                         .send_replace(Status::Offline(OfflineReason::UpgradeRequired));
                     Some(self.cfg.timing.upgrade_retry)
+                }
+                Outcome::Invite(reason) => {
+                    // Not retried with the same input (§4.2): a new code
+                    // (or `allow-key` on the server, checked rarely) is
+                    // needed first.
+                    tracing::warn!(
+                        "signaling: {ep} refused the registration: {}",
+                        if reason == OfflineReason::InviteRequired {
+                            "an invite code is required (--invite, or invite_code in agent.toml)"
+                        } else {
+                            "the invite code is not valid, expired or used up"
+                        }
+                    );
+                    self.status.send_replace(Status::Offline(reason));
+                    let sent = self.cfg.invite.invite_code();
+                    if !self.wait_for_new_invite(sent).await {
+                        return;
+                    }
+                    None
                 }
                 Outcome::Reregister => {
                     tracing::warn!("signaling: {ep} does not know this device; registering again");
@@ -300,6 +353,29 @@ impl Client {
         }
     }
 
+    /// Waits `upgrade_retry`, or less once the invite source yields a code
+    /// other than `sent`. `false` when every handle is dropped.
+    async fn wait_for_new_invite(&mut self, sent: Option<InviteCode>) -> bool {
+        let until = Instant::now() + self.cfg.timing.upgrade_retry;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            if !self
+                .wait_for_shutdown(Some(left.min(self.cfg.timing.invite_poll)))
+                .await
+            {
+                return false;
+            }
+            let now = self.cfg.invite.invite_code();
+            if now.is_some() && now != sent {
+                tracing::info!("signaling: a new invite code was given; registering");
+                return true;
+            }
+        }
+    }
+
     async fn emit(&self, ev: SignalEvent) -> bool {
         self.events.send(ev).await.is_ok()
     }
@@ -355,6 +431,11 @@ impl Client {
 
         let pk = self.key.public_key().to_bytes().to_vec();
         let known = self.ids.device_id();
+        let invite = if known.is_none() {
+            self.cfg.invite.invite_code()
+        } else {
+            None
+        };
         let request = match &known {
             Some(id) => Body::Login(Login {
                 device_id: id.clone(),
@@ -370,7 +451,10 @@ impl Client {
                     .map_err(|e| Outcome::Failed(e.to_string()))?
                     .to_bytes()
                     .to_vec(),
-                invite_code: String::new(),
+                invite_code: invite
+                    .as_ref()
+                    .map(|c| c.as_str().to_owned())
+                    .unwrap_or_default(),
             }),
         };
         send(ws, request).await.map_err(Outcome::Failed)?;
@@ -389,6 +473,11 @@ impl Client {
                     return Err(Outcome::Failed(
                         "server assigned an invalid device ID".into(),
                     ));
+                }
+                if invite.is_some() {
+                    // Also when the server knew the key and used nothing:
+                    // the code did its job either way.
+                    self.cfg.invite.used();
                 }
                 let previous = self.previous_id.take();
                 if let Err(e) = self.ids.set_device_id(Some(r.device_id.clone())) {
@@ -490,6 +579,8 @@ fn refusal(code: ErrorCode) -> Outcome {
         ErrorCode::DeviceUnknown | ErrorCode::DeviceKeyMismatch => Outcome::Reregister,
         ErrorCode::DeviceRevoked => Outcome::Revoked,
         ErrorCode::UpgradeRequired | ErrorCode::ProtocolUnsupported => Outcome::UpgradeRequired,
+        ErrorCode::InviteRequired => Outcome::Invite(OfflineReason::InviteRequired),
+        ErrorCode::InviteInvalid => Outcome::Invite(OfflineReason::InviteInvalid),
         other => Outcome::Failed(format!("refused: {}", other.as_str_name())),
     }
 }

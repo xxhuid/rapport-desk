@@ -22,9 +22,10 @@ use tokio::time::{sleep_until, timeout, timeout_at};
 use crate::config::Version;
 use crate::hub::{Hub, Inbox, Outbound, Outbox, Reject, canonical_device_id};
 use crate::ids;
+use crate::invite;
 use crate::limits::TokenBucket;
 use crate::net::limit_key;
-use crate::store::{Store, StoreError, run_blocking};
+use crate::store::{Admitted, Registration, Store, StoreError, run_blocking};
 
 const NONCE_LEN: usize = 32;
 /// A frame the client has not taken within this time ends the connection,
@@ -318,7 +319,13 @@ impl Conn {
         Ok(())
     }
 
-    async fn register(&mut self, msg: Register, nonce: &[u8]) -> Result<String, Reject> {
+    async fn register(&mut self, mut msg: Register, nonce: &[u8]) -> Result<String, Reject> {
+        // A secret (ADR 0004): only its hash goes further, and the string
+        // is wiped when this function returns.
+        let code = zeroize::Zeroizing::new(std::mem::take(&mut msg.invite_code));
+        let admission = invite::admission(self.hub.config.registration, &code);
+        drop(code);
+        // Every attempt counts, invite errors included (§4.2).
         self.hub
             .register_limit
             .check(&limit_key(self.ip), Instant::now())
@@ -337,14 +344,22 @@ impl Conn {
         let pk_bytes = pk.to_bytes();
         let now_s = unix_now_s();
         let result = run_blocking(&self.hub.store, move |s| {
-            let id = s.register(&pk_bytes, now_s, &mut || {
+            let reg = s.register(&pk_bytes, &admission, now_s, &mut || {
                 ids::new_device_id().ok().map(|id| id.as_str().to_owned())
             })?;
-            let revoked = s.device(&id)?.is_some_and(|d| d.revoked);
-            Ok((id, revoked))
+            let revoked = s.device(reg.device_id())?.is_some_and(|d| d.revoked);
+            Ok((reg, revoked))
         })
         .await;
-        let (id, revoked) = result.map_err(|e| match e {
+        let (reg, revoked) = result.map_err(|e| match e {
+            StoreError::InviteRequired => {
+                tracing::info!(ip = %self.ip, "registration without an invite code");
+                Reject::fatal(ErrorCode::InviteRequired, "invite required")
+            }
+            StoreError::InviteInvalid => {
+                tracing::info!(ip = %self.ip, "registration with an unusable invite code");
+                Reject::fatal(ErrorCode::InviteInvalid, "invite invalid")
+            }
             StoreError::IdExhausted => {
                 tracing::error!("device ID allocation exhausted its retries");
                 Reject::fatal(ErrorCode::IdExhausted, "id exhausted")
@@ -357,7 +372,27 @@ impl Conn {
         if revoked {
             return Err(Reject::fatal(ErrorCode::DeviceRevoked, "revoked"));
         }
-        tracing::info!(ip = %self.ip, device = %id, "registered");
+        let id = match reg {
+            Registration::Existing(id) => {
+                tracing::info!(ip = %self.ip, device = %id, "registered again (known key)");
+                id
+            }
+            Registration::New { device_id, how } => {
+                match how {
+                    Admitted::Open => {
+                        tracing::info!(ip = %self.ip, device = %device_id, "registered");
+                    }
+                    Admitted::AllowedKey => tracing::info!(
+                        ip = %self.ip, device = %device_id, "registered (allowed key)"
+                    ),
+                    Admitted::Invite { hash_prefix } => tracing::info!(
+                        ip = %self.ip, device = %device_id, invite = %hash_prefix,
+                        "registered with invite"
+                    ),
+                }
+                device_id
+            }
+        };
         self.send(&SignalMessage {
             body: Some(Body::Registered(Registered {
                 device_id: id.clone(),

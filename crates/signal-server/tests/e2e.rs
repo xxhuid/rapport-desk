@@ -12,8 +12,10 @@ use rapport_protocol::v1::{
     PeerEnvelope, Register, Sealed, SessionEstablished, SignalMessage, TurnRefresh, VersionInfo,
     WatchPresence, peer_envelope, signal_message::Body,
 };
-use rapport_signal_server::config::{Config, FileConfig, Limits, TurnSecret};
+use rapport_signal_server::config::{Config, FileConfig, Limits, RegistrationMode, TurnSecret};
+use rapport_signal_server::invite;
 use rapport_signal_server::server::{self, SUBPROTOCOL};
+use rapport_signal_server::store::NewInvite;
 use rapport_signal_server::store::{SqliteStore, Store};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
@@ -23,7 +25,15 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// A server in open registration mode (most tests are not about invites).
 async fn start(tweak: impl FnOnce(&mut Limits)) -> SocketAddr {
+    start_in(RegistrationMode::Open, tweak).await.0
+}
+
+async fn start_in(
+    mode: RegistrationMode,
+    tweak: impl FnOnce(&mut Limits),
+) -> (SocketAddr, Arc<SqliteStore>) {
     let file: FileConfig = toml::from_str(
         r#"
         database = ":memory:"
@@ -39,11 +49,13 @@ async fn start(tweak: impl FnOnce(&mut Limits)) -> SocketAddr {
     .expect("toml");
     let mut cfg = Config::from_file(file, TurnSecret::new(b"secret".to_vec())).expect("config");
     tweak(&mut cfg.limits);
-    let store: Arc<dyn Store> = Arc::new(SqliteStore::in_memory().expect("db"));
+    cfg.registration = mode;
+    let db = Arc::new(SqliteStore::in_memory().expect("db"));
+    let store: Arc<dyn Store> = db.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(server::serve(cfg, store, listener, std::future::pending()));
-    addr
+    (addr, db)
 }
 
 async fn connect(addr: SocketAddr) -> Ws {
@@ -737,4 +749,130 @@ async fn unauthenticated_flood_is_capped_and_target_stays_online() {
     assert!(capped, "pre-auth traffic was not capped");
     // Y is still connected, and at most 64 KiB (one 60 KiB frame) reached it.
     assert_eq!(heartbeat(&mut y.ws).await, 1);
+}
+
+/// Sends `Register` with `invite_code`; returns the answer.
+async fn try_register(addr: SocketAddr, key: &IdentityKey, invite_code: &str) -> Option<Body> {
+    let mut ws = connect(addr).await;
+    let nonce = hello(&mut ws, version(1, "0.2.0")).await;
+    send(
+        &mut ws,
+        Body::Register(Register {
+            device_pk: key.public_key().to_bytes().to_vec(),
+            signature: sign_register(key, &nonce)
+                .expect("sign")
+                .to_bytes()
+                .to_vec(),
+            invite_code: invite_code.into(),
+        }),
+    )
+    .await;
+    let answer = recv(&mut ws).await;
+    if matches!(answer, Some(Body::Error(_))) {
+        expect_closed(&mut ws).await;
+    }
+    answer
+}
+
+fn error_code(answer: Option<Body>) -> ErrorCode {
+    match answer {
+        Some(Body::Error(e)) => e.code(),
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+fn registered(answer: Option<Body>) -> String {
+    match answer {
+        Some(Body::Registered(r)) => r.device_id,
+        other => panic!("expected Registered, got {other:?}"),
+    }
+}
+
+/// Creates an invite the way the admin command does; returns the code.
+fn new_invite(db: &SqliteStore, uses: u32) -> String {
+    let code = invite::generate().expect("rng");
+    db.create_invite(
+        &NewInvite {
+            hash: invite::hash(&code),
+            uses,
+            expires_at_s: u64::MAX / 2,
+            note: String::new(),
+        },
+        0,
+    )
+    .expect("stored");
+    code.display().to_string()
+}
+
+#[tokio::test]
+async fn invite_mode_needs_a_usable_code() {
+    let (addr, db) = start_in(RegistrationMode::Invite, |l| {
+        l.registrations_per_ip_per_hour = 10;
+    })
+    .await;
+    let code = new_invite(&db, 1);
+    let a = IdentityKey::generate().expect("key");
+    let b = IdentityKey::generate().expect("key");
+
+    assert_eq!(
+        error_code(try_register(addr, &a, "").await),
+        ErrorCode::InviteRequired
+    );
+    assert_eq!(
+        error_code(try_register(addr, &a, "2345-6789-ABCD-EFGH").await),
+        ErrorCode::InviteInvalid
+    );
+    assert_eq!(
+        error_code(try_register(addr, &a, "x").await),
+        ErrorCode::InviteInvalid
+    );
+    // Lower case and without dashes is the same code.
+    let id = registered(try_register(addr, &a, &code.replace('-', "").to_lowercase()).await);
+
+    // Used up: another device cannot register with it.
+    assert_eq!(
+        error_code(try_register(addr, &b, &code).await),
+        ErrorCode::InviteInvalid
+    );
+    // The registered key gets its ID back without any code.
+    assert_eq!(registered(try_register(addr, &a, "").await), id);
+    // And logs in as usual.
+    let mut ws = login(addr, &a, &id).await;
+    assert!(matches!(recv(&mut ws).await, Some(Body::LoggedIn(l)) if l.device_id == id));
+}
+
+#[tokio::test]
+async fn invite_errors_count_towards_the_registration_limit() {
+    let (addr, db) = start_in(RegistrationMode::Invite, |l| {
+        l.registrations_per_ip_per_hour = 2;
+    })
+    .await;
+    let code = new_invite(&db, 1);
+    let key = IdentityKey::generate().expect("key");
+    assert_eq!(
+        error_code(try_register(addr, &key, "").await),
+        ErrorCode::InviteRequired
+    );
+    assert_eq!(
+        error_code(try_register(addr, &key, "2345-6789-ABCD-EFGH").await),
+        ErrorCode::InviteInvalid
+    );
+    assert_eq!(
+        error_code(try_register(addr, &key, &code).await),
+        ErrorCode::RateLimited
+    );
+    // The refused attempt did not use the invite.
+    assert_eq!(db.invites().expect("list")[0].uses_left, 1);
+}
+
+#[tokio::test]
+async fn an_allowed_key_registers_without_a_code() {
+    let (addr, db) = start_in(RegistrationMode::Invite, |_| {}).await;
+    let key = IdentityKey::generate().expect("key");
+    db.allow_key(&key.public_key().to_bytes(), Some("12345678903"), "", 0)
+        .expect("allowed");
+    assert_eq!(
+        registered(try_register(addr, &key, "").await),
+        "12345678903"
+    );
 }

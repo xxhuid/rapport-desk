@@ -8,6 +8,8 @@ agent-status-online = Online, ready to be controlled
 agent-status-offline = Offline, reconnecting…
 agent-status-revoked = Removed from the server; no longer reachable
 agent-status-upgrade = Update required; not reachable until updated
+agent-status-invite-required = An invite code is needed to go online
+agent-status-invite-invalid = The invite code is not valid, expired or used up
 agent-status-controlled = Being controlled by { $peer }
 
 agent-menu-device-id = Device ID: { $id } (click to copy)
@@ -25,6 +27,9 @@ agent-notice-revoked-title = Device removed
 agent-notice-revoked = The server removed this device. It can no longer be controlled remotely.
 agent-notice-upgrade-title = Update required
 agent-notice-upgrade = This version is too old for the server. Update { app-name } to be reachable again.
+agent-notice-invite-title = Invite code needed
+agent-notice-invite-required = The first time this computer goes online it needs an invite code from the server's administrator. Put it in invite_code in agent.toml in the data folder, or start with --invite.
+agent-notice-invite-invalid = The invite code is not valid, expired or used up. Ask the server's administrator for a new one and put it in invite_code in agent.toml.
 
 agent-already-running = { app-name } is already running on this computer.
 agent-start-failed = { app-name } could not start: { $error }
