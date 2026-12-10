@@ -8,7 +8,12 @@
 
 mod commands;
 #[cfg(all(windows, feature = "dev-lan"))]
+mod dev_lan;
+#[cfg(all(windows, feature = "dev-lan"))]
 mod keyboard;
+// Used by `keyboard` (Windows, dev-lan); tested on every platform.
+#[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
+mod keyroute;
 mod process;
 #[cfg(all(windows, feature = "dev-lan"))]
 mod session;

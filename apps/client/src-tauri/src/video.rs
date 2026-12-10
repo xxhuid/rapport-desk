@@ -6,11 +6,17 @@
 //! While the window has keyboard focus, `keyboard` captures system
 //! shortcuts for the remote computer.
 //!
+//! One window per session (`docs/stage2-client-design.md` §8.1): the
+//! windows are kept by session ID, and the window procedure finds its
+//! session from its own handle. Stage 2 shows one session at a time; with
+//! several, each would get a top-level window, with no change here.
+//!
 //! Everything except `render_loop` runs on the main (UI) thread.
 
-use crate::commands::Rect;
-use crate::keyboard::{self, KeyboardHook, WM_RELEASE_KEYBOARD};
-use crate::session::{Stats, ToNet, ToRender, VideoSize};
+use crate::commands::{Rect, session_hex};
+use crate::keyboard::{self, WM_RELEASE_KEYBOARD};
+use crate::session::{STATS_EVENT, Stats, ToNet, ToRender, VideoSize};
+use rapport_crypto::SessionId;
 use rapport_decoder::windows::{MfDecoder, Presenter, create_device};
 use rapport_input::MouseButton;
 use std::cell::RefCell;
@@ -40,6 +46,7 @@ pub struct CursorShape {
 }
 
 struct VideoWindow {
+    session: SessionId,
     hwnd: HWND,
     net: mpsc::UnboundedSender<ToNet>,
     view_only: bool,
@@ -49,8 +56,10 @@ struct VideoWindow {
     cursor: Option<HCURSOR>,
     cursor_hidden: bool,
     buttons_down: u32,
-    /// None in view-only mode: keys then stay with this computer.
-    keyboard: Option<KeyboardHook>,
+    /// Keys go to this session through the process's keyboard hook
+    /// (`keyboard::register`). False in view-only mode: keys then stay with
+    /// this computer.
+    captures: bool,
     /// The keyboard belongs to this computer: set by Ctrl+Alt+Home or a
     /// click on the title bar or frame, cleared by a click on the video.
     /// Kept while the user is in another application, so returning restores
@@ -58,12 +67,42 @@ struct VideoWindow {
     released: bool,
 }
 
-thread_local! {
-    static VIDEO: RefCell<Option<VideoWindow>> = const { RefCell::new(None) };
+#[derive(Default)]
+struct Windows {
+    by_session: HashMap<SessionId, VideoWindow>,
+    /// The session whose video takes the keyboard when the Tauri window is
+    /// activated: the one created or focused last.
+    current: Option<SessionId>,
 }
 
-fn with_video<R>(f: impl FnOnce(&mut VideoWindow) -> R) -> Option<R> {
-    VIDEO.with(|v| v.borrow_mut().as_mut().map(f))
+thread_local! {
+    static VIDEOS: RefCell<Windows> = RefCell::new(Windows::default());
+}
+
+/// Runs `f` on one session's window. Never call Win32 functions that send
+/// messages to our windows (SetFocus, DestroyWindow) inside `f`: the window
+/// procedure would find the windows borrowed.
+fn with_video<R>(session: SessionId, f: impl FnOnce(&mut VideoWindow) -> R) -> Option<R> {
+    VIDEOS.with(|v| v.borrow_mut().by_session.get_mut(&session).map(f))
+}
+
+/// As [`with_video`], for the window procedure.
+fn with_hwnd<R>(hwnd: HWND, f: impl FnOnce(&mut VideoWindow) -> R) -> Option<R> {
+    VIDEOS.with(|v| {
+        v.borrow_mut()
+            .by_session
+            .values_mut()
+            .find(|w| w.hwnd == hwnd)
+            .map(f)
+    })
+}
+
+fn session_of(hwnd: HWND) -> Option<SessionId> {
+    with_hwnd(hwnd, |v| v.session)
+}
+
+fn all_hwnds() -> Vec<HWND> {
+    VIDEOS.with(|v| v.borrow().by_session.values().map(|w| w.hwnd).collect())
 }
 
 fn hwnd_from(raw: isize) -> HWND {
@@ -77,16 +116,16 @@ fn client_size(hwnd: HWND) -> (i32, i32) {
     ((r.right - r.left).max(1), (r.bottom - r.top).max(1))
 }
 
-/// Creates the video window covering the parent's client area.
+/// Creates the session's video window covering the parent's client area.
 /// Returns its handle as an integer so it can cross threads.
 pub fn create(
+    session: SessionId,
     parent: isize,
     net: mpsc::UnboundedSender<ToNet>,
     view_only: bool,
     size: VideoSize,
 ) -> windows::core::Result<isize> {
-    destroy();
-    let net_for_hook = net.clone();
+    destroy(session);
     let parent = hwnd_from(parent);
     // SAFETY: plain Win32 window creation on the UI thread; the class is
     // registered once (a second registration fails harmlessly).
@@ -120,73 +159,94 @@ pub fn create(
         let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         hwnd
     };
-    VIDEO.with(|v| {
-        *v.borrow_mut() = Some(VideoWindow {
-            hwnd,
-            net,
-            view_only,
-            size,
-            overlay: Vec::new(),
-            cursors: HashMap::new(),
-            cursor: None,
-            cursor_hidden: false,
-            buttons_down: 0,
-            keyboard: if view_only {
-                None
-            } else {
-                KeyboardHook::start(hwnd, net_for_hook)
+    // After the window exists: a failed creation leaves nothing registered.
+    let captures = !view_only && keyboard::register(session, net.clone());
+    VIDEOS.with(|v| {
+        let mut v = v.borrow_mut();
+        v.by_session.insert(
+            session,
+            VideoWindow {
+                session,
+                hwnd,
+                net,
+                view_only,
+                size,
+                overlay: Vec::new(),
+                cursors: HashMap::new(),
+                cursor: None,
+                cursor_hidden: false,
+                buttons_down: 0,
+                captures,
+                released: false,
             },
-            released: false,
-        })
+        );
+        v.current = Some(session);
     });
-    if !view_only {
-        // SAFETY: subclassing our own top-level window; removed in `destroy`.
+    if captures {
+        // SAFETY: subclassing our own top-level window; removed in `destroy`
+        // with the last window that captures keys. Setting it again only
+        // replaces the reference data.
         unsafe {
             if let Ok(parent) = GetParent(hwnd) {
                 let _ = SetWindowSubclass(parent, Some(frame_proc), FRAME_SUBCLASS, 0);
             }
         }
     }
-    focus();
+    focus(session);
     Ok(hwnd.0 as isize)
 }
 
-pub fn destroy() {
-    if let Some(v) = VIDEO.with(|v| v.borrow_mut().take()) {
-        // Remove the keyboard hook (and join its thread) before the window
-        // it posts to goes away.
-        drop(v.keyboard);
-        // SAFETY: removing our subclass and destroying our own window and
-        // cursors on the UI thread.
-        unsafe {
-            if let Ok(parent) = GetParent(v.hwnd) {
-                let _ = RemoveWindowSubclass(parent, Some(frame_proc), FRAME_SUBCLASS);
-            }
-            let _ = DestroyWindow(v.hwnd);
-            for c in v.cursors.into_values() {
-                let _ = DestroyCursor(c);
-            }
+/// Destroys the session's video window, if it has one.
+pub fn destroy(session: SessionId) {
+    let Some((v, others_capture)) = VIDEOS.with(|w| {
+        let mut w = w.borrow_mut();
+        let v = w.by_session.remove(&session)?;
+        if w.current == Some(session) {
+            w.current = w.by_session.keys().next().copied();
+        }
+        let others = w.by_session.values().any(|o| o.captures);
+        Some((v, others))
+    }) else {
+        return;
+    };
+    // Out of the router (and the helper stopped after the last session)
+    // before the window the helper posts to goes away.
+    if v.captures {
+        keyboard::unregister(session);
+    }
+    // SAFETY: removing our subclass and destroying our own window and
+    // cursors on the UI thread.
+    unsafe {
+        if v.captures
+            && !others_capture
+            && let Ok(parent) = GetParent(v.hwnd)
+        {
+            let _ = RemoveWindowSubclass(parent, Some(frame_proc), FRAME_SUBCLASS);
+        }
+        let _ = DestroyWindow(v.hwnd);
+        for c in v.cursors.into_values() {
+            let _ = DestroyCursor(c);
         }
     }
 }
 
-/// Keeps the video window the size of the parent's client area.
+/// Keeps every video window the size of its parent's client area.
 pub fn fit_to_parent() {
-    with_video(|v| {
+    for hwnd in all_hwnds() {
         // SAFETY: querying and moving our own child window.
         unsafe {
-            let Ok(parent) = GetParent(v.hwnd) else {
-                return;
+            let Ok(parent) = GetParent(hwnd) else {
+                continue;
             };
             let (w, h) = client_size(parent);
-            let _ = SetWindowPos(v.hwnd, Some(HWND_TOP), 0, 0, w, h, SWP_NOACTIVATE);
+            let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, w, h, SWP_NOACTIVATE);
         }
-        apply_region(v);
-    });
+        with_hwnd(hwnd, |v| apply_region(v));
+    }
 }
 
-pub fn set_overlay(rects: &[Rect]) {
-    with_video(|v| {
+pub fn set_overlay(session: SessionId, rects: &[Rect]) {
+    with_video(session, |v| {
         v.overlay = rects.to_vec();
         apply_region(v);
     });
@@ -210,10 +270,11 @@ fn apply_region(v: &VideoWindow) {
     }
 }
 
-/// Gives the video keyboard focus, unless the user released the keyboard.
-pub fn focus() {
+/// Gives the session's video keyboard focus, unless the user released the
+/// keyboard.
+pub fn focus(session: SessionId) {
     // Not inside `with_video`: SetFocus sends WM_SETFOCUS synchronously.
-    if let Some(Some(hwnd)) = with_video(|v| (!v.released).then_some(v.hwnd)) {
+    if let Some(Some(hwnd)) = with_video(session, |v| (!v.released).then_some(v.hwnd)) {
         // SAFETY: focusing our own window on the UI thread.
         unsafe {
             let _ = SetFocus(Some(hwnd));
@@ -233,7 +294,10 @@ const REFOCUS_DELAY_MS: u32 = 120;
 /// things settle (and after the mouse button is up: an activating click on
 /// the title bar releases the keyboard instead, see `frame_proc`).
 pub fn window_focused() {
-    let Some((hwnd, released)) = with_video(|v| (v.hwnd, v.released)) else {
+    let Some(current) = VIDEOS.with(|v| v.borrow().current) else {
+        return;
+    };
+    let Some((hwnd, released)) = with_video(current, |v| (v.hwnd, v.released)) else {
         return;
     };
     if released {
@@ -262,32 +326,43 @@ extern "system" fn frame_proc(
         msg,
         WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN | WM_NCXBUTTONDOWN
     ) {
-        keyboard_to_this_computer();
+        keyboard_to_this_computer(hwnd);
     }
     // SAFETY: default processing for a window we subclassed.
     unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
 }
 
-fn keyboard_to_this_computer() {
-    let Some(Some(hwnd)) = with_video(|v| {
-        if v.keyboard.is_none() || v.released {
-            return None;
-        }
-        v.released = true;
-        Some(v.hwnd)
-    }) else {
+/// Every video window of `frame` that captures keys gives the keyboard to
+/// this computer.
+fn keyboard_to_this_computer(frame: HWND) {
+    let released: Vec<HWND> = VIDEOS.with(|v| {
+        v.borrow_mut()
+            .by_session
+            .values_mut()
+            .filter(|w| w.captures && !w.released && parent_of(w.hwnd) == Some(frame))
+            .map(|w| {
+                w.released = true;
+                w.hwnd
+            })
+            .collect()
+    });
+    if released.is_empty() {
         return;
-    };
+    }
     tracing::info!("keyboard released to this computer (title bar or frame clicked)");
-    // Outside `with_video`: SetFocus sends WM_KILLFOCUS synchronously.
+    // Outside `VIDEOS`: SetFocus sends WM_KILLFOCUS synchronously.
     // SAFETY: querying and focusing windows of this thread.
     unsafe {
-        if GetFocus() == hwnd
-            && let Ok(parent) = GetParent(hwnd)
-        {
-            let _ = SetFocus(Some(parent));
+        let focused = GetFocus();
+        if released.contains(&focused) {
+            let _ = SetFocus(Some(frame));
         }
     }
+}
+
+fn parent_of(hwnd: HWND) -> Option<HWND> {
+    // SAFETY: plain query; sends no message.
+    unsafe { GetParent(hwnd) }.ok()
 }
 
 fn schedule_refocus(hwnd: HWND) {
@@ -316,7 +391,8 @@ fn refocus_due(hwnd: HWND) {
             GetFocus() == hwnd,
         )
     };
-    if !in_front || has_focus || with_video(|v| v.released).unwrap_or(true) {
+    let session = with_hwnd(hwnd, |v| (!v.released).then_some(v.session)).flatten();
+    if !in_front || has_focus || session.is_none() {
         // SAFETY: stopping our own timer.
         unsafe {
             let _ = KillTimer(Some(hwnd), REFOCUS_TIMER);
@@ -333,24 +409,26 @@ fn refocus_due(hwnd: HWND) {
     // SAFETY: plain query.
     let from = class_of(unsafe { GetFocus() });
     tracing::debug!("video takes the keyboard back from {from:?}");
-    focus();
-}
-
-pub fn add_cursor(shape: &CursorShape) {
-    if let Some(c) = make_cursor(shape.width, shape.height, shape.hotspot, &shape.rgba) {
-        with_video(|v| {
-            if let Some(old) = v.cursors.insert(shape.id, c) {
-                // SAFETY: a cursor we created and no longer reference.
-                unsafe {
-                    let _ = DestroyCursor(old);
-                }
-            }
-        });
+    if let Some(session) = session {
+        focus(session);
     }
 }
 
-pub fn set_cursor(id: u32, visible: bool) {
-    with_video(|v| {
+pub fn add_cursor(session: SessionId, shape: &CursorShape) {
+    if let Some(c) = make_cursor(shape.width, shape.height, shape.hotspot, &shape.rgba) {
+        let unused = with_video(session, |v| v.cursors.insert(shape.id, c)).unwrap_or(Some(c));
+        if let Some(old) = unused {
+            // SAFETY: a cursor we created and no longer reference (replaced,
+            // or the session's window is already gone).
+            unsafe {
+                let _ = DestroyCursor(old);
+            }
+        }
+    }
+}
+
+pub fn set_cursor(session: SessionId, id: u32, visible: bool) {
+    with_video(session, |v| {
         v.cursor_hidden = !visible;
         if let Some(c) = v.cursors.get(&id) {
             v.cursor = Some(*c);
@@ -358,20 +436,24 @@ pub fn set_cursor(id: u32, visible: bool) {
     });
 }
 
-/// Decodes and presents video until the network task drops its sender.
+/// Decodes and presents one session's video until its network task drops
+/// the sender. Each session has its own render thread, decoder and
+/// presenter.
 pub fn render_loop(
+    session: SessionId,
     hwnd: isize,
     rx: std::sync::mpsc::Receiver<ToRender>,
     net: mpsc::UnboundedSender<ToNet>,
     size: VideoSize,
     app: AppHandle,
 ) {
-    if let Err(e) = render(hwnd_from(hwnd), &rx, &net, &size, &app) {
+    if let Err(e) = render(session, hwnd_from(hwnd), &rx, &net, &size, &app) {
         tracing::error!("render: {e}");
     }
 }
 
 fn render(
+    session: SessionId,
     hwnd: HWND,
     rx: &std::sync::mpsc::Receiver<ToRender>,
     net: &mpsc::UnboundedSender<ToNet>,
@@ -432,8 +514,9 @@ fn render(
         if last_stats.elapsed() >= Duration::from_secs(1) {
             let (width, height) = size.get();
             let _ = app.emit(
-                "stats",
+                STATS_EVENT,
                 Stats {
+                    session: session_hex(&session),
                     width,
                     height,
                     fps: f64::from(frames) / last_stats.elapsed().as_secs_f64(),
@@ -463,8 +546,8 @@ fn has_idr(au: &[u8]) -> bool {
     false
 }
 
-fn send(msg: ToNet) {
-    with_video(|v| {
+fn send(hwnd: HWND, msg: ToNet) {
+    with_hwnd(hwnd, |v| {
         if !v.view_only || matches!(msg, ToNet::RequestKeyframe | ToNet::Hangup) {
             let _ = v.net.send(msg);
         }
@@ -491,7 +574,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let extended = (l >> 24) & 1 == 1;
             let vk = (wp.0 & 0xFFFF) as u16;
             if let Some(hid) = keyboard::key_to_hid(scan, extended, vk) {
-                send(ToNet::Key { hid, down });
+                send(hwnd, ToNet::Key { hid, down });
             }
             // Swallowed so Alt/F10 do not open a local menu and Alt+F4 does
             // not close the client: the keys belong to the remote computer.
@@ -499,7 +582,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_MOUSEMOVE => {
             let (x, y) = mouse_point(lp);
-            let video = with_video(|v| v.size.get()).unwrap_or((1920, 1080));
+            let video = with_hwnd(hwnd, |v| v.size.get()).unwrap_or((1920, 1080));
             let (w, h) = client_size(hwnd);
             if x >= 0
                 && y >= 0
@@ -510,7 +593,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     y as u32,
                 )
             {
-                send(ToNet::Move { x: nx, y: ny });
+                send(hwnd, ToNet::Move { x: nx, y: ny });
             }
             LRESULT(0)
         }
@@ -533,14 +616,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
             };
             if down {
-                with_video(|v| v.released = false);
+                with_hwnd(hwnd, |v| v.released = false);
                 // SAFETY: focusing our own window so keys go to the remote
                 // side. Outside `with_video`: this sends WM_SETFOCUS.
                 unsafe {
                     let _ = SetFocus(Some(hwnd));
                 }
             }
-            with_video(|v| {
+            with_hwnd(hwnd, |v| {
                 if down {
                     v.buttons_down += 1;
                     // SAFETY: capturing our own window so drags keep reporting.
@@ -557,7 +640,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                 }
             });
-            send(ToNet::Button { button, down });
+            send(hwnd, ToNet::Button { button, down });
             LRESULT(if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP) {
                 1
             } else {
@@ -567,14 +650,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             let delta = i32::from(((wp.0 >> 16) & 0xFFFF) as u16 as i16);
             if msg == WM_MOUSEWHEEL {
-                send(ToNet::Wheel { dx: 0, dy: delta });
+                send(hwnd, ToNet::Wheel { dx: 0, dy: delta });
             } else {
-                send(ToNet::Wheel { dx: delta, dy: 0 });
+                send(hwnd, ToNet::Wheel { dx: delta, dy: 0 });
             }
             LRESULT(0)
         }
         WM_SETFOCUS => {
-            keyboard::set_active(true);
+            let session = session_of(hwnd);
+            if session.is_some() {
+                VIDEOS.with(|v| v.borrow_mut().current = session);
+            }
+            let captures = with_hwnd(hwnd, |v| v.captures).unwrap_or(false);
+            let target = session.filter(|_| captures);
+            keyboard::set_focus(target.map(|s| (s, hwnd)));
             LRESULT(0)
         }
         WM_RELEASE_KEYBOARD => {
@@ -582,7 +671,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             // WebView); keys act locally until the video is clicked again.
             // Set first: the focus change below fires the window's focus
             // event, which would otherwise take the keyboard right back.
-            with_video(|v| v.released = true);
+            with_hwnd(hwnd, |v| v.released = true);
             // SAFETY: querying and focusing windows of this thread.
             unsafe {
                 if let Ok(parent) = GetParent(hwnd) {
@@ -592,7 +681,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            keyboard::set_active(false);
+            keyboard::set_focus(None);
             tracing::debug!(
                 "video lost focus to {:?}, foreground {:?}",
                 class_of(HWND(wp.0 as *mut core::ffi::c_void)),
@@ -600,8 +689,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 class_of(unsafe { GetForegroundWindow() })
             );
             // Keys held while focus moves away would stay down remotely.
-            send(ToNet::ReleaseAll);
-            with_video(|v| v.buttons_down = 0);
+            send(hwnd, ToNet::ReleaseAll);
+            with_hwnd(hwnd, |v| v.buttons_down = 0);
             // Focus moved to another window of ours (WebView2 or the frame
             // during activation, a toolbar click): take it back once the
             // mouse is up, or keys would reach neither computer. Toolbar
@@ -611,7 +700,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             // SAFETY: plain queries.
             let inside = !to.0.is_null()
                 && unsafe { GetAncestor(to, GA_ROOT) == GetAncestor(hwnd, GA_ROOT) };
-            if inside && !with_video(|v| v.released).unwrap_or(true) {
+            if inside && !with_hwnd(hwnd, |v| v.released).unwrap_or(true) {
                 schedule_refocus(hwnd);
             }
             LRESULT(0)
@@ -621,7 +710,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             LRESULT(0)
         }
         WM_SETCURSOR if (lp.0 as u32 & 0xFFFF) == HTCLIENT => {
-            let cur = with_video(|v| (v.cursor_hidden, v.cursor)).unwrap_or((false, None));
+            let cur = with_hwnd(hwnd, |v| (v.cursor_hidden, v.cursor)).unwrap_or((false, None));
             // SAFETY: setting the cursor shape for our client area.
             unsafe {
                 match cur {
