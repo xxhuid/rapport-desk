@@ -64,7 +64,7 @@ impl FrameSource for Frames {
 pub(crate) struct Agent {
     pub(crate) id: String,
     pub(crate) pk: PublicKey,
-    store: Arc<MemoryStore>,
+    pub(crate) store: Arc<MemoryStore>,
     input: std::sync::mpsc::Receiver<InputJob>,
     captures: Arc<AtomicUsize>,
     /// What the tray and the indicator would show, and their commands.
@@ -187,20 +187,22 @@ enum Refused {
     WrongPassword,
 }
 
-struct Controller {
-    device_id: String,
-    key: Arc<IdentityKey>,
+/// A device on the signaling server, driven by hand (here a controller;
+/// `controller_tests` also uses it as a misbehaving agent).
+pub(crate) struct Controller {
+    pub(crate) device_id: String,
+    pub(crate) key: Arc<IdentityKey>,
     signal: SignalHandle,
     events: mpsc::Receiver<SignalEvent>,
 }
 
 /// A controller that got through: WebRTC up, fingerprint checked.
-struct Connected {
-    sid: Vec<u8>,
-    peer: Arc<Peer>,
-    events: mpsc::Receiver<Event>,
-    seen: Vec<Event>,
-    session: ControllerSession,
+pub(crate) struct Connected {
+    pub(crate) sid: Vec<u8>,
+    pub(crate) peer: Arc<Peer>,
+    pub(crate) events: mpsc::Receiver<Event>,
+    pub(crate) seen: Vec<Event>,
+    pub(crate) session: ControllerSession,
 }
 
 /// What the test changes about the controller's offer.
@@ -212,7 +214,7 @@ enum Offer {
 }
 
 impl Controller {
-    async fn new(url: &str) -> Self {
+    pub(crate) async fn new(url: &str) -> Self {
         let (tx, mut events) = mpsc::channel(64);
         let key = Arc::new(IdentityKey::generate().unwrap());
         let (signal, _task) = spawn(
@@ -231,7 +233,13 @@ impl Controller {
         }
     }
 
-    fn send(&self, sid: &[u8], to: &str, body: peer_envelope::Body, piggyback: Vec<Sealed>) {
+    pub(crate) fn send(
+        &self,
+        sid: &[u8],
+        to: &str,
+        body: peer_envelope::Body,
+        piggyback: Vec<Sealed>,
+    ) {
         self.signal
             .send(Body::Peer(PeerEnvelope {
                 session_id: sid.to_vec(),
@@ -244,7 +252,7 @@ impl Controller {
     }
 
     /// The next envelope for this controller (TURN credentials skipped).
-    async fn envelope(&mut self) -> PeerEnvelope {
+    pub(crate) async fn envelope(&mut self) -> PeerEnvelope {
         loop {
             match next_event(&mut self.events).await {
                 SignalEvent::Envelope(env) => return env,
@@ -420,7 +428,7 @@ fn seal(channel: &mut SealedChannel, body: sealed_payload::Body) -> Sealed {
 }
 
 impl Connected {
-    async fn wait(&mut self, pred: impl Fn(&Event) -> bool) -> Event {
+    pub(crate) async fn wait(&mut self, pred: impl Fn(&Event) -> bool) -> Event {
         if let Some(i) = self.seen.iter().position(&pred) {
             return self.seen.remove(i);
         }
@@ -442,7 +450,7 @@ impl Connected {
     }
 
     /// Starts the session; returns once the agent acknowledged it.
-    async fn start(&mut self) {
+    pub(crate) async fn start(&mut self) {
         let hello = self.session.hello(Instant::now());
         self.send(hello).await;
         loop {
@@ -482,7 +490,10 @@ impl Connected {
     }
 
     /// Waits for a notice or hangup on the control channel.
-    async fn until_control(&mut self, pred: impl Fn(&ControllerEvent) -> bool) -> ControllerEvent {
+    pub(crate) async fn until_control(
+        &mut self,
+        pred: impl Fn(&ControllerEvent) -> bool,
+    ) -> ControllerEvent {
         loop {
             for ev in self.control().await {
                 if pred(&ev) {

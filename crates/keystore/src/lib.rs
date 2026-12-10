@@ -46,14 +46,19 @@ pub enum SecretName {
     Totp,
     /// Controller key (Ed25519 secret key), per OS user.
     ControllerKey,
+    /// The controller's address book: device IDs and their pinned agent
+    /// keys (`docs/stage2-client-design.md` §4.3). Not secret, but stored
+    /// here for integrity: another user cannot swap a pinned key.
+    AddressBook,
 }
 
 impl SecretName {
-    pub const ALL: [SecretName; 4] = [
+    pub const ALL: [SecretName; 5] = [
         SecretName::DeviceKey,
         SecretName::PasswordRecord,
         SecretName::Totp,
         SecretName::ControllerKey,
+        SecretName::AddressBook,
     ];
 
     /// File stem; also part of the protection entropy.
@@ -63,6 +68,7 @@ impl SecretName {
             SecretName::PasswordRecord => "password",
             SecretName::Totp => "totp",
             SecretName::ControllerKey => "controller-key",
+            SecretName::AddressBook => "address-book",
         }
     }
 

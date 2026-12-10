@@ -292,7 +292,7 @@ impl SecondFactor for StoredSecondFactor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
@@ -300,7 +300,7 @@ mod tests {
     use rapport_keystore::MemoryStore;
 
     /// Reference TOTP code (RFC 6238, SHA-1, 30 s, 6 digits).
-    fn code_at(secret: &TotpSecret, now_s: u64) -> String {
+    pub(crate) fn code_at(secret: &TotpSecret, now_s: u64) -> String {
         use hmac::{KeyInit, Mac};
         let mut mac = hmac::Hmac::<sha1::Sha1>::new_from_slice(&*secret.to_bytes()).unwrap();
         mac.update(&(now_s / 30).to_be_bytes());

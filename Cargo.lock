@@ -3715,6 +3715,7 @@ dependencies = [
  "hmac 0.13.0",
  "prost",
  "rapport-capture",
+ "rapport-controller",
  "rapport-crypto",
  "rapport-encoder",
  "rapport-i18n",
@@ -3769,6 +3770,24 @@ dependencies = [
  "tracing-subscriber",
  "windows 0.101.0",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "rapport-controller"
+version = "0.2.0"
+dependencies = [
+ "prost",
+ "rapport-crypto",
+ "rapport-ipc",
+ "rapport-keystore",
+ "rapport-protocol",
+ "rapport-session",
+ "rapport-transport",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]

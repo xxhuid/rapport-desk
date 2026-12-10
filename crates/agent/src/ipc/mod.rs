@@ -399,4 +399,4 @@ impl PeerCheck for AnyOf {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
