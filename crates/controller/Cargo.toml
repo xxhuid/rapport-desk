@@ -18,6 +18,7 @@ rapport-keystore = { version = "0.2.0", path = "../keystore" }
 rapport-protocol = { version = "0.2.0", path = "../protocol" }
 rapport-session = { version = "0.2.0", path = "../session" }
 rapport-transport = { version = "0.2.0", path = "../transport" }
+sha2 = "0.11.3"
 subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }

@@ -8,7 +8,7 @@ import { SessionView } from "./SessionView";
 
 type Page =
   | { kind: "connect" }
-  | { kind: "session"; session: SessionId; host: string; viewOnly: boolean }
+  | { kind: "session"; session: SessionId; label: string; viewOnly: boolean }
   | { kind: "ended"; failure: Failure; duringSession: boolean };
 
 export function App() {
@@ -23,8 +23,8 @@ export function App() {
     case "connect":
       return (
         <ConnectPage
-          onConnected={(session, host, viewOnly) =>
-            setPage({ kind: "session", session, host, viewOnly })
+          onConnected={(session, label, viewOnly) =>
+            setPage({ kind: "session", session, label, viewOnly })
           }
           onFailed={(failure) => setPage({ kind: "ended", failure, duringSession: false })}
         />
@@ -34,7 +34,7 @@ export function App() {
         <SessionView
           key={page.session}
           session={page.session}
-          host={page.host}
+          host={page.label}
           viewOnly={page.viewOnly}
           onEnded={(failure) => setPage({ kind: "ended", failure, duringSession: true })}
           onClosed={() => setPage({ kind: "connect" })}

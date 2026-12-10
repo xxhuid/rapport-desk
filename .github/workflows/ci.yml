@@ -60,7 +60,7 @@ jobs:
         run: cargo build --workspace --release --locked --bins
 
   web:
-    name: web UI (tsc, eslint, prettier, npm audit)
+    name: web UI (tsc, eslint, prettier, tests, npm audit)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -75,6 +75,7 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run format:check
+      - run: npm test
       - run: npm run build
       - run: npm audit --audit-level=low
 
