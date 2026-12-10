@@ -30,7 +30,7 @@ use crate::shell::{ShellCommand, View, ViewStatus};
 use crate::signal::{SignalEvent, SignalHandle, spawn};
 use crate::tests::{MemIds, WAIT, client_config, next_event, online, real_server};
 
-const PASSWORD: &[u8] = b"correct horse battery";
+pub(crate) const PASSWORD: &[u8] = b"correct horse battery";
 
 /// Fake H.264 access units, one every 10 ms.
 struct Frames {
@@ -61,9 +61,9 @@ impl FrameSource for Frames {
     }
 }
 
-struct Agent {
-    id: String,
-    pk: PublicKey,
+pub(crate) struct Agent {
+    pub(crate) id: String,
+    pub(crate) pk: PublicKey,
     store: Arc<MemoryStore>,
     input: std::sync::mpsc::Receiver<InputJob>,
     captures: Arc<AtomicUsize>,
@@ -74,7 +74,7 @@ struct Agent {
 }
 
 impl Agent {
-    async fn start(password: bool) -> (Self, String) {
+    pub(crate) async fn start(password: bool) -> (Self, String) {
         let url = real_server().await;
         let key = Arc::new(IdentityKey::generate().unwrap());
         let store = Arc::new(MemoryStore::default());
@@ -131,6 +131,7 @@ impl Agent {
                 commands,
                 view: view_tx,
             }),
+            Err(rapport_ipc::IpcError::Unsupported),
             async {
                 let _ = stopped.await;
             },

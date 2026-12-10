@@ -298,11 +298,13 @@ IPC 监听任务（Windows：管道；测试：内存）
 
 ### 7.4 真机测试（写在 PR 里，由负责人执行）
 
-1. 正常：控制端启动后显示本机设备 ID 和在线状态。
-2. 换一个用户：`runas /user:<另一个本地用户> rapport-client.exe` → 连不上，agent 日志里有拒绝记录。
-3. 把 `rapport-client.exe` 复制到别的目录运行 → agent 拒绝（路径不符）。
-4. 另一台电脑访问 `\\<这台电脑>\pipe\rapport-agent-<SID>` → 拒绝。
-5. 先运行冒充程序占住管道名（PR 里附一个 `dev-*` 下的小工具），再启动 agent → 托盘提示通道被占用、被控功能照常；控制端拒绝连接冒充者。
+控制端界面在 2.6 才接入 IPC，第 2 步用 `dev-setup` 构建里的两个命令代替控制端（只在调试构建里有，release 不带）：`rapport-agent dev-setup ipc-status` 像控制端一样连接并打印状态；`ipc-squat` 占住管道名，充当冒充者。`dev-setup` 构建的 agent 除了 `rapport-client.exe`，也接受同目录下的 `rapport-agent.exe` 作为客户端。
+
+1. 正常：agent 运行时执行 `ipc-status` → 显示 `IPC_TIER_LOCAL_CONFIRM`、信令状态和设备 ID；agent 日志有"client #1 connected"。
+2. 换一个用户：`runas /user:<另一个本地用户> "rapport-agent.exe dev-setup ipc-status --pipe <第 1 步显示的管道名> --no-check"` → 连不上（拒绝访问），agent 日志里没有这个连接。
+3. 把 `rapport-agent.exe` 复制到别的目录，执行 `ipc-status --no-check` → agent 拒绝（日志 "connection refused … not …"），命令报连接已关闭。
+4. 另一台电脑访问 `\\<这台电脑>\pipe\<管道名>` → 拒绝。
+5. 退出 agent；把 `rapport-agent.exe` 复制到别的目录，用这份副本执行 `ipc-squat`；再启动正常的 agent → 托盘提示"本机通道被占用"，被控功能照常；正常目录下执行 `ipc-status` → 拒绝冒充者（"unexpected program on the other end"）。
 
 要收集：agent 日志目录、控制端日志。
 

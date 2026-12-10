@@ -26,6 +26,7 @@ mod dev_setup;
 compile_error!("the dev-setup feature is for debug builds only");
 mod identity;
 mod invite;
+mod ipc;
 #[cfg(all(windows, feature = "dev-lan"))]
 mod lan;
 mod logging;

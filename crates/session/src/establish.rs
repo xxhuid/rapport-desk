@@ -699,6 +699,23 @@ impl ControllerEstablish {
         version: VersionInfo,
     ) -> Result<(Self, Vec<u8>)> {
         let session_id = SessionId::random().map_err(|_| Failure::local("random session ID"))?;
+        Ok(Self::with_session_id(
+            session_id,
+            controller_pk,
+            target_device_id,
+            version,
+        ))
+    }
+
+    /// As [`Self::new`], with a session ID chosen elsewhere: the local
+    /// agent picks it when the controller talks through IPC
+    /// (`docs/stage2-ipc-design.md` §4.2).
+    pub fn with_session_id(
+        session_id: SessionId,
+        controller_pk: &PublicKey,
+        target_device_id: &str,
+        version: VersionInfo,
+    ) -> (Self, Vec<u8>) {
         let request = ConnectRequest {
             target_device_id: target_device_id.to_owned(),
             controller_pk: controller_pk.to_bytes().to_vec(),
@@ -707,14 +724,14 @@ impl ControllerEstablish {
             resume_session_id: Vec::new(),
         }
         .encode_to_vec();
-        Ok((
+        (
             Self {
                 session_id,
                 request: request.clone(),
                 state: CState::AwaitAccept,
             },
             request,
-        ))
+        )
     }
 
     pub fn session_id(&self) -> &SessionId {

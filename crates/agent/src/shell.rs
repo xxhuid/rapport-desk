@@ -43,6 +43,8 @@ pub enum Notice {
     UpgradeRequired,
     /// `InviteRequired` or `InviteInvalid` (ADR 0004).
     Invite(OfflineReason),
+    /// Another program holds the local IPC pipe's name (IPC design §2.2).
+    PipeTaken,
 }
 
 /// From the shell to the agent.
@@ -175,6 +177,10 @@ pub fn notice_text(l: &Localizer, n: &Notice) -> (String, String) {
                 None,
             ),
         ),
+        Notice::PipeTaken => (
+            l.format("agent-notice-pipe-taken-title", None),
+            l.format("agent-notice-pipe-taken", None),
+        ),
     }
 }
 
@@ -256,6 +262,7 @@ mod tests {
                 Notice::UpgradeRequired,
                 Notice::Invite(OfflineReason::InviteRequired),
                 Notice::Invite(OfflineReason::InviteInvalid),
+                Notice::PipeTaken,
             ] {
                 let (title, text) = notice_text(&l, &n);
                 resolved(&title);
