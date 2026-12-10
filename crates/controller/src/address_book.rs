@@ -92,29 +92,31 @@ impl AddressBook {
     /// Records a successful login. `agent_pk` must come from
     /// `ControllerAuthenticated::agent_pk` (proven by OPAQUE), never from
     /// `ConnectAccept`. Replaces a key the user confirmed changing.
+    ///
+    /// Entries are kept in order of use, most recent last, so eviction
+    /// does not depend on the wall clock.
     pub fn record_login(&mut self, device_id: &str, agent_pk: &PublicKey, totp: bool, now_s: u64) {
-        if let Some(e) = self.entries.iter_mut().find(|e| e.device_id == device_id) {
-            e.agent_pk = agent_pk.to_bytes();
-            e.totp = totp;
-            e.last_connected_at_s = now_s;
-            return;
-        }
-        if self.entries.len() >= MAX_ENTRIES
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.last_connected_at_s)
-                .map(|(i, _)| i)
-        {
-            self.entries.swap_remove(oldest);
-        }
+        let note = match self.entries.iter().position(|e| e.device_id == device_id) {
+            Some(i) => self.entries.remove(i).note,
+            None => {
+                if self.entries.len() >= MAX_ENTRIES {
+                    // Least recently used first. Its pin is lost: the next
+                    // login to it is a first contact again.
+                    let gone = self.entries.remove(0);
+                    tracing::warn!(
+                        "address book full: forgot {} and its pinned key",
+                        gone.device_id
+                    );
+                }
+                String::new()
+            }
+        };
         self.entries.push(Entry {
             device_id: device_id.to_owned(),
             agent_pk: agent_pk.to_bytes(),
             totp,
             last_connected_at_s: now_s,
-            note: String::new(),
+            note,
         });
     }
 
@@ -144,10 +146,15 @@ impl AddressBook {
         if r.entries.len() > MAX_ENTRIES {
             return Err(BookError::Corrupt("too many entries"));
         }
+        let mut seen = std::collections::HashSet::new();
         let entries = r
             .entries
             .into_iter()
             .map(|e| {
+                if !seen.insert(e.device_id.clone()) {
+                    // Two pins for one device: which one is trusted?
+                    return Err(BookError::Corrupt("device listed twice"));
+                }
                 let agent_pk: [u8; 32] = e
                     .agent_pk
                     .as_slice()
@@ -267,13 +274,17 @@ mod tests {
         let mut book = AddressBook::default();
         let key = pk();
         for n in 0..MAX_ENTRIES as u64 {
-            // Device 0 is the oldest.
-            book.record_login(&device(n), &key, false, 1000 + n);
+            // Timestamps run backwards (a clock set far ahead, then
+            // corrected): order of use decides, not the clock.
+            book.record_login(&device(n), &key, false, 1_000_000 - n);
         }
-        book.record_login(&device(5000), &key, false, 9999);
+        // Device 0 is used again; device 1 is now the least recent.
+        book.record_login(&device(0), &key, false, 5);
+        book.record_login(&device(5000), &key, false, 0);
         assert_eq!(book.entries().len(), MAX_ENTRIES);
-        assert!(book.get(&device(0)).is_none());
-        assert!(book.get(&device(1)).is_some());
+        assert!(book.get(&device(1)).is_none());
+        assert!(book.get(&device(0)).is_some());
+        assert!(book.get(&device(2)).is_some());
         assert!(book.get(&device(5000)).is_some());
         // And it still encodes and decodes.
         assert_eq!(AddressBook::decode(&book.encode()).unwrap(), book);
@@ -323,6 +334,11 @@ mod tests {
         ] {
             assert!(AddressBook::decode(&bad(e)).is_err());
         }
+        let twice = BookRecord {
+            version: 1,
+            entries: vec![good.clone(), good.clone()],
+        };
+        assert!(AddressBook::decode(&twice.encode_to_vec()).is_err());
         let future = BookRecord {
             version: FORMAT_VERSION + 1,
             entries: Vec::new(),

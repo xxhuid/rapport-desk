@@ -39,7 +39,7 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::address_book::BookStore;
-use crate::error::ConnectError;
+use crate::error::{ConnectError, Source};
 use crate::link::{AgentLink, Inbound, LocalSession};
 use crate::secret::{Password, SecondFactorCode};
 
@@ -50,9 +50,11 @@ const EARLY_MAX_BYTES: usize = 64 * 1024;
 /// Candidates kept while they cannot be used yet (before the keys, before
 /// the answer). A real host has a handful.
 const MAX_PENDING_CANDIDATES: usize = 64;
-/// Local candidates are sent together, at most this often: the agent
-/// relays every local controller's messages under one limit (8/s).
-const FLUSH_EVERY: Duration = Duration::from_millis(100);
+/// Local candidates are sent together, at most this often (4/s): the
+/// agent relays every local controller's messages under one shared limit
+/// (8/s, burst 20), and a refused message cannot be sent again (its
+/// sealed sequence number is spent).
+const FLUSH_EVERY: Duration = Duration::from_millis(250);
 
 /// What the user asked for.
 pub struct ConnectParams<'a> {
@@ -145,8 +147,10 @@ impl Fail {
         }
     }
 
-    fn internal(e: impl std::fmt::Display) -> Self {
-        Self::hang(ErrorCode::Internal, ConnectError::Internal(e.to_string()))
+    /// A local fault. Only a fixed reason: library error texts may carry
+    /// addresses or SDP lines.
+    fn internal(what: &'static str) -> Self {
+        Self::hang(ErrorCode::Internal, ConnectError::Internal(what.into()))
     }
 
     fn ipc(e: rapport_ipc::IpcError) -> Self {
@@ -178,16 +182,17 @@ pub async fn connect(
     opts: &ConnectOptions,
     progress: &mut (dyn FnMut(Stage) + Send),
 ) -> Result<Connection, ConnectError> {
-    let pinned = match params.accept_key {
-        Some(k) => {
-            Some(PublicKey::from_bytes(&k).map_err(|e| ConnectError::Internal(e.to_string()))?)
-        }
-        // A damaged book cannot say whether the key changed: stop.
-        None => book
-            .load()
-            .map_err(|e| ConnectError::Internal(e.to_string()))?
-            .pinned(params.target.as_str()),
-    };
+    // A damaged book cannot say whether the key changed: stop, even with
+    // a key the user accepted.
+    let book_pin = book
+        .load()
+        .map_err(|e| ConnectError::Internal(e.to_string()))?
+        .pinned(params.target.as_str());
+    let accepted = params
+        .accept_key
+        .map(|k| PublicKey::from_bytes(&k))
+        .transpose()
+        .map_err(|_| ConnectError::Internal("accepted key is not a valid public key".into()))?;
     progress(Stage::Contacting);
     let mut session = link.open(&params.target).await.map_err(ConnectError::ipc)?;
     let mut prepared = None;
@@ -195,7 +200,10 @@ pub async fn connect(
         &mut session,
         &mut prepared,
         key,
-        pinned,
+        Pins {
+            book: book_pin,
+            accepted,
+        },
         &params,
         opts,
         progress,
@@ -231,18 +239,41 @@ pub async fn connect(
             if let Some(p) = prepared {
                 let _ = p.peer.close().await;
             }
-            tracing::info!(
-                "session {:?} to {}: {}",
-                session.id(),
-                params.target.as_str(),
-                f.error
-            );
+            if matches!(f.error, ConnectError::SecurityCheckFailed(_)) {
+                tracing::warn!(
+                    "security: session {:?} to {}: {}",
+                    session.id(),
+                    params.target.as_str(),
+                    f.error
+                );
+            } else {
+                tracing::info!(
+                    "session {:?} to {}: {}",
+                    session.id(),
+                    params.target.as_str(),
+                    f.error
+                );
+            }
             match f.hangup {
                 Some(code) => session.hang_up(code).await,
                 None => session.close().await,
             }
             Err(f.error)
         }
+    }
+}
+
+/// The agent keys this attempt may meet.
+struct Pins {
+    /// Trusted from an earlier login.
+    book: Option<PublicKey>,
+    /// A changed key the user has just accepted (design §6.3).
+    accepted: Option<PublicKey>,
+}
+
+impl Pins {
+    fn expected(&self) -> Option<PublicKey> {
+        self.accepted.or(self.book)
     }
 }
 
@@ -255,7 +286,7 @@ async fn attempt(
     s: &mut LocalSession,
     prepared: &mut Option<Prepared>,
     key: &Arc<IdentityKey>,
-    pinned: Option<PublicKey>,
+    pins: Pins,
     params: &ConnectParams<'_>,
     opts: &ConnectOptions,
     progress: &mut (dyn FnMut(Stage) + Send),
@@ -282,24 +313,42 @@ async fn attempt(
             None => return Err(Fail::quiet(ConnectError::AgentDisconnected)),
             Some(Inbound::Turn(t)) => turn = Some(t),
             Some(Inbound::Error(e)) => {
-                return Err(refused(e.code(), Some(e.retry_after_s), false, gave_code));
+                return Err(refused(
+                    Source::Server,
+                    e.code(),
+                    Some(e.retry_after_s),
+                    false,
+                    gave_code,
+                ));
             }
             Some(Inbound::Envelope(env)) => match env.body {
                 Some(peer_envelope::Body::ConnectAccept(raw)) => break raw,
                 Some(peer_envelope::Body::ConnectReject(r)) => {
-                    return Err(refused(r.code(), Some(r.retry_after_s), false, gave_code));
+                    return Err(refused(
+                        Source::Agent,
+                        r.code(),
+                        Some(r.retry_after_s),
+                        false,
+                        gave_code,
+                    ));
                 }
                 Some(peer_envelope::Body::Hangup(h)) => {
-                    return Err(refused(h.reason(), None, false, gave_code));
+                    return Err(refused(Source::Agent, h.reason(), None, false, gave_code));
                 }
                 _ => return Err(Fail::unexpected()),
             },
         }
     };
-    match est.on_accept(&raw, pinned.as_ref(), PROTOCOL_MAJOR) {
+    match est.on_accept(&raw, pins.expected().as_ref(), PROTOCOL_MAJOR) {
         Ok(_) => {}
         Err(ControllerFailure::IdentityChanged { offered }) => {
-            let old = pinned.map(|p| p.to_bytes()).unwrap_or_default();
+            // The dialog compares against the key the book trusts, not a
+            // key accepted moments ago.
+            let old = pins
+                .book
+                .or(pins.accepted)
+                .map(|p| p.to_bytes())
+                .unwrap_or_default();
             tracing::warn!(
                 "security: session {:?}: the key of {} changed; stopped before the password was used",
                 s.id(),
@@ -313,7 +362,7 @@ async fn attempt(
         Err(ControllerFailure::Other(f)) => {
             return Err(Fail::hang(
                 f.code,
-                ConnectError::remote(f.code, None, false, gave_code),
+                ConnectError::remote(Source::Agent, f.code, None, false, gave_code),
             ));
         }
     }
@@ -322,7 +371,7 @@ async fn attempt(
     progress(Stage::Authenticating);
     let ke1 = est
         .start_password(params.password.as_bytes())
-        .map_err(Fail::internal)?;
+        .map_err(|_| Fail::internal("KE1 could not be built"))?;
     s.send(peer_envelope::Body::OpaqueKe1(ke1), Vec::new())
         .await
         .map_err(Fail::ipc)?;
@@ -341,11 +390,11 @@ async fn attempt(
                         *prepared = Some(prepare(opts, Some(t)).await?);
                     }
                 }
-                Some(Inbound::Error(e)) => return Err(refused(e.code(), Some(e.retry_after_s), false, gave_code)),
+                Some(Inbound::Error(e)) => return Err(refused(Source::Server, e.code(), Some(e.retry_after_s), false, gave_code)),
                 Some(Inbound::Envelope(env)) => match env.body {
                     Some(peer_envelope::Body::OpaqueKe2(k)) => break k,
                     Some(peer_envelope::Body::Hangup(h)) => {
-                        return Err(refused(h.reason(), None, false, gave_code));
+                        return Err(refused(Source::Agent, h.reason(), None, false, gave_code));
                     }
                     _ => return Err(Fail::unexpected()),
                 },
@@ -377,7 +426,8 @@ async fn attempt(
         return Err(Fail::internal("no transport"));
     };
     // Check 1: what the offer claims is what its SDP says (design §6.5).
-    let in_sdp = rapport_transport::sdp_fingerprint(&p.offer.sdp).map_err(Fail::internal)?;
+    let in_sdp = rapport_transport::sdp_fingerprint(&p.offer.sdp)
+        .map_err(|_| Fail::internal("own offer has no fingerprint"))?;
     if !bool::from(in_sdp.ct_eq(p.offer.dtls_fingerprint_sha256.as_slice())) {
         return Err(Fail::internal("own offer fingerprint differs from its SDP"));
     }
@@ -399,7 +449,7 @@ async fn attempt(
         )
     })
     .await
-    .map_err(Fail::internal)?;
+    .map_err(|_| Fail::internal("authentication task failed"))?;
     let auth = match auth {
         Ok(a) => a,
         Err(f) if f.kind == FailureKind::Password => {
@@ -443,7 +493,7 @@ async fn attempt(
             msg = s.recv() => match msg {
                 None => return Err(Fail::quiet(ConnectError::AgentDisconnected)),
                 Some(Inbound::Turn(_)) => {}
-                Some(Inbound::Error(e)) => return Err(refused(e.code(), Some(e.retry_after_s), true, gave_code)),
+                Some(Inbound::Error(e)) => return Err(refused(Source::Server, e.code(), Some(e.retry_after_s), true, gave_code)),
                 Some(Inbound::Envelope(env)) => match env.body {
                     Some(peer_envelope::Body::Sealed(first)) => {
                         let mut list = vec![first];
@@ -455,7 +505,7 @@ async fn attempt(
                     // Before the fingerprint checked out, a signaling hangup
                     // ends the attempt (protocol §6.8).
                     Some(peer_envelope::Body::Hangup(h)) => {
-                        return Err(refused(h.reason(), None, true, gave_code));
+                        return Err(refused(Source::Agent, h.reason(), None, true, gave_code));
                     }
                     _ => return Err(Fail::unexpected()),
                 },
@@ -485,12 +535,14 @@ async fn attempt(
 
 /// The other side refused or ended the attempt: nothing to hang up.
 fn refused(
+    from: Source,
     code: ErrorCode,
     retry_after_s: Option<u32>,
     password_ok: bool,
     gave_code: bool,
 ) -> Fail {
     Fail::quiet(ConnectError::remote(
+        from,
         code,
         retry_after_s,
         password_ok,
@@ -530,19 +582,19 @@ impl Live {
         };
         match body {
             sealed_payload::Body::Answer(a) if self.answer_fp.is_none() => {
-                // Check 2: the sealed fingerprint is the one in the SDP.
+                // Lengths first (AGENTS.md §5), then check 2: the sealed fingerprint is the one in the SDP.
+                if rapport_session::establish::check_description(&a).is_err() {
+                    return Err(Fail::hang(
+                        ErrorCode::MalformedMessage,
+                        ConnectError::Remote(ErrorCode::MalformedMessage),
+                    ));
+                }
                 let Ok(claimed) = <[u8; 32]>::try_from(a.dtls_fingerprint_sha256.as_slice()) else {
                     return Err(security("sealed answer fingerprint is not 32 bytes"));
                 };
                 match rapport_transport::sdp_fingerprint(&a.sdp) {
                     Ok(in_sdp) if bool::from(in_sdp.ct_eq(&claimed)) => {}
                     _ => return Err(security("answer fingerprint differs from its SDP")),
-                }
-                if a.sdp.len() > rapport_session::establish::MAX_SDP_LEN {
-                    return Err(Fail::hang(
-                        ErrorCode::MalformedMessage,
-                        ConnectError::Remote(ErrorCode::MalformedMessage),
-                    ));
                 }
                 if peer.accept_answer(&a.sdp).await.is_err() {
                     // Not the error text: it may quote the SDP.
@@ -609,7 +661,6 @@ impl Live {
                 };
                 // Check 3: the certificate is the one the sealed answer named.
                 if peer.verify_remote_fingerprint(&fp).await.is_err() {
-                    tracing::warn!("security: session {sid:?}: DTLS certificate does not match");
                     return Err(security(
                         "DTLS certificate does not match the sealed answer",
                     ));
@@ -652,8 +703,8 @@ impl Live {
     }
 }
 
+/// A failed fingerprint check; logged with the session by `connect`.
 fn security(why: &'static str) -> Fail {
-    tracing::warn!("security: {why}");
     Fail::hang(
         ErrorCode::FingerprintMismatch,
         ConnectError::SecurityCheckFailed(why),
@@ -661,7 +712,9 @@ fn security(why: &'static str) -> Fail {
 }
 
 fn seal(channel: &mut SealedChannel, body: sealed_payload::Body) -> Result<Sealed, Fail> {
-    channel.seal(body).map_err(Fail::internal)
+    channel
+        .seal(body)
+        .map_err(|_| Fail::internal("message could not be sealed"))
 }
 
 fn candidate(c: IceCandidate) -> sealed_payload::Body {
@@ -694,9 +747,10 @@ async fn prepare(opts: &ConnectOptions, turn: Option<TurnCredentials>) -> Result
     {
         cfg.ice_servers = ice_servers(t);
     }
-    let (peer, events) = Peer::new(cfg).await.map_err(Fail::internal)?;
-    let sdp = peer.create_offer().await.map_err(Fail::internal)?;
-    let fp = peer.local_fingerprint().await.map_err(Fail::internal)?;
+    let failed = |_| Fail::internal("transport setup failed");
+    let (peer, events) = Peer::new(cfg).await.map_err(failed)?;
+    let sdp = peer.create_offer().await.map_err(failed)?;
+    let fp = peer.local_fingerprint().await.map_err(failed)?;
     Ok(Prepared {
         peer: Arc::new(peer),
         events,

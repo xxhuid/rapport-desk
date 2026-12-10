@@ -26,12 +26,22 @@ use tokio::sync::{mpsc, watch};
 pub const INBOX: usize = 64;
 
 /// Something from the signaling server for one session.
-#[derive(Debug)]
 pub enum Inbound {
     Envelope(PeerEnvelope),
     Turn(TurnCredentials),
     /// The server could not deliver or refused (`PEER_OFFLINE`, ...).
     Error(ProtoError),
+}
+
+impl std::fmt::Debug for Inbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Envelope(e) => f.debug_tuple("Envelope").field(e).finish(),
+            // The TURN password is a credential (security rule 6).
+            Self::Turn(_) => f.write_str("Turn([REDACTED])"),
+            Self::Error(e) => f.debug_tuple("Error").field(e).finish(),
+        }
+    }
 }
 
 type Routes = HashMap<SessionId, mpsc::Sender<Inbound>>;
@@ -131,15 +141,25 @@ impl AgentLink {
         let _ = rx.wait_for(|c| *c).await;
     }
 
-    /// Opens a session to `target`; the agent picks its ID.
+    /// Opens a session to `target`; the agent picks its ID. Cancelling
+    /// the call still closes a session the agent opened.
     pub async fn open(&self, target: &DeviceId) -> Result<LocalSession, IpcError> {
-        let reply = self
-            .inner
-            .client
-            .request(Body::OpenLocalSession(OpenLocalSession {
-                target_device_id: target.as_str().to_owned(),
-            }))
-            .await?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let inner = self.inner.clone();
+        let req = Body::OpenLocalSession(OpenLocalSession {
+            target_device_id: target.as_str().to_owned(),
+        });
+        tokio::spawn(async move {
+            let reply = inner.client.request(req).await;
+            if let Err(Ok(Body::LocalSessionOpened(o))) = tx.send(reply) {
+                // Nobody waits for it any more: give the slot back.
+                let close = Body::CloseLocalSession(CloseLocalSession {
+                    session_id: o.session_id,
+                });
+                let _ = inner.client.request(close).await;
+            }
+        });
+        let reply = rx.await.map_err(|_| IpcError::Closed)??;
         let Body::LocalSessionOpened(o) = reply else {
             return Err(IpcError::Malformed("expected LocalSessionOpened"));
         };
@@ -597,6 +617,38 @@ mod tests {
         assert!(s.recv().await.is_none());
         link.closed().await;
         assert!(link.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_open_closes_the_session_it_got() {
+        let (link, mut agent) = link().await;
+        let l2 = link.clone();
+        let a = tokio::spawn(async move { l2.open(&target()).await });
+        let req = agent.read().await;
+        assert!(matches!(req.body, Some(Body::OpenLocalSession(_))));
+        a.abort();
+        let _ = a.await;
+        agent
+            .write(
+                req.request_id,
+                Body::LocalSessionOpened(LocalSessionOpened {
+                    session_id: vec![3; 16],
+                }),
+            )
+            .await;
+        assert!(matches!(
+            agent.answer(Body::Ok(IpcOk {})).await,
+            Body::CloseLocalSession(c) if c.session_id == vec![3; 16]
+        ));
+    }
+
+    #[test]
+    fn turn_credentials_are_not_printed() {
+        let t = Inbound::Turn(TurnCredentials {
+            password: "turn-secret".into(),
+            ..Default::default()
+        });
+        assert_eq!(format!("{t:?}"), "Turn([REDACTED])");
     }
 
     #[test]

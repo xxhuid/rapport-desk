@@ -8,6 +8,15 @@ use rapport_ipc::IpcError;
 use rapport_protocol::v1::ErrorCode;
 use thiserror::Error;
 
+/// Who sent a refusal: the agent (`ConnectReject`, `Hangup`) or the
+/// signaling server (`Error`), which must not be able to claim agent-only
+/// outcomes such as a login lockout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    Agent,
+    Server,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConnectError {
     // -- this computer ------------------------------------------------------
@@ -26,6 +35,10 @@ pub enum ConnectError {
     /// The agent's limit of sessions or messages for local controllers.
     #[error("too many connections from this computer")]
     TooManySessions,
+    /// The signaling server limits this device (`RATE_LIMITED` from the
+    /// server, not a login lockout).
+    #[error("the server is limiting this device")]
+    ServerBusy { retry_after_s: Option<u32> },
 
     // -- the other computer -------------------------------------------------
     #[error("the other computer did not answer")]
@@ -45,7 +58,8 @@ pub enum ConnectError {
     NoPassword,
     #[error("protocol versions differ")]
     VersionMismatch,
-    /// OPAQUE failed here: the password is wrong.
+    /// OPAQUE failed here: the password is wrong. Only ever decided
+    /// locally: a remote `AUTH_FAILED` before KE2 is not this (design §6.2).
     #[error("wrong password")]
     WrongPassword,
     /// The password was right (OPAQUE succeeded here) but the agent still
@@ -88,6 +102,7 @@ impl ConnectError {
             Self::AgentNoReply => "agent-no-reply",
             Self::SignalOffline => "signal-offline",
             Self::TooManySessions => "too-many-sessions",
+            Self::ServerBusy { .. } => "server-busy",
             Self::NoAnswer => "no-answer",
             Self::PeerOffline => "peer-offline",
             Self::PeerBusy => "peer-busy",
@@ -109,13 +124,14 @@ impl ConnectError {
     }
 
     /// Every reason code, for the UI's "every code has a message" test.
-    pub const ALL_REASONS: [&'static str; 23] = [
+    pub const ALL_REASONS: [&'static str; 24] = [
         "agent-not-running",
         "agent-untrusted",
         "agent-disconnected",
         "agent-no-reply",
         "signal-offline",
         "too-many-sessions",
+        "server-busy",
         "no-answer",
         "peer-offline",
         "peer-busy",
@@ -152,22 +168,26 @@ impl ConnectError {
     /// `Hangup`, `Error`). `password_ok`: OPAQUE succeeded here, so an
     /// `AUTH_FAILED` is about the second factor (design §6.2).
     pub(crate) fn remote(
+        from: Source,
         code: ErrorCode,
         retry_after_s: Option<u32>,
         password_ok: bool,
         gave_code: bool,
     ) -> Self {
+        let retry_after_s = retry_after_s.filter(|s| *s > 0);
         match code {
             ErrorCode::PeerOffline | ErrorCode::PeerNotFound => Self::PeerOffline,
             ErrorCode::PeerBusy => Self::PeerBusy,
-            ErrorCode::RateLimited | ErrorCode::AuthLocked => Self::Locked {
-                retry_after_s: retry_after_s.filter(|s| *s > 0),
-            },
+            // Only the agent counts failed logins.
+            ErrorCode::RateLimited | ErrorCode::AuthLocked if from == Source::Agent => {
+                Self::Locked { retry_after_s }
+            }
+            ErrorCode::RateLimited => Self::ServerBusy { retry_after_s },
             ErrorCode::NotAllowed | ErrorCode::UserDeclined => Self::NotAllowed,
             ErrorCode::AuthMethodUnavailable => Self::NoPassword,
             ErrorCode::ProtocolUnsupported | ErrorCode::UpgradeRequired => Self::VersionMismatch,
             ErrorCode::AuthFailed | ErrorCode::TotpRequired | ErrorCode::TotpInvalid
-                if password_ok =>
+                if password_ok && from == Source::Agent =>
             {
                 if gave_code {
                     Self::SecondFactorRejected
@@ -175,7 +195,6 @@ impl ConnectError {
                     Self::SecondFactorNeeded
                 }
             }
-            ErrorCode::AuthFailed => Self::WrongPassword,
             ErrorCode::FingerprintMismatch => {
                 Self::SecurityCheckFailed("the other side's fingerprint check failed")
             }
@@ -202,6 +221,9 @@ mod tests {
             ConnectError::AgentNoReply,
             ConnectError::SignalOffline,
             ConnectError::TooManySessions,
+            ConnectError::ServerBusy {
+                retry_after_s: None,
+            },
             ConnectError::NoAnswer,
             ConnectError::PeerOffline,
             ConnectError::PeerBusy,
@@ -234,33 +256,70 @@ mod tests {
     }
 
     #[test]
-    fn auth_failed_means_the_second_factor_once_the_password_checked_out() {
-        let r = |ok, code| ConnectError::remote(ErrorCode::AuthFailed, None, ok, code);
-        assert_eq!(r(false, false), ConnectError::WrongPassword);
-        assert_eq!(r(true, false), ConnectError::SecondFactorNeeded);
-        assert_eq!(r(true, true), ConnectError::SecondFactorRejected);
+    fn a_wrong_password_is_never_taken_from_the_other_side() {
+        use Source::{Agent, Server};
+        let r = |from, ok, code| ConnectError::remote(from, ErrorCode::AuthFailed, None, ok, code);
+        // Before KE2 nothing local has judged the password (design §6.2).
+        assert_eq!(
+            r(Agent, false, false),
+            ConnectError::Remote(ErrorCode::AuthFailed)
+        );
+        assert_eq!(
+            r(Server, false, false),
+            ConnectError::Remote(ErrorCode::AuthFailed)
+        );
+        // After a local OPAQUE success, the agent is refusing the code.
+        assert_eq!(r(Agent, true, false), ConnectError::SecondFactorNeeded);
+        assert_eq!(r(Agent, true, true), ConnectError::SecondFactorRejected);
+        // The server cannot speak for the agent.
+        assert_eq!(
+            r(Server, true, true),
+            ConnectError::Remote(ErrorCode::AuthFailed)
+        );
     }
 
     #[test]
-    fn lock_keeps_its_retry_hint() {
+    fn only_the_agent_can_report_a_lockout() {
         assert_eq!(
-            ConnectError::remote(ErrorCode::RateLimited, Some(900), false, false),
+            ConnectError::remote(
+                Source::Agent,
+                ErrorCode::RateLimited,
+                Some(900),
+                false,
+                false
+            ),
             ConnectError::Locked {
                 retry_after_s: Some(900)
             }
         );
         assert_eq!(
-            ConnectError::remote(ErrorCode::RateLimited, Some(0), false, false),
+            ConnectError::remote(Source::Agent, ErrorCode::AuthLocked, Some(0), false, false),
             ConnectError::Locked {
                 retry_after_s: None
             }
+        );
+        assert_eq!(
+            ConnectError::remote(
+                Source::Server,
+                ErrorCode::RateLimited,
+                Some(5),
+                false,
+                false
+            ),
+            ConnectError::ServerBusy {
+                retry_after_s: Some(5)
+            }
+        );
+        assert_eq!(
+            ConnectError::remote(Source::Server, ErrorCode::AuthLocked, None, false, false),
+            ConnectError::Remote(ErrorCode::AuthLocked)
         );
     }
 
     #[test]
     fn unknown_codes_are_kept() {
         assert_eq!(
-            ConnectError::remote(ErrorCode::ResumeRejected, None, true, false),
+            ConnectError::remote(Source::Agent, ErrorCode::ResumeRejected, None, true, false),
             ConnectError::Remote(ErrorCode::ResumeRejected)
         );
     }

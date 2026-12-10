@@ -187,9 +187,11 @@ enum Refused {
     WrongPassword,
 }
 
-struct Controller {
-    device_id: String,
-    key: Arc<IdentityKey>,
+/// A device on the signaling server, driven by hand (here a controller;
+/// `controller_tests` also uses it as a misbehaving agent).
+pub(crate) struct Controller {
+    pub(crate) device_id: String,
+    pub(crate) key: Arc<IdentityKey>,
     signal: SignalHandle,
     events: mpsc::Receiver<SignalEvent>,
 }
@@ -212,7 +214,7 @@ enum Offer {
 }
 
 impl Controller {
-    async fn new(url: &str) -> Self {
+    pub(crate) async fn new(url: &str) -> Self {
         let (tx, mut events) = mpsc::channel(64);
         let key = Arc::new(IdentityKey::generate().unwrap());
         let (signal, _task) = spawn(
@@ -231,7 +233,13 @@ impl Controller {
         }
     }
 
-    fn send(&self, sid: &[u8], to: &str, body: peer_envelope::Body, piggyback: Vec<Sealed>) {
+    pub(crate) fn send(
+        &self,
+        sid: &[u8],
+        to: &str,
+        body: peer_envelope::Body,
+        piggyback: Vec<Sealed>,
+    ) {
         self.signal
             .send(Body::Peer(PeerEnvelope {
                 session_id: sid.to_vec(),
@@ -244,7 +252,7 @@ impl Controller {
     }
 
     /// The next envelope for this controller (TURN credentials skipped).
-    async fn envelope(&mut self) -> PeerEnvelope {
+    pub(crate) async fn envelope(&mut self) -> PeerEnvelope {
         loop {
             match next_event(&mut self.events).await {
                 SignalEvent::Envelope(env) => return env,
