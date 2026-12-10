@@ -74,6 +74,8 @@ windows-sys = { version = "0.101", features = [
 # lock file through rapport-crypto).
 hmac = "0.13.0"
 sha1 = "0.11.0"
+# The real controller in the end to end tests (task 2.6).
+rapport-controller = { version = "0.2.0", path = "../controller" }
 rapport-signal-server = { version = "0.2.0", path = "../signal-server" }
 tempfile = "3"
 # Paused clock for the IPC timeout tests.

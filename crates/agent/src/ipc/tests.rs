@@ -211,14 +211,14 @@ async fn status_watch_forwarding_and_hub_disconnect() {
 
 /// The agent's main loop with IPC fed from memory; `connect` makes a
 /// client connection of the given tier.
-struct LocalAgent {
-    id: String,
+pub(crate) struct LocalAgent {
+    pub(crate) id: String,
     conns: mpsc::Sender<Accepted>,
     _stop: oneshot::Sender<()>,
 }
 
 impl LocalAgent {
-    async fn start(url: &str) -> Self {
+    pub(crate) async fn start(url: &str) -> Self {
         let key = Arc::new(IdentityKey::generate().unwrap());
         let deps = Deps {
             key: key.clone(),
@@ -261,7 +261,7 @@ impl LocalAgent {
         }
     }
 
-    async fn connect(&self, tier: IpcTier) -> (IpcClient, mpsc::Receiver<Body>) {
+    pub(crate) async fn connect(&self, tier: IpcTier) -> (IpcClient, mpsc::Receiver<Body>) {
         let (client, server) = tokio::io::duplex(1 << 20);
         self.conns
             .send(Accepted {

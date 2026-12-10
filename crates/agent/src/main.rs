@@ -49,6 +49,8 @@ mod state;
 mod ui;
 
 #[cfg(test)]
+mod controller_tests;
+#[cfg(test)]
 mod session_tests;
 #[cfg(test)]
 mod tests;

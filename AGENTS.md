@@ -61,6 +61,7 @@ rapport-desk/
 │   ├── keystore/        # 机密存储 SecretStore（按平台：Windows DPAPI）
 │   ├── ipc/             # 本机 IPC：控制端 ↔ 被控端（Windows 命名管道）
 │   ├── agent/           # 被控端：系统服务 + 工作进程
+│   ├── controller/      # 控制端连接：本机被控端通道、控制端密钥、地址簿、连接流程
 │   └── signal-server/   # 信令服务
 ├── apps/client/         # Tauri 2 桌面客户端
 ├── admin/               # 后台管理（阶段 4）
