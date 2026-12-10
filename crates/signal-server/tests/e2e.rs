@@ -798,6 +798,7 @@ fn new_invite(db: &SqliteStore, uses: u32) -> String {
             expires_at_s: u64::MAX / 2,
             note: String::new(),
         },
+        "test",
         0,
     )
     .expect("stored");
@@ -869,8 +870,14 @@ async fn invite_errors_count_towards_the_registration_limit() {
 async fn an_allowed_key_registers_without_a_code() {
     let (addr, db) = start_in(RegistrationMode::Invite, |_| {}).await;
     let key = IdentityKey::generate().expect("key");
-    db.allow_key(&key.public_key().to_bytes(), Some("12345678903"), "", 0)
-        .expect("allowed");
+    db.allow_key(
+        &key.public_key().to_bytes(),
+        Some("12345678903"),
+        "",
+        "test",
+        0,
+    )
+    .expect("allowed");
     assert_eq!(
         registered(try_register(addr, &key, "").await),
         "12345678903"

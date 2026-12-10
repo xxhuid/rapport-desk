@@ -312,15 +312,19 @@ impl SqliteStore {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Stores a new invite code (admin command).
-    pub fn create_invite(&self, invite: &NewInvite, now_s: u64) -> StoreResult<()> {
+    /// Stores a new invite code (admin command), with its audit record in
+    /// the same transaction: the caller shows the code only after this
+    /// returns, so no usable code exists without its record.
+    pub fn create_invite(&self, invite: &NewInvite, actor: &str, now_s: u64) -> StoreResult<()> {
         if invite.uses == 0 {
             return Err(StoreError::Admin("an invite needs at least one use".into()));
         }
         if invite.expires_at_s <= now_s {
             return Err(StoreError::Admin("the expiry is in the past".into()));
         }
-        self.lock().execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO invites (code_prefix, code_hash, created_by, created_at_s,
                                   expires_at_s, uses_total, uses_left, note)
              VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?5, ?6)",
@@ -333,6 +337,19 @@ impl SqliteStore {
                 invite.note
             ],
         )?;
+        audit(
+            &tx,
+            actor,
+            "invite create",
+            &format!(
+                "invite {}, uses {}, expires {}",
+                hash_prefix(&invite.hash),
+                invite.uses,
+                format_utc(invite.expires_at_s)
+            ),
+            now_s,
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -380,7 +397,7 @@ impl SqliteStore {
 
     /// Cancels the still-usable invite whose hash starts with `prefix` (hex,
     /// at least 8 digits). Devices it registered are not affected.
-    pub fn cancel_invite(&self, prefix: &str, now_s: u64) -> StoreResult<String> {
+    pub fn cancel_invite(&self, prefix: &str, actor: &str, now_s: u64) -> StoreResult<String> {
         let prefix = prefix.to_ascii_lowercase();
         if prefix.len() < 8 || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(StoreError::Admin(
@@ -423,8 +440,16 @@ impl SqliteStore {
             "UPDATE invites SET cancelled_at_s = ?2 WHERE id = ?1",
             params![id, to_i64(now_s)],
         )?;
+        let short = hash[..8].to_owned();
+        audit(
+            &tx,
+            actor,
+            "invite cancel",
+            &format!("invite {short}"),
+            now_s,
+        )?;
         tx.commit()?;
-        Ok(hash[..8].to_owned())
+        Ok(short)
     }
 
     /// Lets `public_key` register once without an invite code, getting
@@ -434,10 +459,12 @@ impl SqliteStore {
         public_key: &[u8; 32],
         device_id: Option<&str>,
         note: &str,
+        actor: &str,
         now_s: u64,
     ) -> StoreResult<()> {
-        let conn = self.lock();
-        let registered: Option<String> = conn
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let registered: Option<String> = tx
             .query_row(
                 "SELECT device_id FROM devices WHERE public_key = ?1",
                 params![public_key.as_slice()],
@@ -449,7 +476,7 @@ impl SqliteStore {
                 "this key is already registered as {id}; it can log in"
             )));
         }
-        conn.execute(
+        tx.execute(
             "INSERT INTO allowed_keys (public_key, device_id, note, added_at_s)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (public_key) DO UPDATE
@@ -457,6 +484,18 @@ impl SqliteStore {
                  added_at_s = excluded.added_at_s",
             params![public_key.as_slice(), device_id, note, to_i64(now_s)],
         )?;
+        audit(
+            &tx,
+            actor,
+            "allow-key",
+            &format!(
+                "key {}, device ID {}",
+                full_hex(public_key),
+                device_id.unwrap_or("-")
+            ),
+            now_s,
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -489,22 +528,6 @@ impl SqliteStore {
             .collect())
     }
 
-    /// Records an administrator's action (`detail` must hold no secret:
-    /// invites are named by their hash prefix).
-    pub fn record_admin(
-        &self,
-        actor: &str,
-        action: &str,
-        detail: &str,
-        now_s: u64,
-    ) -> StoreResult<()> {
-        self.lock().execute(
-            "INSERT INTO admin_events (at_s, actor, action, detail) VALUES (?1, ?2, ?3, ?4)",
-            params![to_i64(now_s), actor, action, detail],
-        )?;
-        Ok(())
-    }
-
     /// Administrators' actions, oldest first.
     pub fn admin_events(&self) -> StoreResult<Vec<AdminEvent>> {
         let conn = self.lock();
@@ -524,13 +547,62 @@ impl SqliteStore {
     }
 
     /// Withdraws an `allow-key`. `false` if the key was not listed.
-    pub fn disallow_key(&self, public_key: &[u8; 32]) -> StoreResult<bool> {
-        let n = self.lock().execute(
+    pub fn disallow_key(
+        &self,
+        public_key: &[u8; 32],
+        actor: &str,
+        now_s: u64,
+    ) -> StoreResult<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
             "DELETE FROM allowed_keys WHERE public_key = ?1",
             params![public_key.as_slice()],
         )?;
+        if n == 1 {
+            let detail = format!("key {}", full_hex(public_key));
+            audit(&tx, actor, "allow-key remove", &detail, now_s)?;
+        }
+        tx.commit()?;
         Ok(n == 1)
     }
+}
+
+/// Records an administrator's action inside `tx` (`detail` holds no
+/// secret: invites are named by their hash prefix).
+fn audit(
+    tx: &Transaction<'_>,
+    actor: &str,
+    action: &str,
+    detail: &str,
+    now_s: u64,
+) -> StoreResult<()> {
+    tx.execute(
+        "INSERT INTO admin_events (at_s, actor, action, detail) VALUES (?1, ?2, ?3, ?4)",
+        params![to_i64(now_s), actor, action, detail],
+    )?;
+    Ok(())
+}
+
+/// `YYYY-MM-DD HH:MM` in UTC (admin output and audit records).
+pub fn format_utc(t_s: u64) -> String {
+    let days = i64::try_from(t_s / 86_400).unwrap_or(i64::MAX);
+    let secs = t_s % 86_400;
+    // Howard Hinnant's days-to-civil algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        secs / 3600,
+        secs % 3600 / 60
+    )
 }
 
 fn to_i64(v: u64) -> i64 {
@@ -771,6 +843,7 @@ mod tests {
                 expires_at_s,
                 note: "test".into(),
             },
+            "test",
             0,
         )
     }
@@ -874,7 +947,7 @@ mod tests {
             Err(StoreError::InviteInvalid)
         ));
         new_id(s.register(&[9; 32], &with([2; 32]), 10, &mut next))?;
-        assert_eq!(s.cancel_invite("02020202", 11)?, "02020202");
+        assert_eq!(s.cancel_invite("02020202", "test", 11)?, "02020202");
         assert!(matches!(
             s.register(&[8; 32], &with([2; 32]), 12, &mut next),
             Err(StoreError::InviteInvalid)
@@ -934,7 +1007,7 @@ mod tests {
     #[test]
     fn allowed_keys_skip_the_invite_once_and_get_their_id_back() -> StoreResult<()> {
         let s = SqliteStore::in_memory()?;
-        s.allow_key(&[3; 32], Some("33333333332"), "office", 0)?;
+        s.allow_key(&[3; 32], Some("33333333332"), "office", "test", 0)?;
         assert_eq!(s.allowed_keys()?.len(), 1);
         let none = Admission::Invite(InviteGiven::None);
         let r = s.register(&[3; 32], &none, 1, &mut ids(&["11111111116"]))?;
@@ -948,21 +1021,42 @@ mod tests {
         assert!(s.allowed_keys()?.is_empty());
         // Already registered: nothing to allow.
         assert!(matches!(
-            s.allow_key(&[3; 32], None, "", 2),
+            s.allow_key(&[3; 32], None, "", "test", 2),
             Err(StoreError::Admin(_))
         ));
         // The wanted ID is taken: a new one.
-        s.allow_key(&[4; 32], Some("33333333332"), "", 2)?;
+        s.allow_key(&[4; 32], Some("33333333332"), "", "test", 2)?;
         let id = new_id(s.register(&[4; 32], &none, 3, &mut ids(&["44444444440"])))?;
         assert_eq!(id, "44444444440");
         // Withdrawn before use.
-        s.allow_key(&[5; 32], None, "", 4)?;
-        assert!(s.disallow_key(&[5; 32])?);
-        assert!(!s.disallow_key(&[5; 32])?);
+        s.allow_key(&[5; 32], None, "", "test", 4)?;
+        assert!(s.disallow_key(&[5; 32], "test", 9)?);
+        assert!(!s.disallow_key(&[5; 32], "test", 9)?);
         assert!(matches!(
             s.register(&[5; 32], &none, 5, &mut ids(&["55555555558"])),
             Err(StoreError::InviteRequired)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn admin_changes_and_their_audit_records_commit_together() -> StoreResult<()> {
+        let s = SqliteStore::in_memory()?;
+        invite(&s, [9; 32], 1, 100)?;
+        // The same code again fails on the unique hash: no record either.
+        assert!(invite(&s, [9; 32], 1, 100).is_err());
+        assert!(s.cancel_invite("ffffffff", "test", 1).is_err());
+        s.allow_key(&[1; 32], None, "", "test", 2)?;
+        assert!(!s.disallow_key(&[2; 32], "test", 3)?);
+        let events = s.admin_events()?;
+        let actions: Vec<&str> = events.iter().map(|e| e.action.as_str()).collect();
+        assert_eq!(actions, ["invite create", "allow-key"]);
+        assert!(
+            events[0]
+                .detail
+                .starts_with("invite 09090909, uses 1, expires 1970-01-01")
+        );
+        assert!(events.iter().all(|e| e.actor == "test"));
         Ok(())
     }
 
@@ -974,25 +1068,25 @@ mod tests {
         other[5] = 0;
         invite(&s, other, 1, 100)?;
         assert!(matches!(
-            s.cancel_invite("abab", 1),
+            s.cancel_invite("abab", "test", 1),
             Err(StoreError::Admin(_))
         ));
         assert!(matches!(
-            s.cancel_invite("abababab", 1),
+            s.cancel_invite("abababab", "test", 1),
             Err(StoreError::Admin(_))
         ));
         assert!(matches!(
-            s.cancel_invite("cdcdcdcd", 1),
+            s.cancel_invite("cdcdcdcd", "test", 1),
             Err(StoreError::Admin(_))
         ));
-        assert_eq!(s.cancel_invite("ABABABABABAB", 1)?, "abababab");
+        assert_eq!(s.cancel_invite("ABABABABABAB", "test", 1)?, "abababab");
         assert!(matches!(
-            s.cancel_invite("ababababababab", 1),
+            s.cancel_invite("ababababababab", "test", 1),
             Err(StoreError::Admin(_))
         ));
         // Expired ones cannot be cancelled either.
         assert!(matches!(
-            s.cancel_invite("ababababab00", 200),
+            s.cancel_invite("ababababab00", "test", 200),
             Err(StoreError::Admin(_))
         ));
         Ok(())

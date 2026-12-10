@@ -67,21 +67,13 @@ pub fn run(
     actor: &str,
     out: &mut dyn Write,
 ) -> Res {
+    // Each change and its audit record are one transaction in the store.
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let audit = |action: &str, detail: &str| {
-        store
-            .record_admin(actor, action, detail, now_s)
-            .map_err(text)
-    };
     match args.as_slice() {
-        ["invite", "create", rest @ ..] => {
-            let detail = create(store, rest, now_s, out)?;
-            audit("invite create", &detail)
-        }
+        ["invite", "create", rest @ ..] => create(store, rest, now_s, actor, out),
         ["invite", "list"] => list(store, now_s, out),
         ["invite", "cancel", prefix] => {
-            let p = store.cancel_invite(prefix, now_s).map_err(text)?;
-            audit("invite cancel", &format!("invite {p}"))?;
+            let p = store.cancel_invite(prefix, actor, now_s).map_err(text)?;
             say(
                 out,
                 &format!("cancelled invite {p}; devices it registered stay registered"),
@@ -89,19 +81,17 @@ pub fn run(
         }
         ["allow-key", "--list"] => list_keys(store, out),
         ["allow-key", "--remove", pk] => {
-            if store.disallow_key(&public_key(pk)?).map_err(text)? {
-                audit(
-                    "allow-key remove",
-                    &format!("key {}", pk.to_ascii_lowercase()),
-                )?;
+            if store
+                .disallow_key(&public_key(pk)?, actor, now_s)
+                .map_err(text)?
+            {
                 say(out, "removed")
             } else {
                 Err("that key is not in the list".into())
             }
         }
         ["allow-key", pk, rest @ ..] if !pk.starts_with("--") => {
-            let detail = allow(store, pk, rest, now_s, out)?;
-            audit("allow-key", &detail)
+            allow(store, pk, rest, now_s, actor, out)
         }
         ["audit"] => list_audit(store, out),
         _ => Err(USAGE.into()),
@@ -156,13 +146,8 @@ fn note(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
-/// Returns the audit detail (no secret: the hash prefix names the invite).
-fn create(
-    store: &SqliteStore,
-    rest: &[&str],
-    now_s: u64,
-    out: &mut dyn Write,
-) -> Result<String, String> {
+/// The code is printed only once it and its audit record are committed.
+fn create(store: &SqliteStore, rest: &[&str], now_s: u64, actor: &str, out: &mut dyn Write) -> Res {
     let mut uses = DEFAULT_USES;
     let mut days = DEFAULT_DAYS;
     let mut text_note = String::new();
@@ -196,6 +181,7 @@ fn create(
                 expires_at_s,
                 note: text_note,
             },
+            actor,
             now_s,
         )
         .map_err(text)?;
@@ -209,11 +195,7 @@ fn create(
             code.display().as_str(),
             utc(expires_at_s),
         ),
-    )?;
-    Ok(format!(
-        "invite {id}, uses {uses}, expires {}",
-        utc(expires_at_s)
-    ))
+    )
 }
 
 fn status_name(s: InviteStatus) -> &'static str {
@@ -274,14 +256,14 @@ fn public_key(hex: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
-/// Returns the audit detail.
 fn allow(
     store: &SqliteStore,
     pk: &str,
     rest: &[&str],
     now_s: u64,
+    actor: &str,
     out: &mut dyn Write,
-) -> Result<String, String> {
+) -> Res {
     let key = public_key(pk)?;
     let mut device_id = None;
     let mut text_note = String::new();
@@ -294,17 +276,12 @@ fn allow(
         }
     }
     store
-        .allow_key(&key, device_id.as_deref(), &text_note, now_s)
+        .allow_key(&key, device_id.as_deref(), &text_note, actor, now_s)
         .map_err(text)?;
     say(
         out,
         "allowed: this key can register once without an invite code",
-    )?;
-    Ok(format!(
-        "key {}, device ID {}",
-        pk.to_ascii_lowercase(),
-        device_id.as_deref().unwrap_or("-")
-    ))
+    )
 }
 
 fn list_keys(store: &SqliteStore, out: &mut dyn Write) -> Res {
@@ -331,25 +308,8 @@ fn list_keys(store: &SqliteStore, out: &mut dyn Write) -> Res {
     Ok(())
 }
 
-/// `YYYY-MM-DD HH:MM` in UTC.
 fn utc(t_s: u64) -> String {
-    let days = i64::try_from(t_s / 86_400).unwrap_or(i64::MAX);
-    let secs = t_s % 86_400;
-    // Howard Hinnant's days-to-civil algorithm.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
-        secs / 3600,
-        secs % 3600 / 60
-    )
+    crate::store::format_utc(t_s)
 }
 
 #[cfg(test)]
