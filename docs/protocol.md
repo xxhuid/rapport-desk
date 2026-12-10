@@ -671,6 +671,7 @@ FileCancel{ transfer_id, reason }
 | | 62 | `ENDED_BY_PEER` | 对方主动断开 |
 | | 63 | `ENDED_BY_LOCAL_USER` | A 端用户点了断开 |
 | | 64 | `TAKEN_OVER` | 会话空闲，已被其他控制端接替（6.9 第 4 条），不自动重连 |
+| 本机 | 70 | `SIGNAL_OFFLINE` | 本机与信令的连接断开，消息没有发出（只用于本机 IPC，`docs/stage2-ipc-design.md`） |
 
 新增错误码只能追加；客户端遇到不认识的码显示本地语言的"未知错误（代码 N）"，并把 `debug` 写入日志。
 
