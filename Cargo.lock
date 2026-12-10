@@ -3832,6 +3832,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rapport-ipc"
+version = "0.2.0"
+dependencies = [
+ "prost",
+ "rapport-protocol",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows-sys 0.101.0",
+ "zeroize",
+]
+
+[[package]]
 name = "rapport-keystore"
 version = "0.2.0"
 dependencies = [

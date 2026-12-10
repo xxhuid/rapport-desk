@@ -1,0 +1,87 @@
+syntax = "proto3";
+
+package rapport.v1;
+
+import "rapport/v1/common.proto";
+import "rapport/v1/peer.proto";
+import "rapport/v1/signal.proto";
+
+// Contract for docs/stage2-ipc-design.md. Changes require owner approval (AGENTS.md §9.3).
+// Only additive, backward-compatible changes: never renumber, remove or repurpose fields.
+// Local only: these messages travel between rapport-client and rapport-agent on the
+// same computer and never leave it.
+
+message IpcMessage {
+  // Set by the client on requests (non-zero), echoed on the reply; 0 on events.
+  uint64 request_id = 1;
+  oneof body {
+    // Handshake
+    IpcHello hello = 10;                          // C → A, first message
+    IpcWelcome welcome = 11;                      // A → C, reply to hello
+    // Generic replies
+    IpcOk ok = 12;
+    Error error = 13;                             // common.proto; args/debug never hold secrets
+    // Status
+    GetStatus get_status = 20;                    // C → A
+    AgentStatus status = 21;                      // A → C: reply, and event while watching
+    WatchStatus watch_status = 22;                // C → A
+    // Outgoing sessions: this computer is the controller (C)
+    OpenLocalSession open_local_session = 30;     // C → A
+    LocalSessionOpened local_session_opened = 31; // A → C
+    CloseLocalSession close_local_session = 32;   // C → A
+    PeerEnvelope peer_out = 33;                   // C → A → signaling
+    PeerEnvelope peer_in = 34;                    // signaling → A → C
+    TurnCredentials turn_credentials = 35;        // signaling → A → C
+    // Incoming sessions: this computer is controlled (A)
+    EndSession end_session = 40;                  // C → A, same as the tray's "Disconnect"
+  }
+}
+
+message IpcHello {
+  uint32 ipc_version = 1;                         // 1
+  VersionInfo client = 2;
+}
+
+message IpcWelcome {
+  uint32 ipc_version = 1;
+  VersionInfo agent = 2;
+  IpcTier tier = 3;                               // highest tier this connection may use
+}
+
+enum IpcTier {
+  IPC_TIER_UNSPECIFIED = 0;
+  IPC_TIER_NORMAL = 1;
+  IPC_TIER_LOCAL_CONFIRM = 2;                     // client in the agent's own Windows session
+  IPC_TIER_ADMIN = 3;                             // stage 3: elevated client
+}
+
+message IpcOk {}
+
+message GetStatus {}
+message WatchStatus { bool on = 1; }
+
+enum SignalState {
+  SIGNAL_STATE_UNSPECIFIED = 0;
+  SIGNAL_STATE_CONNECTING = 1;
+  SIGNAL_STATE_ONLINE = 2;
+  SIGNAL_STATE_OFFLINE = 3;
+}
+
+message AgentStatus {
+  SignalState signal = 1;
+  string device_id = 2;                           // empty until registered
+  ErrorCode offline_reason = 3;                   // DEVICE_REVOKED, UPGRADE_REQUIRED, INVITE_REQUIRED, INVITE_INVALID; else unset
+  repeated IncomingSessionInfo sessions = 4;      // who is controlling this computer now
+}
+
+message IncomingSessionInfo {
+  bytes session_id = 1;                           // 16 bytes
+  string controller_device_id = 2;
+  uint64 started_at_s = 3;
+  bool has_input = 4;                             // holds the input right (protocol 6.9)
+}
+
+message OpenLocalSession { string target_device_id = 1; }
+message LocalSessionOpened { bytes session_id = 1; }  // 16 random bytes chosen by A
+message CloseLocalSession { bytes session_id = 1; }
+message EndSession { bytes session_id = 1; }
