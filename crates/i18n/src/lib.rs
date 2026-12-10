@@ -10,6 +10,7 @@ use fluent_bundle::{FluentArgs, FluentResource};
 use unic_langid::LanguageIdentifier;
 
 pub use fluent_bundle::FluentArgs as Args;
+pub use fluent_bundle::FluentValue;
 
 /// Fallback language when a message or a whole locale is missing.
 pub const FALLBACK: &str = "en";
@@ -28,6 +29,11 @@ pub const RESOURCES: &[(&str, &str, &str)] = &[
         include_str!("../../../locales/en/client.ftl"),
     ),
     (
+        "en",
+        "agent.ftl",
+        include_str!("../../../locales/en/agent.ftl"),
+    ),
+    (
         "zh-CN",
         "common.ftl",
         include_str!("../../../locales/zh-CN/common.ftl"),
@@ -36,6 +42,11 @@ pub const RESOURCES: &[(&str, &str, &str)] = &[
         "zh-CN",
         "client.ftl",
         include_str!("../../../locales/zh-CN/client.ftl"),
+    ),
+    (
+        "zh-CN",
+        "agent.ftl",
+        include_str!("../../../locales/zh-CN/agent.ftl"),
     ),
 ];
 

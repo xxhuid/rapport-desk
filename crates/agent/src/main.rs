@@ -1,16 +1,22 @@
 //! Rapport agent (controlled side), `docs/stage2-agent-design.md`.
 //!
 //! Stage 2 runs as the signed-in user: it registers with the signaling
-//! server, stays online and (in later steps of task 2.4) serves sessions.
+//! server, stays online, serves incoming sessions and shows a tray icon and
+//! the "being controlled" indicator (design §8).
 //! Builds with `--features dev-lan` keep the stage 1 LAN mode as the
 //! default; `rapport-agent signal ...` runs the signaling mode there.
 //! Builds with `--features dev-setup` add `rapport-agent dev-setup ...` to
 //! set the password and TOTP.
 //! Stage 3 makes the agent a system service.
+//!
+//! Release builds on Windows have no console window (design §8.3); start
+//! with `--console` to see the log there as well.
 
-// Partly used by `dev-setup` now; the session manager uses the rest from
-// step 4 on.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod acl;
 mod auth_store;
+mod autostart;
 mod config;
 #[cfg(feature = "dev-setup")]
 mod dev_setup;
@@ -21,42 +27,87 @@ compile_error!("the dev-setup feature is for debug builds only");
 mod identity;
 #[cfg(all(windows, feature = "dev-lan"))]
 mod lan;
+mod logging;
 // Built everywhere so its tests run on every platform. Only Windows has a
 // frame source so far (AGENTS.md §2), so elsewhere it is used by tests only.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod media;
+mod migrate;
 mod paths;
 mod process;
 mod router;
 mod run;
-// Wired into the session manager in step 4; the LAN mode uses only part
-// of the arbiter.
 mod sessions;
+// The texts are tested everywhere; only the Windows shell shows them yet.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod shell;
 mod signal;
 mod state;
+#[cfg(windows)]
+mod ui;
 
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
 mod tests;
 
+use tracing_subscriber::prelude::*;
+
+/// Shows the log on a console too (release builds have none by default).
+const CONSOLE_FLAG: &str = "--console";
+
 fn version_line() -> String {
     format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
 }
 
-fn main() {
+/// Gives a windowless (release) process a console: the one it was started
+/// from, or a new one.
+#[cfg(windows)]
+fn attach_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole};
+    // SAFETY: plain Win32 calls without pointers.
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            AllocConsole();
+        }
+    }
+}
+
+/// Starts logging: to the daily files once their directory is known, and
+/// to the console when there is one.
+fn init_logging(console: bool) -> logging::LogFiles {
+    let files = logging::LogFiles::default();
     // Library logs (webrtc-rs ICE probing unreachable virtual adapters, for
     // example) are hidden by default; RUST_LOG overrides, e.g. RUST_LOG=debug.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("off,rapport_agent=info"));
-    tracing_subscriber::fmt()
+    let to_file = tracing_subscriber::fmt::layer()
         .with_target(false)
-        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(files.clone());
+    let to_console = console.then(|| tracing_subscriber::fmt::layer().with_target(false));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(to_file)
+        .with(to_console)
         .init();
+    files
+}
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let console_asked = args.iter().any(|a| a == CONSOLE_FLAG);
+    args.retain(|a| a != CONSOLE_FLAG);
+    // Debug builds and other platforms always have their console.
+    let console = console_asked || cfg!(debug_assertions) || !cfg!(windows);
+    #[cfg(windows)]
+    if console_asked && !cfg!(debug_assertions) {
+        attach_console();
+    }
+    let logs = init_logging(console);
     tracing::info!("{}", version_line());
     process::init();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(feature = "dev-setup")]
     if let Some((first, rest)) = args.split_first()
         && first == "dev-setup"
@@ -69,14 +120,15 @@ fn main() {
     }
     #[cfg(all(windows, feature = "dev-lan"))]
     let result = match args.split_first() {
-        Some((first, rest)) if first == "signal" => run::run(rest),
+        Some((first, rest)) if first == "signal" => run::run(rest, &logs),
         _ => lan::run(args),
     };
     #[cfg(not(all(windows, feature = "dev-lan")))]
-    let result = run::run(&args);
+    let result = run::run(&args, &logs);
 
     if let Err(e) = result {
         tracing::error!("{e}");
+        run::show_start_error(&e.to_string());
         std::process::exit(1);
     }
 }

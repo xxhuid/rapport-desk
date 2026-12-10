@@ -1,0 +1,256 @@
+//! What the tray and the "being controlled" indicator show, and what they
+//! can ask of the agent (`docs/stage2-agent-design.md` §8). Platform
+//! independent: the texts are decided here and tested on every platform;
+//! `ui::windows` only draws them.
+
+use std::path::Path;
+
+use rapport_crypto::SessionId;
+use rapport_i18n::{Args, FluentValue, Localizer};
+use rapport_protocol::device_id::DeviceId;
+
+use crate::signal::OfflineReason;
+
+/// The agent's state as the shell shows it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct View {
+    pub status: ViewStatus,
+    pub device_id: Option<String>,
+    /// Active sessions: the controller's device ID for each.
+    pub sessions: Vec<(SessionId, String)>,
+    /// The latest notice and a counter, so each one is shown once.
+    pub notice: Option<(u64, Notice)>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewStatus {
+    #[default]
+    Connecting,
+    Online,
+    Offline(OfflineReason),
+}
+
+/// Shown once as a balloon (design §8.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    ClockSkew { seconds: i64 },
+    DeviceIdChanged { device_id: String },
+    Revoked,
+    UpgradeRequired,
+}
+
+/// From the shell to the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellCommand {
+    /// The local user ends this session ("Disconnect"; security rule 5).
+    EndSession(SessionId),
+    Quit,
+}
+
+/// The single-instance mutex name (design §8.3): `Local\rapport-agent`, or
+/// one per data directory, so `--data-dir` can still run several agents on
+/// one computer for tests. Case-insensitive like Windows paths.
+pub fn instance_name(data_dir: Option<&Path>) -> String {
+    const BASE: &str = r"Local\rapport-agent";
+    let Some(dir) = data_dir else {
+        return BASE.to_owned();
+    };
+    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned());
+    // FNV-1a: stable across builds, unlike `DefaultHasher`.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in dir.to_string_lossy().to_lowercase().bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{BASE}-{h:016x}")
+}
+
+/// Device IDs as people read them: `123 4567 8901`.
+pub fn display_id(id: &str) -> String {
+    DeviceId::parse(id).map_or_else(|_| id.to_owned(), |d| d.to_string())
+}
+
+fn one(name: &'static str, value: impl Into<FluentValue<'static>>) -> Args<'static> {
+    let mut a = Args::new();
+    a.set(name, value);
+    a
+}
+
+/// All texts the shell needs for one [`View`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Texts {
+    pub tooltip: String,
+    pub status: String,
+    pub device_id: String,
+    /// `None` without an active session (the item is not shown).
+    pub disconnect: Option<String>,
+    pub open_logs: String,
+    pub autostart: String,
+    pub quit: String,
+    /// "<peer> is controlling this computer"; `None` hides the indicator.
+    pub indicator: Option<String>,
+    pub indicator_button: String,
+}
+
+pub fn texts(l: &Localizer, v: &View) -> Texts {
+    let peer = v.sessions.first().map(|(_, d)| display_id(d));
+    let status = match (&peer, v.status) {
+        (Some(p), _) => l.format("agent-status-controlled", Some(&one("peer", p.clone()))),
+        (None, ViewStatus::Connecting) => l.format("agent-status-connecting", None),
+        (None, ViewStatus::Online) => l.format("agent-status-online", None),
+        (None, ViewStatus::Offline(OfflineReason::Disconnected)) => {
+            l.format("agent-status-offline", None)
+        }
+        (None, ViewStatus::Offline(OfflineReason::Revoked)) => {
+            l.format("agent-status-revoked", None)
+        }
+        (None, ViewStatus::Offline(OfflineReason::UpgradeRequired)) => {
+            l.format("agent-status-upgrade", None)
+        }
+    };
+    let device_id = match &v.device_id {
+        Some(id) => l.format("agent-menu-device-id", Some(&one("id", display_id(id)))),
+        None => l.format("agent-menu-device-id-none", None),
+    };
+    Texts {
+        tooltip: l.format("agent-tray-tooltip", Some(&one("status", status.clone()))),
+        status,
+        device_id,
+        disconnect: peer
+            .as_ref()
+            .map(|_| l.format("agent-menu-disconnect", None)),
+        open_logs: l.format("agent-menu-open-logs", None),
+        autostart: l.format("agent-menu-autostart", None),
+        quit: l.format("agent-menu-quit", None),
+        indicator: peer.map(|p| l.format("being-controlled-banner", Some(&one("peer", p)))),
+        indicator_button: l.format("disconnect-button", None),
+    }
+}
+
+/// Balloon title and text for a notice.
+pub fn notice_text(l: &Localizer, n: &Notice) -> (String, String) {
+    match n {
+        Notice::ClockSkew { seconds } => (
+            l.format("agent-notice-clock-skew-title", None),
+            l.format(
+                "agent-notice-clock-skew",
+                Some(&one("seconds", seconds.unsigned_abs())),
+            ),
+        ),
+        Notice::DeviceIdChanged { device_id } => (
+            l.format("agent-notice-id-changed-title", None),
+            l.format(
+                "agent-notice-id-changed",
+                Some(&one("id", display_id(device_id))),
+            ),
+        ),
+        Notice::Revoked => (
+            l.format("agent-notice-revoked-title", None),
+            l.format("agent-notice-revoked", None),
+        ),
+        Notice::UpgradeRequired => (
+            l.format("agent-notice-upgrade-title", None),
+            l.format("agent-notice-upgrade", None),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sid(n: u8) -> SessionId {
+        SessionId::from_bytes(&[n; 16]).unwrap()
+    }
+
+    /// Every text resolves (a missing message would show its ID).
+    fn resolved(s: &str) {
+        assert!(!s.contains("agent-"), "unresolved: {s}");
+        assert!(!s.is_empty());
+    }
+
+    #[test]
+    fn one_instance_per_data_directory() {
+        let default = instance_name(None);
+        assert_eq!(default, r"Local\rapport-agent");
+        let a = instance_name(Some(Path::new("/tmp/A")));
+        assert_ne!(a, default);
+        assert!(a.starts_with(&default));
+        assert_eq!(a, instance_name(Some(Path::new("/TMP/a"))));
+        assert_ne!(a, instance_name(Some(Path::new("/tmp/b"))));
+    }
+
+    #[test]
+    fn ids_are_grouped() {
+        let id = DeviceId::from_body("1234567890").unwrap();
+        assert_eq!(display_id(id.as_str()).split(' ').count(), 3);
+        assert_eq!(display_id("bogus"), "bogus");
+    }
+
+    #[test]
+    fn every_state_has_texts_in_both_languages() {
+        for locale in ["en", "zh-CN"] {
+            let l = Localizer::new(locale);
+            let id = DeviceId::from_body("1234567890")
+                .unwrap()
+                .as_str()
+                .to_owned();
+            for status in [
+                ViewStatus::Connecting,
+                ViewStatus::Online,
+                ViewStatus::Offline(OfflineReason::Disconnected),
+                ViewStatus::Offline(OfflineReason::Revoked),
+                ViewStatus::Offline(OfflineReason::UpgradeRequired),
+            ] {
+                let v = View {
+                    status,
+                    device_id: Some(id.clone()),
+                    ..Default::default()
+                };
+                let t = texts(&l, &v);
+                for s in [
+                    &t.tooltip,
+                    &t.status,
+                    &t.device_id,
+                    &t.open_logs,
+                    &t.autostart,
+                    &t.quit,
+                ] {
+                    resolved(s);
+                }
+                assert!(t.indicator.is_none() && t.disconnect.is_none());
+            }
+            let t = texts(&l, &View::default());
+            resolved(&t.device_id);
+            for n in [
+                Notice::ClockSkew { seconds: -90 },
+                Notice::DeviceIdChanged {
+                    device_id: id.clone(),
+                },
+                Notice::Revoked,
+                Notice::UpgradeRequired,
+            ] {
+                let (title, text) = notice_text(&l, &n);
+                resolved(&title);
+                resolved(&text);
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_shows_the_indicator_with_the_peer() {
+        let l = Localizer::new("en");
+        let peer = DeviceId::from_body("9876543210").unwrap();
+        let v = View {
+            status: ViewStatus::Online,
+            sessions: vec![(sid(1), peer.as_str().to_owned())],
+            ..Default::default()
+        };
+        let t = texts(&l, &v);
+        let shown = peer.to_string();
+        assert!(t.indicator.as_deref().unwrap().contains(&shown));
+        assert!(t.status.contains(&shown));
+        assert!(t.disconnect.is_some());
+        resolved(&t.indicator_button);
+    }
+}

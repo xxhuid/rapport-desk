@@ -116,6 +116,9 @@ pub enum Command {
         done: oneshot::Sender<()>,
     },
     Shutdown,
+    /// The local user ends this session: release input, tell the
+    /// controller over DTLS, hang up (`ENDED_BY_LOCAL_USER`).
+    EndByLocalUser,
 }
 
 /// The manager's answer once the session authenticated.
@@ -249,6 +252,9 @@ impl Incoming {
                     let _ = done.send(());
                     return End::new(EndReason::TakenOver, ErrorCode::TakenOver);
                 }
+                Some(Command::EndByLocalUser) => {
+                    return End::new(EndReason::LocalUser, ErrorCode::EndedByLocalUser);
+                }
                 Some(Command::Shutdown) | None => {
                     return End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser);
                 }
@@ -317,6 +323,10 @@ impl Incoming {
                     Some(Command::TakeOver { done, .. }) => {
                         // Not active: nothing to hand over.
                         let _ = done.send(());
+                    }
+                    // Not active yet: the indicator does not show it.
+                    Some(Command::EndByLocalUser) => {
+                        return Err(End::new(EndReason::LocalUser, ErrorCode::EndedByLocalUser));
                     }
                     Some(Command::Shutdown) | None => {
                         return Err(End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser));
@@ -697,6 +707,13 @@ impl Incoming {
                 self.take_over(live, &by_device).await;
                 let _ = done.send(());
                 Some(End::new(EndReason::TakenOver, ErrorCode::TakenOver))
+            }
+            Some(Command::EndByLocalUser) => {
+                if self.shared.arbiter().release(self.id) {
+                    self.host.inject(InputJob::ReleaseAll);
+                }
+                self.control_hangup(live, ErrorCode::EndedByLocalUser).await;
+                Some(End::new(EndReason::LocalUser, ErrorCode::EndedByLocalUser))
             }
             Some(Command::Shutdown) | None => {
                 self.control_hangup(live, ErrorCode::EndedByLocalUser).await;

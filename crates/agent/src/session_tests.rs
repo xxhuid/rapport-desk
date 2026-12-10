@@ -18,14 +18,15 @@ use rapport_session::ControllerSession;
 use rapport_session::controller::ControllerEvent;
 use rapport_session::establish::{ControllerEstablish, SealedChannel};
 use rapport_transport::{Channel, Event, IceCandidate, Peer, Role, TransportConfig};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::media::{Control, FrameSource, MediaPipeline, SourceOutput, VideoFrame};
-use crate::run::version_info;
+use crate::run::{ShellLink, version_info};
 use crate::sessions::hooks::{AllowAll, LogAudit, MAX_FAILURES, MemoryLimiter};
 use crate::sessions::host::{Host, InputJob};
 use crate::sessions::incoming::SessionOptions;
 use crate::sessions::manager::Deps;
+use crate::shell::{ShellCommand, View, ViewStatus};
 use crate::signal::{SignalEvent, SignalHandle, spawn};
 use crate::tests::{MemIds, WAIT, client_config, next_event, online, real_server};
 
@@ -66,6 +67,9 @@ struct Agent {
     store: Arc<MemoryStore>,
     input: std::sync::mpsc::Receiver<InputJob>,
     captures: Arc<AtomicUsize>,
+    /// What the tray and the indicator would show, and their commands.
+    view: watch::Receiver<View>,
+    shell: mpsc::UnboundedSender<ShellCommand>,
     _stop: oneshot::Sender<()>,
 }
 
@@ -116,11 +120,17 @@ impl Agent {
         let pk = key.public_key();
         let ids = Arc::new(MemIds::default());
         let (stop, stopped) = oneshot::channel::<()>();
+        let (shell, commands) = mpsc::unbounded_channel();
+        let (view_tx, view) = watch::channel(View::default());
         tokio::spawn(crate::run::serve(
             client_config(std::slice::from_ref(&url)),
             key,
             ids.clone(),
             deps,
+            Some(ShellLink {
+                commands,
+                view: view_tx,
+            }),
             async {
                 let _ = stopped.await;
             },
@@ -142,6 +152,8 @@ impl Agent {
                 store,
                 input,
                 captures,
+                view,
+                shell,
                 _stop: stop,
             },
             url,
@@ -175,6 +187,7 @@ enum Refused {
 }
 
 struct Controller {
+    device_id: String,
     key: Arc<IdentityKey>,
     signal: SignalHandle,
     events: mpsc::Receiver<SignalEvent>,
@@ -207,9 +220,10 @@ impl Controller {
             Arc::new(MemIds::default()),
             tx,
         );
-        online(&signal).await;
+        let device_id = online(&signal).await;
         let _ = next_event(&mut events).await; // DeviceIdAssigned
         Self {
+            device_id,
             key,
             signal,
             events,
@@ -669,4 +683,58 @@ async fn a_signaling_hangup_after_dtls_is_ignored() {
     c.seen.retain(|e| !matches!(e, Event::VideoFrame { .. }));
     while c.events.try_recv().is_ok() {}
     c.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+}
+
+impl Agent {
+    /// Waits until the shell's view matches `pred`.
+    async fn view_until(&mut self, pred: impl Fn(&View) -> bool) -> View {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                {
+                    let v = self.view.borrow_and_update();
+                    if pred(&v) {
+                        return v.clone();
+                    }
+                }
+                self.view.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("view did not change as expected")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_indicator_shows_the_session_and_disconnect_ends_it() {
+    // Security rule 5: while controlled, the indicator names the
+    // controller; its button releases input and hangs up over DTLS.
+    let (mut agent, url) = Agent::start(true).await;
+    let v = agent
+        .view_until(|v| v.status == ViewStatus::Online && v.device_id.is_some())
+        .await;
+    assert!(v.sessions.is_empty());
+
+    let mut ctl = Controller::new(&url).await;
+    let mut c = ctl
+        .connect(&agent.id, PASSWORD, Offer::Honest)
+        .await
+        .unwrap();
+    c.start().await;
+    let key = c.session.key(4, true, None);
+    c.send(key).await;
+    agent.injected(|j| matches!(j, InputJob::Cmd(_))).await;
+
+    let v = agent.view_until(|v| v.sessions.len() == 1).await;
+    let (session, peer) = v.sessions[0].clone();
+    assert_eq!(peer, ctl.device_id);
+
+    agent.shell.send(ShellCommand::EndSession(session)).unwrap();
+    agent.injected(|j| *j == InputJob::ReleaseAll).await;
+    let ev = c
+        .until_control(|e| matches!(e, ControllerEvent::Hangup { .. }))
+        .await;
+    assert!(
+        matches!(ev, ControllerEvent::Hangup { reason } if reason == ErrorCode::EndedByLocalUser as i32)
+    );
+    agent.view_until(|v| v.sessions.is_empty()).await;
 }

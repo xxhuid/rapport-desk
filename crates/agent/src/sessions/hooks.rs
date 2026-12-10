@@ -201,6 +201,8 @@ pub enum EndReason {
     Error,
     /// The agent shut down.
     Shutdown,
+    /// The local user clicked "Disconnect" (security rule 5).
+    LocalUser,
 }
 
 /// The audit log (task 2.10). Metadata only: never passwords, codes,
