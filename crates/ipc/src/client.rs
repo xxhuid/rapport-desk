@@ -52,6 +52,15 @@ fn lock(p: &Pending) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<B
     p.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Wipes the secrets of a reply nobody will read.
+fn wipe_body(body: Body) {
+    let mut msg = IpcMessage {
+        request_id: 0,
+        body: Some(body),
+    };
+    crate::message::wipe_secrets(&mut msg);
+}
+
 impl IpcClient {
     pub async fn handshake<S>(
         mut stream: S,
@@ -127,8 +136,13 @@ impl IpcClient {
                     // A dropped receiver just means nobody listens.
                     let _ = events_tx.send(body).await;
                 } else if let Some(tx) = lock(&reader_pending).remove(&msg.request_id) {
-                    let _ = tx.send(body);
+                    // The caller gave up (timed out) just now.
+                    if let Err(body) = tx.send(body) {
+                        wipe_body(body);
+                    }
                 } else {
+                    // A late reply may carry secrets (TOTP URI, recovery codes).
+                    wipe_body(body);
                     tracing::debug!("IPC reply to an unknown request dropped");
                 }
             }
