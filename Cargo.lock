@@ -3755,9 +3755,12 @@ dependencies = [
 name = "rapport-client"
 version = "0.2.0"
 dependencies = [
+ "rapport-controller",
  "rapport-crypto",
  "rapport-decoder",
  "rapport-input",
+ "rapport-ipc",
+ "rapport-keystore",
  "rapport-protocol",
  "rapport-session",
  "rapport-transport",
@@ -3770,6 +3773,7 @@ dependencies = [
  "tracing-subscriber",
  "windows 0.101.0",
  "windows-sys 0.101.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -3783,6 +3787,7 @@ dependencies = [
  "rapport-protocol",
  "rapport-session",
  "rapport-transport",
+ "sha2 0.11.3",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
@@ -3884,6 +3889,7 @@ dependencies = [
  "prost",
  "prost-build",
  "protox",
+ "serde_json",
  "thiserror 2.0.21",
  "zeroize",
 ]

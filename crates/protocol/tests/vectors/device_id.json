@@ -1,0 +1,81 @@
+{
+  "comment": "Device ID test vectors shared by Rust (crates/protocol/tests/device_id_vectors.rs) and the client UI (apps/client/tests/deviceId.test.ts). display: groups of 3, then 4.",
+  "cases": [
+    {
+      "input": "12345678903",
+      "valid": true,
+      "digits": "12345678903",
+      "display": "123 4567 8903"
+    },
+    {
+      "input": "123 4567 8903",
+      "valid": true,
+      "digits": "12345678903",
+      "display": "123 4567 8903"
+    },
+    {
+      "input": "123-4567-8903",
+      "valid": true,
+      "digits": "12345678903",
+      "display": "123 4567 8903"
+    },
+    {
+      "input": " 123 4567-8903 ",
+      "valid": true,
+      "digits": "12345678903",
+      "display": "123 4567 8903"
+    },
+    {
+      "input": "79927398713",
+      "valid": true,
+      "digits": "79927398713",
+      "display": "799 2739 8713"
+    },
+    {
+      "input": "9876543210987658",
+      "valid": true,
+      "digits": "9876543210987658",
+      "display": "987 6543 2109 8765 8"
+    },
+    {
+      "input": "12345678904",
+      "valid": false,
+      "why": "check digit"
+    },
+    {
+      "input": "02345678903",
+      "valid": false,
+      "why": "leading zero"
+    },
+    {
+      "input": "1234",
+      "valid": false,
+      "why": "too short"
+    },
+    {
+      "input": "",
+      "valid": false,
+      "why": "empty"
+    },
+    {
+      "input": "98765432109876544",
+      "valid": false,
+      "why": "too long"
+    },
+    {
+      "input": "1234567890a",
+      "valid": false,
+      "why": "not a digit"
+    },
+    {
+      "input": "１2345678903",
+      "valid": false,
+      "why": "full-width digit"
+    },
+    {
+      "input": "123_4567_8903",
+      "valid": false,
+      "why": "separator"
+    }
+  ]
+}

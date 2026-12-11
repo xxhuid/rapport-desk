@@ -27,3 +27,24 @@ pub use connect::{ConnectOptions, ConnectParams, Connection, Stage, connect};
 pub use error::ConnectError;
 pub use link::{AgentLink, Inbound, LocalSession};
 pub use secret::{Password, SecondFactorCode};
+
+/// How a device key is shown to people comparing it (design §6.3): the
+/// first 8 bytes of its SHA-256, as 4 groups of 4 hex digits.
+pub fn key_fingerprint(public_key: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(public_key);
+    digest[..8]
+        .chunks(2)
+        .map(|c| format!("{:02X}{:02X}", c[0], c[1]))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fingerprints_are_short_and_grouped() {
+        // SHA-256 of 32 zero bytes starts 66 68 7a ad f8 62 bd 77.
+        assert_eq!(super::key_fingerprint(&[0; 32]), "6668 7AAD F862 BD77");
+    }
+}

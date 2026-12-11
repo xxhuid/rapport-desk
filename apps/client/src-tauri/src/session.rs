@@ -1,7 +1,7 @@
 //! A remote-control session once its connection is up
 //! (`docs/stage2-client-design.md` §9): video window, rendering, input and
-//! the session protocol. How the connection was made (`dev_lan` pairing,
-//! later the signaling flow) ends at [`run`].
+//! the session protocol. How the connection was made (the signaling flow
+//! of `rapport-controller`, or the `dev_lan` pairing) ends at [`run`].
 //!
 //! Every session has its own network task (on Tauri's tokio runtime), its
 //! own render thread with its own decoder, and its own video window on the
@@ -9,6 +9,7 @@
 
 use crate::commands::{Client, Failure, Reason, internal, session_hex};
 use crate::video;
+use rapport_controller::LocalSession;
 use rapport_crypto::SessionId;
 use rapport_input::MouseButton;
 use rapport_protocol::Channel;
@@ -118,17 +119,26 @@ impl Active {
 
 /// Takes over a connected peer: creates the session's video window and
 /// render thread, adds the session to the client's table and starts its
-/// network task. `expected_fp` is the agent's DTLS fingerprint from its
-/// authenticated answer; the connection is dropped if the peer's
-/// certificate does not match it.
+/// network task.
+///
+/// * `early`: transport events that arrived before the connection was
+///   verified, handled first, in order;
+/// * `expected_fp`: the agent's DTLS fingerprint to check on `Connected`,
+///   when the caller has not checked it already (`dev_lan`);
+/// * `signal`: the session at the local agent (signaling flow), told when
+///   the session ends and closed with it.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     app: AppHandle,
     session: SessionId,
     peer: Arc<Peer>,
     events: mpsc::Receiver<Event>,
-    expected_fp: [u8; 32],
+    early: Vec<Event>,
+    expected_fp: Option<[u8; 32]>,
+    signal: Option<LocalSession>,
     view_only: bool,
 ) -> Result<(), Failure> {
+    let events = with_early(early, events);
     let (net_tx, net_rx) = mpsc::unbounded_channel();
     let size = VideoSize::default();
 
@@ -183,8 +193,17 @@ pub async fn run(
             peer: &peer,
             to_render: &render_tx,
         };
-        let failure = net_loop(&ctx, events, net_rx, expected_fp).await;
+        let mut signal = signal;
+        let failure = net_loop(&ctx, events, net_rx, expected_fp, &mut signal).await;
         let _ = peer.close().await;
+        if let Some(s) = signal {
+            match &failure {
+                // We hung up: the agent heard it on the control channel;
+                // signaling cleans up its side too (design §6.6).
+                None => s.hang_up(ErrorCode::EndedByPeer).await,
+                Some(_) => s.close().await,
+            }
+        }
         // Stop the renderer before its window disappears.
         drop(render_tx);
         let _ = tokio::task::spawn_blocking(move || renderer.join()).await;
@@ -209,6 +228,52 @@ pub async fn run(
         let _ = done_tx.send(());
     });
     Ok(())
+}
+
+/// Events that came before the session took over, then the rest.
+fn with_early(early: Vec<Event>, mut events: mpsc::Receiver<Event>) -> mpsc::Receiver<Event> {
+    if early.is_empty() {
+        return events;
+    }
+    let (tx, rx) = mpsc::channel(1024);
+    tauri::async_runtime::spawn(async move {
+        for e in early {
+            if tx.send(e).await.is_err() {
+                return;
+            }
+        }
+        while let Some(e) = events.recv().await {
+            if tx.send(e).await.is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// Why the agent ended the session, as the UI shows it (design §6.8).
+fn hangup_failure(reason: i32) -> Failure {
+    match ErrorCode::try_from(reason) {
+        Ok(ErrorCode::InUseByOther) => {
+            Failure::connect(&rapport_controller::ConnectError::InUseByOther)
+        }
+        Ok(ErrorCode::EndedByLocalUser) => {
+            Failure::connect(&rapport_controller::ConnectError::EndedByRemoteUser)
+        }
+        Ok(ErrorCode::TakenOver) => Failure::new(Reason::TakenOver),
+        Ok(c) => Failure::with(Reason::Hangup, c.as_str_name()),
+        Err(_) => Failure::with(Reason::Hangup, format!("code {reason}")),
+    }
+}
+
+/// The next message for the session at the local agent; never, without
+/// one. After authentication those messages change nothing: the control
+/// channel decides (protocol §6.8).
+async fn from_signal(signal: &mut Option<LocalSession>) -> Option<rapport_controller::Inbound> {
+    match signal {
+        Some(s) => s.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// What the network task needs besides its channels.
@@ -236,7 +301,8 @@ async fn net_loop(
     ctx: &Ctx<'_>,
     mut events: mpsc::Receiver<Event>,
     mut from_ui: mpsc::UnboundedReceiver<ToNet>,
-    expected_fp: [u8; 32],
+    expected_fp: Option<[u8; 32]>,
+    signal: &mut Option<LocalSession>,
 ) -> Option<Failure> {
     let (peer, to_render, session_id) = (ctx.peer, ctx.to_render, ctx.session);
     let mut session =
@@ -254,10 +320,12 @@ async fn net_loop(
                 let Some(ev) = ev else { return Some(Failure::new(Reason::ConnectionLost)) };
                 match ev {
                     Event::Connected => {
-                        if let Err(e) = peer.verify_remote_fingerprint(&expected_fp).await {
-                            return Some(Failure::with(Reason::Security, e));
+                        if let Some(fp) = expected_fp {
+                            if let Err(e) = peer.verify_remote_fingerprint(&fp).await {
+                                return Some(Failure::with(Reason::Security, e));
+                            }
+                            tracing::info!("connected (DTLS fingerprint verified)");
                         }
-                        tracing::info!("connected (DTLS fingerprint verified)");
                     }
                     Event::ChannelOpen(Channel::Control) => {
                         let o = session.hello(Instant::now());
@@ -289,10 +357,7 @@ async fn net_loop(
                                         tracing::info!("notice from agent: {name}");
                                     }
                                 }
-                                ControllerEvent::Hangup { reason } => {
-                                    let name = ErrorCode::try_from(reason).map_or("unknown".into(), |c| c.as_str_name().to_owned());
-                                    return Some(Failure::with(Reason::Hangup, name));
-                                }
+                                ControllerEvent::Hangup { reason } => return Some(hangup_failure(reason)),
                                 ControllerEvent::SessionLost => return Some(Failure::new(Reason::SessionLost)),
                                 _ => {}
                             }
@@ -361,6 +426,13 @@ async fn net_loop(
                     }
                 };
                 let _ = peer.send(out.channel, &out.data).await;
+            }
+            msg = from_signal(signal) => {
+                if msg.is_none() {
+                    // The agent link is gone: the session itself goes on.
+                    tracing::info!("session continues without the local agent");
+                    *signal = None;
+                }
             }
             _ = tick.tick() => {
                 for e in session.tick(Instant::now()) {

@@ -1,61 +1,162 @@
-//! Commands invoked from the web UI (contract: `apps/client/src/api.ts`).
+//! Commands invoked from the web UI (contract: `apps/client/src/api.ts`,
+//! `docs/stage2-client-design.md` §7.2).
 //!
 //! Nothing here returns user-visible text: failures carry a reason code that
 //! the UI localizes, plus an optional technical detail for diagnosis.
 
-#[cfg(all(windows, feature = "dev-lan"))]
+use crate::controller::{self, Controller};
+use rapport_controller::ConnectError;
 use rapport_crypto::SessionId;
 use serde::{Deserialize, Serialize};
-#[cfg(all(windows, feature = "dev-lan"))]
 use std::collections::HashMap;
-#[cfg(all(windows, feature = "dev-lan"))]
 use std::sync::Mutex;
 
-// Builds without the session code construct only a few variants.
-#[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
+/// Reasons the client itself produces. Connection failures add the codes
+/// of [`ConnectError::reason`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
+    // Ends of a running session (Windows only so far).
+    #[cfg_attr(not(windows), allow(dead_code))]
     Hangup,
+    #[cfg_attr(not(windows), allow(dead_code))]
     SessionLost,
+    #[cfg_attr(not(windows), allow(dead_code))]
     ConnectionLost,
+    #[cfg_attr(not(windows), allow(dead_code))]
     Security,
+    // The stage 1 LAN pairing (`dev-lan` builds).
+    #[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
     PairingFailed,
+    #[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
     WrongPairingCode,
+    #[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
     AgentUnreachable,
-    // Only constructed by builds without the dev-lan session code.
-    #[cfg_attr(all(windows, feature = "dev-lan"), allow(dead_code))]
-    UnsupportedBuild,
-    #[cfg_attr(all(windows, feature = "dev-lan"), allow(dead_code))]
+    // Platforms without the session code yet.
+    #[cfg_attr(windows, allow(dead_code))]
     UnsupportedPlatform,
     AlreadyConnected,
+    BadDeviceId,
+    BadCodeFormat,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    TakenOver,
+    Cancelled,
+    IdentityExpired,
+    KeyCorrupt,
+    StorageUnavailable,
     Internal,
 }
 
+impl Reason {
+    #[cfg(test)]
+    pub const ALL: [Reason; 17] = [
+        Reason::Hangup,
+        Reason::SessionLost,
+        Reason::ConnectionLost,
+        Reason::Security,
+        Reason::PairingFailed,
+        Reason::WrongPairingCode,
+        Reason::AgentUnreachable,
+        Reason::UnsupportedPlatform,
+        Reason::AlreadyConnected,
+        Reason::BadDeviceId,
+        Reason::BadCodeFormat,
+        Reason::TakenOver,
+        Reason::Cancelled,
+        Reason::IdentityExpired,
+        Reason::KeyCorrupt,
+        Reason::StorageUnavailable,
+        Reason::Internal,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Reason::Hangup => "hangup",
+            Reason::SessionLost => "session-lost",
+            Reason::ConnectionLost => "connection-lost",
+            Reason::Security => "security",
+            Reason::PairingFailed => "pairing-failed",
+            Reason::WrongPairingCode => "wrong-pairing-code",
+            Reason::AgentUnreachable => "agent-unreachable",
+            Reason::UnsupportedPlatform => "unsupported-platform",
+            Reason::AlreadyConnected => "already-connected",
+            Reason::BadDeviceId => "bad-device-id",
+            Reason::BadCodeFormat => "bad-code-format",
+            Reason::TakenOver => "taken-over",
+            Reason::Cancelled => "cancelled",
+            Reason::IdentityExpired => "identity-expired",
+            Reason::KeyCorrupt => "key-corrupt",
+            Reason::StorageUnavailable => "storage-unavailable",
+            Reason::Internal => "internal",
+        }
+    }
+}
+
+/// The agent's key changed (design §6.3): what the confirmation dialog
+/// shows. The password stays in Rust until the user decides.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityPrompt {
+    /// Pass to `confirm_identity` / `cancel_identity`.
+    pub attempt: String,
+    pub device_id: String,
+    pub old_fingerprint: String,
+    pub new_fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Failure {
-    pub reason: Reason,
+    /// `end-reason-<reason>` in `client.ftl`.
+    pub reason: &'static str,
+    /// Technical detail for diagnosis (English); never secrets.
     pub detail: Option<String>,
+    /// For `locked` and `server-busy`.
+    pub retry_after_s: Option<u32>,
+    /// For `identity-changed`.
+    pub identity: Option<Box<IdentityPrompt>>,
 }
 
 impl Failure {
     pub fn new(reason: Reason) -> Self {
-        Self {
-            reason,
-            detail: None,
-        }
+        Self::code(reason.code())
     }
 
     pub fn with(reason: Reason, detail: impl std::fmt::Display) -> Self {
         Self {
-            reason,
             detail: Some(detail.to_string()),
+            ..Self::new(reason)
         }
+    }
+
+    fn code(reason: &'static str) -> Self {
+        Self {
+            reason,
+            detail: None,
+            retry_after_s: None,
+            identity: None,
+        }
+    }
+
+    /// A failed connection attempt. Only errors whose text is safe and
+    /// useful (fixed reasons, codes) keep a detail.
+    pub fn connect(e: &ConnectError) -> Self {
+        let mut f = Self::code(e.reason());
+        match e {
+            ConnectError::Locked { retry_after_s } | ConnectError::ServerBusy { retry_after_s } => {
+                f.retry_after_s = *retry_after_s;
+            }
+            ConnectError::AgentUntrusted(_)
+            | ConnectError::SecurityCheckFailed(_)
+            | ConnectError::Remote(_)
+            | ConnectError::Internal(_) => f.detail = Some(e.to_string()),
+            _ => {}
+        }
+        f
     }
 }
 
 /// A rectangle in physical pixels relative to the window's client area.
-#[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub struct Rect {
     pub x: i32,
@@ -65,15 +166,145 @@ pub struct Rect {
 }
 
 /// Application state shared by the commands: the running sessions, by
-/// session ID (`docs/stage2-client-design.md` §8).
-#[derive(Default)]
+/// session ID (design §8), and the connection machinery.
 pub struct Client {
-    #[cfg(all(windows, feature = "dev-lan"))]
+    #[cfg(windows)]
     pub sessions: Mutex<HashMap<SessionId, crate::session::Active>>,
+    #[cfg(not(windows))]
+    pub sessions: Mutex<HashMap<SessionId, ()>>,
+    pub controller: Controller,
+}
+
+impl Client {
+    pub fn new(controller: Controller) -> Self {
+        Self {
+            sessions: Mutex::default(),
+            controller,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.sessions.lock().is_ok_and(|s| !s.is_empty()) || self.controller.attempting()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectRequest {
+    pub device_id: String,
+    /// Wrapped into a wiped `Password` at once.
+    pub password: String,
+    /// Empty or absent: no second factor.
+    pub second_factor: Option<String>,
+    pub view_only: bool,
+}
+
+/// Connects to a device through the local agent (design §6). Returns the
+/// session ID once the picture can start.
+#[tauri::command]
+pub async fn connect(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Client>,
+    request: ConnectRequest,
+) -> Result<String, Failure> {
+    let ConnectRequest {
+        device_id,
+        password,
+        second_factor,
+        view_only,
+    } = request;
+    let password = rapport_controller::Password::new(password);
+    let second_factor = second_factor.map(zeroize::Zeroizing::new);
+    if state.busy() {
+        return Err(Failure::new(Reason::AlreadyConnected));
+    }
+    let target = rapport_protocol::device_id::DeviceId::parse(&device_id)
+        .map_err(|e| Failure::with(Reason::BadDeviceId, e))?;
+    let code = match second_factor.as_deref().map(|c| c.trim()) {
+        None | Some("") => None,
+        Some(c) => Some(
+            rapport_controller::SecondFactorCode::parse(c)
+                .map_err(|_| Failure::new(Reason::BadCodeFormat))?,
+        ),
+    };
+    controller::connect(
+        app,
+        controller::Attempt {
+            id: controller::new_attempt_id()?,
+            target,
+            password,
+            code,
+            view_only,
+            accept_key: None,
+        },
+    )
+    .await
+}
+
+/// The user accepted a changed key: connects again with the password kept
+/// since (design §6.3).
+#[tauri::command]
+pub async fn confirm_identity(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Client>,
+    attempt: String,
+) -> Result<String, Failure> {
+    if state.busy() {
+        return Err(Failure::new(Reason::AlreadyConnected));
+    }
+    let pending = state.controller.take_pending(&attempt)?;
+    controller::connect(app, pending).await
+}
+
+/// The user declined a changed key: the kept password is wiped.
+#[tauri::command]
+pub fn cancel_identity(state: tauri::State<'_, Client>, attempt: String) {
+    drop(state.controller.take_pending(&attempt));
+}
+
+/// Stops the attempt in progress (the session is hung up and closed).
+#[tauri::command]
+pub fn cancel_connect(state: tauri::State<'_, Client>) {
+    state.controller.cancel();
 }
 
 #[tauri::command]
-pub async fn connect(
+pub fn agent_status(state: tauri::State<'_, Client>) -> controller::UiStatus {
+    state.controller.status()
+}
+
+/// Devices connected to before, most recent first (the address book; 2.11
+/// builds the full view).
+#[tauri::command]
+pub fn known_devices(
+    state: tauri::State<'_, Client>,
+) -> Result<Vec<controller::KnownDevice>, Failure> {
+    state.controller.known_devices()
+}
+
+/// Replaces a controller key that could not be read (design decision 8).
+#[tauri::command]
+pub fn regenerate_key(state: tauri::State<'_, Client>) -> Result<(), Failure> {
+    state.controller.regenerate_key()
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildInfo {
+    /// The stage 1 LAN mode is compiled in.
+    pub dev_lan: bool,
+}
+
+#[tauri::command]
+pub fn build_info() -> BuildInfo {
+    BuildInfo {
+        dev_lan: cfg!(all(windows, feature = "dev-lan")),
+    }
+}
+
+/// Stage 1 LAN development connection (`dev-lan` builds only).
+#[tauri::command]
+pub async fn connect_lan(
     app: tauri::AppHandle,
     state: tauri::State<'_, Client>,
     host: String,
@@ -82,9 +313,7 @@ pub async fn connect(
 ) -> Result<String, Failure> {
     #[cfg(all(windows, feature = "dev-lan"))]
     {
-        // Stage 2 shows one session at a time (milestones 2.6); the session
-        // code itself does not assume it.
-        if !state.sessions.lock().map_err(internal)?.is_empty() {
+        if state.busy() {
             return Err(Failure::new(Reason::AlreadyConnected));
         }
         let id = crate::dev_lan::connect(app, &host, &code, view_only).await?;
@@ -93,26 +322,20 @@ pub async fn connect(
     #[cfg(not(all(windows, feature = "dev-lan")))]
     {
         let _ = (app, state, host, code, view_only);
-        Err(Failure::new(if cfg!(windows) {
-            Reason::UnsupportedBuild
-        } else {
-            Reason::UnsupportedPlatform
-        }))
+        Err(Failure::with(Reason::Internal, "built without dev-lan"))
     }
 }
 
 #[tauri::command]
 pub async fn disconnect(state: tauri::State<'_, Client>, session: String) -> Result<(), Failure> {
-    #[cfg(all(windows, feature = "dev-lan"))]
-    {
-        let id = parse_session(&session)?;
-        let active = state.sessions.lock().map_err(internal)?.remove(&id);
-        if let Some(a) = active {
-            a.hang_up().await;
-        }
+    let id = parse_session(&session)?;
+    let active = state.sessions.lock().map_err(internal)?.remove(&id);
+    #[cfg(windows)]
+    if let Some(a) = active {
+        a.hang_up().await;
     }
-    #[cfg(not(all(windows, feature = "dev-lan")))]
-    let _ = (state, session);
+    #[cfg(not(windows))]
+    let _ = active;
     Ok(())
 }
 
@@ -130,14 +353,12 @@ pub fn set_overlay(
             "too many overlay rectangles",
         ));
     }
-    #[cfg(all(windows, feature = "dev-lan"))]
-    {
-        let id = parse_session(&session)?;
-        app.run_on_main_thread(move || crate::video::set_overlay(id, &rects))
-            .map_err(internal)?;
-    }
-    #[cfg(not(all(windows, feature = "dev-lan")))]
-    let _ = (app, session, rects);
+    let id = parse_session(&session)?;
+    #[cfg(windows)]
+    app.run_on_main_thread(move || crate::video::set_overlay(id, &rects))
+        .map_err(internal)?;
+    #[cfg(not(windows))]
+    let _ = (app, id, rects);
     Ok(())
 }
 
@@ -145,14 +366,12 @@ pub fn set_overlay(
 /// computer.
 #[tauri::command]
 pub fn focus_video(app: tauri::AppHandle, session: String) -> Result<(), Failure> {
-    #[cfg(all(windows, feature = "dev-lan"))]
-    {
-        let id = parse_session(&session)?;
-        app.run_on_main_thread(move || crate::video::focus(id))
-            .map_err(internal)?;
-    }
-    #[cfg(not(all(windows, feature = "dev-lan")))]
-    let _ = (app, session);
+    let id = parse_session(&session)?;
+    #[cfg(windows)]
+    app.run_on_main_thread(move || crate::video::focus(id))
+        .map_err(internal)?;
+    #[cfg(not(windows))]
+    let _ = (app, id);
     Ok(())
 }
 
@@ -164,45 +383,40 @@ pub fn set_quality(
     session: String,
     mode: String,
 ) -> Result<(), Failure> {
-    #[cfg(all(windows, feature = "dev-lan"))]
-    {
-        use rapport_protocol::v1::QualityMode;
-        let id = parse_session(&session)?;
-        let mode = match mode.as_str() {
-            "auto" => QualityMode::QualityAuto,
-            "clarity" => QualityMode::QualityClarity,
-            "smooth" => QualityMode::QualitySmooth,
-            _ => return Err(Failure::with(Reason::Internal, "unknown quality mode")),
-        };
-        if let Some(a) = state.sessions.lock().map_err(internal)?.get(&id) {
-            a.send(crate::session::ToNet::Quality(mode));
-        }
+    use rapport_protocol::v1::QualityMode;
+    let id = parse_session(&session)?;
+    let mode = match mode.as_str() {
+        "auto" => QualityMode::QualityAuto,
+        "clarity" => QualityMode::QualityClarity,
+        "smooth" => QualityMode::QualitySmooth,
+        _ => return Err(Failure::with(Reason::Internal, "unknown quality mode")),
+    };
+    #[cfg(windows)]
+    if let Some(a) = state.sessions.lock().map_err(internal)?.get(&id) {
+        a.send(crate::session::ToNet::Quality(mode));
     }
-    #[cfg(not(all(windows, feature = "dev-lan")))]
-    let _ = (state, session, mode);
+    #[cfg(not(windows))]
+    let _ = (state, id, mode);
     Ok(())
 }
 
 /// A session ID as the UI sees it: 32 lowercase hex digits, opaque there.
-#[cfg(all(windows, feature = "dev-lan"))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn session_hex(id: &SessionId) -> String {
     to_hex(id.as_bytes())
 }
 
-#[cfg(all(windows, feature = "dev-lan"))]
 fn parse_session(s: &str) -> Result<SessionId, Failure> {
     from_hex(s)
         .and_then(|b| SessionId::from_bytes(&b).ok())
         .ok_or_else(|| Failure::with(Reason::Internal, "malformed session id"))
 }
 
-#[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
-fn to_hex(bytes: &[u8; 16]) -> String {
+pub fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Exactly 32 hex digits (either case); anything else is refused.
-#[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
 fn from_hex(s: &str) -> Option<[u8; 16]> {
     let s = s.as_bytes();
     if s.len() != 32 {
@@ -216,7 +430,6 @@ fn from_hex(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-#[cfg_attr(not(all(windows, feature = "dev-lan")), allow(dead_code))]
 pub fn internal(e: impl std::fmt::Display) -> Failure {
     Failure::with(Reason::Internal, e)
 }
@@ -225,38 +438,29 @@ pub fn internal(e: impl std::fmt::Display) -> Failure {
 mod tests {
     use super::*;
 
-    const ALL: [Reason; 11] = [
-        Reason::Hangup,
-        Reason::SessionLost,
-        Reason::ConnectionLost,
-        Reason::Security,
-        Reason::PairingFailed,
-        Reason::WrongPairingCode,
-        Reason::AgentUnreachable,
-        Reason::UnsupportedBuild,
-        Reason::UnsupportedPlatform,
-        Reason::AlreadyConnected,
-        Reason::Internal,
-    ];
-
-    fn code(r: Reason) -> String {
-        serde_json::to_value(r)
-            .expect("serializes")
-            .as_str()
-            .expect("a string")
-            .to_owned()
+    /// Every code the UI can be handed.
+    fn all_codes() -> Vec<&'static str> {
+        let mut v: Vec<&str> = Reason::ALL.iter().map(|r| r.code()).collect();
+        v.extend(ConnectError::ALL_REASONS);
+        v
     }
 
+    /// Client and connection codes overlap only where they mean the same.
     #[test]
-    fn reasons_serialize_as_kebab_case_codes() {
-        assert_eq!(code(Reason::PairingFailed), "pairing-failed");
-        assert_eq!(code(Reason::Hangup), "hangup");
+    fn shared_codes_are_deliberate() {
+        let ours: Vec<&str> = Reason::ALL.iter().map(|r| r.code()).collect();
+        let mut shared: Vec<&str> = ConnectError::ALL_REASONS
+            .into_iter()
+            .filter(|c| ours.contains(c))
+            .collect();
+        shared.sort_unstable();
+        assert_eq!(shared, ["internal", "security"]);
     }
 
-    /// The UI shows `end-reason-<code>`; every code needs a message in
-    /// every shipped language (AGENTS.md "多语言").
+    /// The UI shows `end-reason-<code>` and `agent-state-<code>`; every
+    /// code needs a message in every shipped language (AGENTS.md "多语言").
     #[test]
-    fn every_reason_has_a_message_in_each_locale() {
+    fn every_code_has_a_message_in_each_locale() {
         let locales = [
             ("en", include_str!("../../../../locales/en/client.ftl")),
             (
@@ -265,21 +469,46 @@ mod tests {
             ),
         ];
         for (locale, ftl) in locales {
-            for r in ALL {
-                let id = format!("\nend-reason-{} =", code(r));
+            for code in all_codes() {
+                let id = format!("\nend-reason-{code} =");
+                assert!(ftl.contains(&id), "{locale} is missing{id}");
+            }
+            for code in controller::UiState::ALL_CODES {
+                let id = format!("\nagent-state-{code} =");
+                assert!(ftl.contains(&id), "{locale} is missing{id}");
+            }
+            for code in controller::OFFLINE_REASONS {
+                let id = format!("\nagent-offline-{code} =");
                 assert!(ftl.contains(&id), "{locale} is missing{id}");
             }
         }
     }
 
     #[test]
-    fn failure_serializes_reason_and_detail() {
+    fn failure_serializes_for_the_ui() {
         let v = serde_json::to_value(Failure::with(Reason::Security, "bad fingerprint"))
             .expect("serializes");
         assert_eq!(v["reason"], "security");
         assert_eq!(v["detail"], "bad fingerprint");
-        let v = serde_json::to_value(Failure::new(Reason::Internal)).expect("serializes");
+        assert!(v["retryAfterS"].is_null());
+        let v = serde_json::to_value(Failure::connect(&ConnectError::Locked {
+            retry_after_s: Some(900),
+        }))
+        .expect("serializes");
+        assert_eq!(v["reason"], "locked");
+        assert_eq!(v["retryAfterS"], 900);
         assert!(v["detail"].is_null());
+    }
+
+    #[test]
+    fn password_outcomes_carry_no_detail() {
+        for e in [
+            ConnectError::WrongPassword,
+            ConnectError::SecondFactorNeeded,
+            ConnectError::SecondFactorRejected,
+        ] {
+            assert!(Failure::connect(&e).detail.is_none());
+        }
     }
 
     #[test]
@@ -311,5 +540,15 @@ mod tests {
         let r: Rect =
             serde_json::from_str(r#"{"x":10,"y":0,"width":640,"height":36}"#).expect("parses");
         assert_eq!((r.x, r.y, r.width, r.height), (10, 0, 640, 36));
+    }
+
+    #[test]
+    fn connect_request_deserializes_from_the_ui_shape() {
+        let r: ConnectRequest = serde_json::from_str(
+            r#"{"deviceId":"123 4567 8903","password":"pw","secondFactor":null,"viewOnly":true}"#,
+        )
+        .expect("parses");
+        assert_eq!(r.device_id, "123 4567 8903");
+        assert!(r.second_factor.is_none() && r.view_only);
     }
 }

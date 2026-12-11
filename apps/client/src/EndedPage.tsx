@@ -1,5 +1,6 @@
 import { Localized } from "@fluent/react";
 import type { Failure } from "./api";
+import { FailureText } from "./FailureText";
 
 interface Props {
   failure: Failure;
@@ -15,14 +16,7 @@ export function EndedPage({ failure, duringSession, onBack }: Props) {
         <Localized id={duringSession ? "session-ended-title" : "connect-failed-title"}>
           <h2 />
         </Localized>
-        <Localized id={`end-reason-${failure.reason}`}>
-          <p />
-        </Localized>
-        {failure.detail && (
-          <Localized id="session-ended-details" vars={{ detail: failure.detail }}>
-            <p className="detail mono" />
-          </Localized>
-        )}
+        <FailureText failure={failure} />
         <button onClick={onBack} autoFocus>
           <Localized id="session-ended-back">
             <span />

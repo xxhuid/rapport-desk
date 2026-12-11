@@ -51,7 +51,17 @@ pub async fn connect(
     peer.accept_answer(&answer).await.map_err(internal)?;
     let expected_fp = sdp_fingerprint(&answer).map_err(|e| Failure::with(Reason::Security, e))?;
 
-    session::run(app, id, peer, events, expected_fp, view_only).await?;
+    session::run(
+        app,
+        id,
+        peer,
+        events,
+        Vec::new(),
+        Some(expected_fp),
+        None,
+        view_only,
+    )
+    .await?;
     Ok(id)
 }
 
@@ -79,13 +89,13 @@ mod tests {
         use std::io::{Error, ErrorKind};
         let r = |k| pairing_failure(Error::new(k, "x"));
         let wrong = r(ErrorKind::PermissionDenied);
-        assert_eq!(wrong.reason, Reason::WrongPairingCode);
+        assert_eq!(wrong.reason, Reason::WrongPairingCode.code());
         assert!(wrong.detail.is_none());
         for k in [ErrorKind::ConnectionRefused, ErrorKind::TimedOut] {
-            assert_eq!(r(k).reason, Reason::AgentUnreachable);
+            assert_eq!(r(k).reason, Reason::AgentUnreachable.code());
         }
         let other = pairing_failure(Error::other("malformed reply"));
-        assert_eq!(other.reason, Reason::PairingFailed);
+        assert_eq!(other.reason, Reason::PairingFailed.code());
         assert_eq!(other.detail.as_deref(), Some("malformed reply"));
     }
 

@@ -280,6 +280,13 @@ setOverlay(session, rects) / focusVideo(session) / setQuality(session, mode)
 - 事件都带会话 ID；界面阶段 2 只显示一个会话，但不假定只有一个。
 - 身份变更后用户选"仍要连接"：界面调 `confirm_identity(session)`，用 6.3 暂存的密码重新连接，不经过界面再传一次密码。
 
+实现时（第 4 步）的调整，作用不变：
+
+- 连接前还没有会话 ID，所以身份变更用一次性的**尝试 ID**（`attempt`）对应：`connect` 失败时 `Failure.identity` 带上 `{ attempt, deviceId, oldFingerprint, newFingerprint }`，界面弹框；"仍要连接"调 `confirmIdentity(attempt)`，"取消"调 `cancelIdentity(attempt)`。新公钥、密码和验证码都留在 Rust 侧（最多 60 秒，过期报 `identity-expired`），界面不传 `acceptKey`。因此没有单独的 `onIdentityChanged` 事件。
+- 正在进行的尝试可以 `cancelConnect()`，`connect` 随即以 `cancelled` 失败。
+- 另加 `knownDevices()`（地址簿里的设备 ID、上次是否需要验证码，供输入建议）、`regenerateKey()`（决定 8）、`buildInfo()`（是否 `dev-lan` 构建）。
+- 指纹格式：公钥 SHA-256 的前 8 字节，大写 hex 每 4 位一组（`rapport_controller::key_fingerprint`）。
+
 ## 8. 多会话结构（2.6 多会话结构约束）
 
 ### 8.1 视频窗口与渲染
