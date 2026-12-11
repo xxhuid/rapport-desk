@@ -289,6 +289,7 @@ A 的选择规则：
 
 - 密码套件：OPRF = ristretto255，KE = TripleDH（ristretto255 + SHA-512），KSF = **Argon2id**（参数在 `security.md` 定，初值 m=64 MiB、t=3、p=1）。
 - **注册在 A 本机完成**：用户在 A 的界面设置密码时，A 在本地同时扮演 OPAQUE 的客户端和服务端，只保存服务端的注册记录（`ServerRegistration`）和 OPAQUE 服务端密钥。密码本身不落盘，也不出本机。
+- **密码的字节**：先做 Unicode NFC 规范化，再按 UTF-8 编码送入 OPAQUE；注册（A 本机）和登录（C）都这样处理，否则同一个密码在不同输入法下可能得到不同的字节（`docs/stage2-unattended-design.md` 第 6 节）。
 - 登录：C 是 OPAQUE 客户端，A 是 OPAQUE 服务端。
   - `client_identifier` = `"rapport-controller"`（固定值，因为注册不针对某个控制端）；`server_identifier` = A 的 `agent_pk`。
   - **`context` = `TH0`**（7.1 的初始转录哈希），把会话 ID、双方公钥、版本、特性绑进认证。
@@ -672,6 +673,11 @@ FileCancel{ transfer_id, reason }
 | | 63 | `ENDED_BY_LOCAL_USER` | A 端用户点了断开 |
 | | 64 | `TAKEN_OVER` | 会话空闲，已被其他控制端接替（6.9 第 4 条），不自动重连 |
 | 本机 | 70 | `SIGNAL_OFFLINE` | 本机与信令的连接断开，消息没有发出（只用于本机 IPC，`docs/stage2-ipc-design.md`） |
+| 本机 | 71 | `PASSWORD_REJECTED` | 新密码不合规则；`args.rule` = `too_short` / `too_long` / `too_weak` / `contains_device_id`（只用于本机 IPC，`docs/stage2-unattended-design.md`） |
+| 本机 | 72 | `CURRENT_PASSWORD_WRONG` | 修改设置时当前密码不对或缺少；`args.attempts_left`（只用于本机 IPC） |
+| 本机 | 73 | `SETTINGS_LOCKED` | 本机设置因当前密码输错太多次被锁定；`args.retry_after_s`（只用于本机 IPC） |
+| 本机 | 74 | `TOTP_CODE_WRONG` | 开启验证码时输入的验证码不对（只用于本机 IPC） |
+| 本机 | 75 | `TOTP_SETUP_EXPIRED` | 开启验证码的暂存已过期或不存在（只用于本机 IPC） |
 
 新增错误码只能追加；客户端遇到不认识的码显示本地语言的"未知错误（代码 N）"，并把 `debug` 写入日志。
 
