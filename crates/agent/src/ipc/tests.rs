@@ -55,16 +55,24 @@ struct OneConn {
 }
 
 fn one_conn(tier: IpcTier) -> OneConn {
+    one_conn_with(tier, None)
+}
+
+fn one_conn_with(tier: IpcTier, settings: Option<Arc<crate::settings::Settings>>) -> OneConn {
     let (client, server) = tokio::io::duplex(1 << 20);
     let (hub_tx, hub) = mpsc::channel(16);
     let (status, status_rx) = watch::channel(AgentStatus::default());
     let task = tokio::spawn(conn::serve(
         Box::new(server),
-        tier,
-        LocalId(7),
-        hub_tx,
-        status_rx,
-        version_info(),
+        conn::ConnContext {
+            tier,
+            elevated: false,
+            id: LocalId(7),
+            hub: hub_tx,
+            status: status_rx,
+            version: version_info(),
+            settings,
+        },
     ));
     OneConn {
         client,
@@ -239,7 +247,7 @@ impl LocalAgent {
             ids.clone(),
             deps,
             None,
-            Ok(accepted),
+            (Ok(accepted), None),
             async {
                 let _ = stopped.await;
             },
@@ -267,6 +275,7 @@ impl LocalAgent {
             .send(Accepted {
                 stream: Box::new(server),
                 tier,
+                elevated: false,
                 peer: "test".into(),
             })
             .await
@@ -557,6 +566,99 @@ async fn ending_incoming_sessions_needs_the_local_tier() {
     );
     let (local, _e) = b.connect(IpcTier::LocalConfirm).await;
     assert_eq!(refused(&local, end).await, ErrorCode::SessionUnknown);
+}
+
+/// Settings requests (design 2.7 §5): answered by the settings service,
+/// never the hub; changes need the local tier and reach watchers.
+#[tokio::test]
+async fn settings_requests_need_the_local_tier_and_changes_are_events() {
+    use rapport_protocol::v1::{AuthSettings, GetAuthSettings, SetPassword};
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SecretStore> = Arc::new(MemoryStore::default());
+    let key = IdentityKey::generate().unwrap();
+    let settings = Arc::new(crate::settings::Settings::new(
+        store,
+        key.public_key(),
+        Arc::new(MemIds::default()),
+        None,
+        dir.path().join("settings.toml"),
+    ));
+    let set = |id| IpcMessage {
+        request_id: id,
+        body: Some(Body::SetPassword(SetPassword {
+            current_password: String::new(),
+            new_password: "correct horse battery staple".into(),
+        })),
+    };
+    let get = |id| IpcMessage {
+        request_id: id,
+        body: Some(Body::GetAuthSettings(GetAuthSettings {})),
+    };
+
+    for tier in [IpcTier::Normal, IpcTier::LocalConfirm] {
+        let mut c = one_conn_with(tier, Some(settings.clone()));
+        write_frame(&mut c.client, &hello(1, IPC_VERSION))
+            .await
+            .unwrap();
+        assert!(matches!(
+            read(&mut c.client).await.unwrap().body,
+            Some(Body::Welcome(_))
+        ));
+        // Held: dropping it is the hub dropping the connection.
+        let Some(ToHub::Open { out: _out, .. }) = c.hub.recv().await else {
+            panic!("not registered")
+        };
+        write_frame(&mut c.client, &get(2)).await.unwrap();
+        let r = read(&mut c.client).await.unwrap();
+        assert_eq!(r.request_id, 2);
+        let Some(Body::AuthSettings(a)) = r.body else {
+            panic!("no settings: {r:?}")
+        };
+        assert!(!a.client_elevated);
+
+        if tier == IpcTier::Normal {
+            assert!(!a.password_set);
+            write_frame(&mut c.client, &set(3)).await.unwrap();
+            let r = read(&mut c.client).await.unwrap();
+            assert!(
+                matches!(r.body, Some(Body::Error(ref e)) if e.code() == ErrorCode::PermissionDenied),
+                "{r:?}"
+            );
+            continue;
+        }
+        write_frame(
+            &mut c.client,
+            &IpcMessage {
+                request_id: 3,
+                body: Some(Body::WatchStatus(WatchStatus { on: true })),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read(&mut c.client).await.unwrap().body,
+            Some(Body::Ok(_))
+        ));
+        write_frame(&mut c.client, &set(4)).await.unwrap();
+        // The reply and the change event, in either order.
+        let (mut replied, mut announced) = (false, false);
+        for _ in 0..2 {
+            let m = read(&mut c.client).await.unwrap();
+            match (m.request_id, m.body) {
+                (4, Some(Body::Ok(_))) => replied = true,
+                (
+                    0,
+                    Some(Body::AuthSettings(AuthSettings {
+                        password_set: true, ..
+                    })),
+                ) => announced = true,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(replied && announced);
+        // None of it went to the hub.
+        assert!(c.hub.try_recv().is_err());
+    }
 }
 
 #[cfg(windows)]

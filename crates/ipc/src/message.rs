@@ -19,22 +19,62 @@ pub fn sent_by_client(body: &Body) -> bool {
         | Body::OpenLocalSession(_)
         | Body::CloseLocalSession(_)
         | Body::PeerOut(_)
-        | Body::EndSession(_) => true,
+        | Body::EndSession(_)
+        | Body::GetAuthSettings(_)
+        | Body::SetPassword(_)
+        | Body::TotpBegin(_)
+        | Body::TotpConfirm(_)
+        | Body::TotpCancel(_)
+        | Body::TotpDisable(_)
+        | Body::RegenerateRecoveryCodes(_)
+        | Body::SetInviteCode(_) => true,
         Body::Welcome(_)
         | Body::Ok(_)
         | Body::Error(_)
         | Body::Status(_)
         | Body::LocalSessionOpened(_)
         | Body::PeerIn(_)
-        | Body::TurnCredentials(_) => false,
+        | Body::TurnCredentials(_)
+        | Body::AuthSettings(_)
+        | Body::TotpPending(_)
+        | Body::RecoveryCodes(_) => false,
     }
+}
+
+/// Unattended settings (design 2.7 §5): handled by the agent's settings
+/// service rather than its main loop.
+pub fn is_settings(body: &Body) -> bool {
+    matches!(
+        body,
+        Body::GetAuthSettings(_)
+            | Body::SetPassword(_)
+            | Body::TotpBegin(_)
+            | Body::TotpConfirm(_)
+            | Body::TotpCancel(_)
+            | Body::TotpDisable(_)
+            | Body::RegenerateRecoveryCodes(_)
+            | Body::SetInviteCode(_)
+    )
 }
 
 /// The tier a client message needs (design §5). Agent messages need none.
 pub fn required_tier(body: &Body) -> IpcTier {
     match body {
-        Body::EndSession(_) => IpcTier::LocalConfirm,
-        Body::Hello(_)
+        // Changing what lets others in: only from the agent's own Windows
+        // session (design 2.7 §4, stage 2).
+        Body::EndSession(_)
+        | Body::SetPassword(_)
+        | Body::TotpBegin(_)
+        | Body::TotpConfirm(_)
+        | Body::TotpCancel(_)
+        | Body::TotpDisable(_)
+        | Body::RegenerateRecoveryCodes(_)
+        | Body::SetInviteCode(_) => IpcTier::LocalConfirm,
+        Body::GetAuthSettings(_)
+        | Body::AuthSettings(_)
+        | Body::TotpPending(_)
+        | Body::RecoveryCodes(_)
+        | Body::Hello(_)
         | Body::GetStatus(_)
         | Body::WatchStatus(_)
         | Body::OpenLocalSession(_)
@@ -111,6 +151,27 @@ pub fn check_peer_out(env: &mut PeerEnvelope) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+/// Overwrites the secret fields of a message (passwords, the TOTP secret,
+/// recovery codes, invite codes; design 2.7 §3) once it is no longer
+/// needed, such as after it was written to the pipe.
+pub fn wipe_secrets(msg: &mut IpcMessage) {
+    use zeroize::Zeroize;
+    match &mut msg.body {
+        Some(Body::SetPassword(m)) => {
+            m.current_password.zeroize();
+            m.new_password.zeroize();
+        }
+        Some(Body::TotpBegin(m)) => m.current_password.zeroize(),
+        Some(Body::TotpDisable(m)) => m.current_password.zeroize(),
+        Some(Body::RegenerateRecoveryCodes(m)) => m.current_password.zeroize(),
+        Some(Body::TotpConfirm(m)) => m.code.zeroize(),
+        Some(Body::TotpPending(m)) => m.otpauth_uri.zeroize(),
+        Some(Body::RecoveryCodes(m)) => m.codes.iter_mut().for_each(Zeroize::zeroize),
+        Some(Body::SetInviteCode(m)) => m.invite_code.zeroize(),
+        _ => {}
+    }
+}
+
 /// An `Error` reply. `debug` is English diagnostics for logs only and must
 /// hold no secret.
 pub fn error_reply(request_id: u64, code: ErrorCode, debug: &str) -> IpcMessage {
@@ -147,6 +208,14 @@ mod tests {
         assert!(!tier_allows(IpcTier::Normal, required_tier(&end)));
         assert!(tier_allows(IpcTier::LocalConfirm, required_tier(&end)));
         assert!(tier_allows(IpcTier::Admin, required_tier(&end)));
+        let set = Body::SetPassword(rapport_protocol::v1::SetPassword::default());
+        assert_eq!(required_tier(&set), IpcTier::LocalConfirm);
+        assert!(sent_by_client(&set) && is_settings(&set));
+        let read = Body::GetAuthSettings(rapport_protocol::v1::GetAuthSettings {});
+        assert_eq!(required_tier(&read), IpcTier::Normal);
+        let codes = Body::RecoveryCodes(rapport_protocol::v1::RecoveryCodes::default());
+        assert!(!sent_by_client(&codes));
+        assert!(!is_settings(&Body::EndSession(EndSession::default())));
         assert!(!tier_allows(IpcTier::Unspecified, IpcTier::Normal));
         assert_eq!(tier_for(3, 3), IpcTier::LocalConfirm);
         assert_eq!(tier_for(2, 3), IpcTier::Normal);

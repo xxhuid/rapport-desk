@@ -10,9 +10,11 @@ use zeroize::Zeroizing;
 pub struct Password(Zeroizing<String>);
 
 impl Password {
-    /// Takes the string as typed (not trimmed: spaces may be part of it).
+    /// Takes the string as typed (not trimmed: spaces may be part of it),
+    /// in Unicode NFC like the agent stores it (protocol §6.3.1).
     pub fn new(s: String) -> Self {
-        Self(Zeroizing::new(s))
+        let typed = Zeroizing::new(s);
+        Self(rapport_crypto::password::normalize(&typed))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -69,6 +71,14 @@ impl fmt::Debug for SecondFactorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passwords_are_nfc() {
+        let typed = Password::new("cafe\u{301} au lait".into());
+        assert_eq!(typed.as_bytes(), "caf\u{e9} au lait".as_bytes());
+        // Spaces are kept.
+        assert_eq!(Password::new(" a b ".into()).as_bytes(), b" a b ");
+    }
 
     #[test]
     fn debug_never_shows_the_secret() {

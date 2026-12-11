@@ -189,7 +189,7 @@ message SetInviteCode { string invite_code = 1; }
 | `proto/rapport/v1/ipc.proto`、`common.proto` | 第 5 节 |
 | `crates/crypto` | `password_policy`（新依赖 `zxcvbn`、`unicode-normalization`）；OPAQUE 新增"本机核对密码"辅助函数（本地同时扮演两端，复用现有登录代码） |
 | `crates/ipc` | 新消息的方向和权限表；客户端令牌的提权状态（Windows） |
-| `crates/agent` | 新模块 `settings`：处理第 5 节命令，复用 `auth_store` 的 `set_password` / `enable_totp` / `disable_totp`；TOTP 暂存表（内存，10 分钟，最多 1 个）；本机设置失败计数（持久化在 `state.toml`，重启不清零）；托盘"被控设置…"菜单和首次提示 |
+| `crates/agent` | 新模块 `settings`：处理第 5 节命令，复用 `auth_store` 的 `set_password` / `enable_totp` / `disable_totp`；TOTP 暂存表（内存，10 分钟，最多 1 个）；本机设置失败计数（持久化在 `settings.toml`，重启不清零；文件损坏时按未锁定处理）；托盘"被控设置…"菜单和首次提示 |
 | `crates/agent/src/auth_store.rs` | `enable_totp` 拆成"生成"和"确认后写入"两步；新增"只重新生成恢复码"；记录密码设置时间 |
 | `apps/client` Rust 侧 | Tauri 命令：`auth_settings`、`set_password`、`totp_begin`、`totp_confirm`、`totp_cancel`、`totp_disable`、`regenerate_recovery_codes`；把 `otpauth://` URI 画成二维码 SVG（新依赖 `qrcode`，只用纯 Rust 的 SVG 输出）；`--page unattended` 启动参数；以管理员身份重启自己（`ShellExecuteW` + `runas`） |
 | `apps/client` 界面 | 首页"本机"卡片的状态行；设置页、修改密码对话框、开启验证码向导、恢复码展示；中英文资源 |

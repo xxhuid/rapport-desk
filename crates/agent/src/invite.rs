@@ -29,6 +29,12 @@ impl InviteFile {
         }
     }
 
+    /// A code typed into the settings page (design 2.7 §2.3): used like
+    /// `--invite`, before the one in `agent.toml`. Kept in memory only.
+    pub fn give(&self, code: InviteCode) {
+        *self.cli.lock().unwrap_or_else(|e| e.into_inner()) = Some(code);
+    }
+
     /// Drops the command-line code if it is `code`; `true` if it was.
     fn forget_cli(&self, code: &InviteCode) -> bool {
         let mut cli = self.cli.lock().unwrap_or_else(|e| e.into_inner());

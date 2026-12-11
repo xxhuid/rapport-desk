@@ -40,6 +40,12 @@ impl AgentPaths {
     }
 
     /// Taken by every process that changes the TOTP record (review R1).
+    /// Not secret: when the password was set and the local settings
+    /// lockout (design 2.7 §3).
+    pub fn settings_file(&self) -> PathBuf {
+        self.dir().join("settings.toml")
+    }
+
     pub fn totp_lock_file(&self) -> PathBuf {
         self.secrets_dir().join("totp.lock")
     }

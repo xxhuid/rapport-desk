@@ -34,6 +34,18 @@ message IpcMessage {
     TurnCredentials turn_credentials = 35;        // signaling → A → C
     // Incoming sessions: this computer is controlled (A)
     EndSession end_session = 40;                  // C → A, same as the tray's "Disconnect"
+    // Unattended settings (docs/stage2-unattended-design.md §5): this computer is controlled (A).
+    GetAuthSettings get_auth_settings = 50;       // C → A
+    AuthSettings auth_settings = 51;              // A → C: reply, and event while watching status
+    SetPassword set_password = 52;                // C → A → IpcOk / Error
+    TotpBegin totp_begin = 53;                    // C → A
+    TotpPending totp_pending = 54;                // A → C, reply to totp_begin
+    TotpConfirm totp_confirm = 55;                // C → A
+    RecoveryCodes recovery_codes = 56;            // A → C, reply to totp_confirm / regenerate
+    TotpDisable totp_disable = 57;                // C → A → IpcOk / Error
+    RegenerateRecoveryCodes regenerate_recovery_codes = 58; // C → A
+    TotpCancel totp_cancel = 59;                  // C → A → IpcOk
+    SetInviteCode set_invite_code = 60;           // C → A → IpcOk / Error
   }
 }
 
@@ -85,3 +97,36 @@ message OpenLocalSession { string target_device_id = 1; }
 message LocalSessionOpened { bytes session_id = 1; }  // 16 random bytes chosen by A
 message CloseLocalSession { bytes session_id = 1; }
 message EndSession { bytes session_id = 1; }
+
+// Unattended settings. Fields marked secret hold passwords, the TOTP secret or
+// recovery codes: both sides keep them in Zeroizing and never log them.
+message GetAuthSettings {}
+
+message AuthSettings {
+  bool password_set = 1;
+  uint64 password_set_at_s = 2;                   // 0 if unknown
+  bool totp_enabled = 3;
+  uint32 recovery_codes_left = 4;
+  bool settings_locked = 5;                       // too many wrong current passwords
+  uint64 settings_locked_until_s = 6;
+  bool client_elevated = 7;                       // this connection may reset without the current password
+}
+
+message SetPassword {
+  string current_password = 1;                    // secret; empty when none is set yet, or resetting elevated
+  string new_password = 2;                        // secret
+}
+
+message TotpBegin { string current_password = 1; } // secret
+message TotpPending {
+  bytes pending_id = 1;                           // 16 random bytes
+  string otpauth_uri = 2;                         // secret; rendered as a QR code on C
+  uint64 expires_at_s = 3;
+}
+message TotpConfirm { bytes pending_id = 1; string code = 2; }
+message TotpCancel { bytes pending_id = 1; }
+message RecoveryCodes { repeated string codes = 1; } // secret; shown once
+message TotpDisable { string current_password = 1; } // secret
+message RegenerateRecoveryCodes { string current_password = 1; } // secret
+// For the first registration, like agent.toml's invite_code: used once, never logged.
+message SetInviteCode { string invite_code = 1; }

@@ -49,9 +49,8 @@ pub fn load_password(
 }
 
 /// Registers `password` locally (OPAQUE client and server in this process)
-/// and stores only the record. The password itself is not kept.
-// Until the settings page (task 2.5) only `dev-setup` sets these.
-#[cfg_attr(not(feature = "dev-setup"), allow(dead_code))]
+/// and stores only the record. The password itself is not kept. Callers
+/// pass it NFC-normalized (`rapport_crypto::password::normalize`).
 pub fn set_password(store: &dyn SecretStore, password: &[u8], agent_pk: &PublicKey) -> Result<()> {
     let record = PasswordRecord::register(password, agent_pk)?;
     store.store(SecretName::PasswordRecord, &record.to_bytes())?;
@@ -186,22 +185,49 @@ const HEADER_LEN: usize = 1 + TOTP_SECRET_LEN + 1 + 8;
 
 /// Turns TOTP on (or re-keys it): a new secret and new recovery codes,
 /// written in one step. Returns the secret (for the QR code) and the codes
-/// to show once.
+/// to show once. `dev-setup` only; the settings page confirms a code first
+/// ([`enable_totp_with`]).
 #[cfg_attr(not(feature = "dev-setup"), allow(dead_code))]
 pub fn enable_totp(store: &dyn SecretStore) -> Result<(TotpSecret, Vec<Zeroizing<String>>)> {
     let secret = TotpSecret::generate()?;
-    let (codes, recovery) = RecoveryCodeHashes::generate(&secret)?;
+    let codes = enable_totp_with(store, &secret, None)?;
+    Ok((secret, codes))
+}
+
+/// Turns TOTP on with `secret`, which the user has already proved to have
+/// set up by entering a code for `used_step` (that code stays used). New
+/// recovery codes replace any old ones; returns them to show once.
+pub fn enable_totp_with(
+    store: &dyn SecretStore,
+    secret: &TotpSecret,
+    used_step: Option<u64>,
+) -> Result<Vec<Zeroizing<String>>> {
+    let (codes, recovery) = RecoveryCodeHashes::generate(secret)?;
     let record = TotpRecord {
         secret: secret.clone(),
-        last_used_step: None,
+        last_used_step: used_step,
         recovery,
     };
     let _lock = totp_lock()?;
     store.store(SecretName::Totp, &record.to_bytes())?;
-    Ok((secret, codes))
+    Ok(codes)
 }
 
-#[cfg_attr(not(feature = "dev-setup"), allow(dead_code))]
+/// New recovery codes for the TOTP secret in use; the old ones stop
+/// working. `Ok(None)` when TOTP is off.
+pub fn regenerate_recovery_codes(
+    store: &dyn SecretStore,
+) -> Result<Option<Vec<Zeroizing<String>>>> {
+    let _lock = totp_lock()?;
+    let Some(mut record) = TotpRecord::load(store)? else {
+        return Ok(None);
+    };
+    let (codes, recovery) = RecoveryCodeHashes::generate(&record.secret)?;
+    record.recovery = recovery;
+    store.store(SecretName::Totp, &record.to_bytes())?;
+    Ok(Some(codes))
+}
+
 pub fn disable_totp(store: &dyn SecretStore) -> Result<()> {
     let _lock = totp_lock()?;
     store.delete(SecretName::Totp)?;
