@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admin;
+pub mod auth_gate;
 pub mod config;
 pub mod conn;
 pub mod hub;

@@ -97,9 +97,9 @@ end-reason-agent-disconnected = 本机服务已断开。
 end-reason-agent-no-reply = 本机服务没有响应。
 end-reason-signal-offline = 本机未连上服务器。
 end-reason-too-many-sessions = 这台电脑发起的连接太多，请稍后再试。
-end-reason-server-busy = { $seconds ->
-        [0] 服务器限制了这台电脑的请求频率，请稍后再试。
-       *[other] 服务器限制了这台电脑的请求频率，请 { $seconds } 秒后再试。
+end-reason-server-busy = { $minutes ->
+        [0] 尝试太频繁，请稍后再试。
+       *[other] 尝试太频繁，请 { $minutes } 分钟后再试。
     }
 end-reason-no-answer = 对方没有响应。
 end-reason-peer-offline = 对方不在线。

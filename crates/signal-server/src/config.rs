@@ -92,6 +92,16 @@ pub struct Limits {
     /// Unanswered sessions one controller may hold towards one target.
     pub max_pending_per_pair: usize,
     pub turn_ttl_s: u64,
+    /// Second gate on logins (`docs/security.md` §4.4): consecutive failed
+    /// logins from one controller to one target before its requests there
+    /// are refused for `auth_lock_s`, doubling up to `auth_lock_max_s`.
+    pub auth_fail_per_pair: u32,
+    pub auth_lock_s: u64,
+    pub auth_lock_max_s: u64,
+    /// Failed logins a minute on one target before, for
+    /// `auth_target_lock_s`, only controllers it knows get through.
+    pub auth_fail_per_target_per_min: u32,
+    pub auth_target_lock_s: u64,
 }
 
 impl Default for Limits {
@@ -112,6 +122,11 @@ impl Default for Limits {
             max_pending_per_target: 8,
             max_pending_per_pair: 2,
             turn_ttl_s: 600,
+            auth_fail_per_pair: 5,
+            auth_lock_s: 900,
+            auth_lock_max_s: 86_400,
+            auth_fail_per_target_per_min: 30,
+            auth_target_lock_s: 600,
         }
     }
 }
@@ -153,6 +168,13 @@ impl Limits {
             ),
             ("max_pending_per_pair", self.max_pending_per_pair as u64),
             ("turn_ttl_s", self.turn_ttl_s),
+            ("auth_fail_per_pair", u64::from(self.auth_fail_per_pair)),
+            ("auth_lock_s", self.auth_lock_s),
+            (
+                "auth_fail_per_target_per_min",
+                u64::from(self.auth_fail_per_target_per_min),
+            ),
+            ("auth_target_lock_s", self.auth_target_lock_s),
         ];
         for (name, v) in positive {
             if v == 0 {
@@ -188,6 +210,15 @@ impl Limits {
                 "max_pending_per_pair",
                 "must not exceed max_pending_per_target",
             ));
+        }
+        if !(self.auth_lock_s..=7 * 86_400).contains(&self.auth_lock_max_s) {
+            return Err(ConfigError::BadLimit(
+                "auth_lock_max_s",
+                "between auth_lock_s and 604800",
+            ));
+        }
+        if self.auth_target_lock_s > 86_400 {
+            return Err(ConfigError::BadLimit("auth_target_lock_s", "at most 86400"));
         }
         if !(60..=86_400).contains(&self.turn_ttl_s) {
             return Err(ConfigError::BadLimit("turn_ttl_s", "between 60 and 86400"));
@@ -447,6 +478,11 @@ mod tests {
     fn validates_limits() {
         assert!(limits(|_| {}).is_ok());
         assert!(limits(|l| l.messages_per_s = 0).is_err());
+        assert!(limits(|l| l.auth_fail_per_pair = 0).is_err());
+        assert!(limits(|l| l.auth_fail_per_target_per_min = 0).is_err());
+        assert!(limits(|l| l.auth_lock_max_s = 600).is_err());
+        assert!(limits(|l| l.auth_lock_max_s = 8 * 86_400).is_err());
+        assert!(limits(|l| l.auth_target_lock_s = 0).is_err());
         assert!(limits(|l| l.max_connections_per_ip = 0).is_err());
         assert!(limits(|l| l.session_ttl_s = 45).is_err());
         assert!(limits(|l| l.message_burst = 10).is_err());
