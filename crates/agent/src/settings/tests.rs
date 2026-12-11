@@ -558,3 +558,18 @@ fn secrets_never_reach_the_log() {
         assert!(!replies.contains(s.as_str()), "secret in Debug: {replies}");
     }
 }
+
+#[tokio::test]
+async fn the_no_password_notice_is_due_once() {
+    let mut f = Fixture::new();
+    let open = |f: &Fixture| Arc::new(Fixture::open(&f.store, &f.key, &f.ids, &f.invite, &f.file));
+    assert!(open(&f).no_password_notice_due().await);
+    // Remembered across restarts.
+    assert!(!open(&f).no_password_notice_due().await);
+
+    // Never with a password set.
+    std::fs::remove_file(&f.file).unwrap();
+    f.reopen();
+    ok(&f.set_pw("", PW, T));
+    assert!(!open(&f).no_password_notice_due().await);
+}

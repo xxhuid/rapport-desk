@@ -45,6 +45,16 @@ pub enum Notice {
     Invite(OfflineReason),
     /// Another program holds the local IPC pipe's name (IPC design §2.2).
     PipeTaken,
+    /// No connection password yet: nobody can control this computer
+    /// (unattended design §2.1). Shown once.
+    NoPassword,
+}
+
+impl Notice {
+    /// Clicking the balloon opens the client's remote access settings.
+    pub fn opens_settings(&self) -> bool {
+        matches!(self, Notice::NoPassword | Notice::Invite(_))
+    }
 }
 
 /// From the shell to the agent.
@@ -92,6 +102,8 @@ pub struct Texts {
     pub device_id: String,
     /// `None` without an active session (the item is not shown).
     pub disconnect: Option<String>,
+    /// Opens the client's remote access settings (unattended design §2.1).
+    pub settings: String,
     pub open_logs: String,
     pub autostart: String,
     pub quit: String,
@@ -133,6 +145,7 @@ pub fn texts(l: &Localizer, v: &View) -> Texts {
         disconnect: peer
             .as_ref()
             .map(|_| l.format("agent-menu-disconnect", None)),
+        settings: l.format("agent-menu-settings", None),
         open_logs: l.format("agent-menu-open-logs", None),
         autostart: l.format("agent-menu-autostart", None),
         quit: l.format("agent-menu-quit", None),
@@ -180,6 +193,10 @@ pub fn notice_text(l: &Localizer, n: &Notice) -> (String, String) {
         Notice::PipeTaken => (
             l.format("agent-notice-pipe-taken-title", None),
             l.format("agent-notice-pipe-taken", None),
+        ),
+        Notice::NoPassword => (
+            l.format("agent-notice-no-password-title", None),
+            l.format("agent-notice-no-password", None),
         ),
     }
 }
@@ -243,6 +260,7 @@ mod tests {
                     &t.tooltip,
                     &t.status,
                     &t.device_id,
+                    &t.settings,
                     &t.open_logs,
                     &t.autostart,
                     &t.quit,
@@ -263,6 +281,7 @@ mod tests {
                 Notice::Invite(OfflineReason::InviteRequired),
                 Notice::Invite(OfflineReason::InviteInvalid),
                 Notice::PipeTaken,
+                Notice::NoPassword,
             ] {
                 let (title, text) = notice_text(&l, &n);
                 resolved(&title);

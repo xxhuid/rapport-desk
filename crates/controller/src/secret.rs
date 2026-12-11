@@ -24,6 +24,16 @@ impl Password {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
     }
+
+    /// Both entries of a new password are the same (constant time).
+    pub fn same_as(&self, other: &Password) -> bool {
+        use subtle::ConstantTimeEq;
+        self.0.len() == other.0.len() && bool::from(self.0.as_bytes().ct_eq(other.0.as_bytes()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl fmt::Debug for Password {
@@ -78,6 +88,10 @@ mod tests {
         assert_eq!(typed.as_bytes(), "caf\u{e9} au lait".as_bytes());
         // Spaces are kept.
         assert_eq!(Password::new(" a b ".into()).as_bytes(), b" a b ");
+        // Two entries typed differently but equal after NFC match.
+        assert!(typed.same_as(&Password::new("caf\u{e9} au lait".into())));
+        assert!(!typed.same_as(&Password::new("cafe au lait".into())));
+        assert!(!typed.same_as(&Password::new("caf\u{e9} au lai".into())));
     }
 
     #[test]

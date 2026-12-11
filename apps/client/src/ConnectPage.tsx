@@ -26,6 +26,8 @@ interface Props {
   onConnected: (session: SessionId, label: string, viewOnly: boolean) => void;
   /** Only the dev-lan form ends on the separate failure page. */
   onFailed: (failure: Failure) => void;
+  /** Opens this computer's remote access settings. */
+  onOpenSettings: () => void;
 }
 
 /** Failures that point at the code field (docs/stage2-client-design.md
@@ -34,7 +36,7 @@ const CODE_REASONS = new Set(["second-factor-needed", "second-factor-rejected", 
 
 // The password is handed to Rust on submit and cleared here right away;
 // it is never kept between attempts (AGENTS.md: the UI touches no secrets).
-export function ConnectPage({ onConnected, onFailed }: Props) {
+export function ConnectPage({ onConnected, onFailed, onOpenSettings }: Props) {
   const { l10n } = useLocalization();
   const [devLan, setDevLan] = useState(false);
   const [lanMode, setLanMode] = useState(false);
@@ -109,7 +111,7 @@ export function ConnectPage({ onConnected, onFailed }: Props) {
 
   return (
     <Page devLan={devLan} lanMode={lanMode} setLanMode={setLanMode}>
-      <ThisDevice />
+      <ThisDevice onOpenSettings={onOpenSettings} />
       <form className="card" onSubmit={submit}>
         <Localized id="connect-title">
           <h2 />

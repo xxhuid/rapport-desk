@@ -53,6 +53,12 @@ const ID_DISCONNECT: u32 = 2;
 const ID_LOGS: u32 = 3;
 const ID_AUTOSTART: u32 = 4;
 const ID_QUIT: u32 = 5;
+const ID_SETTINGS: u32 = 6;
+/// `NIN_BALLOONUSERCLICK` (WM_USER + 5): the user clicked the balloon.
+const NIN_BALLOONUSERCLICK: u32 = 0x0400 + 5;
+/// The client next to this program, and the page it opens.
+const CLIENT_EXE: &str = "rapport-client.exe";
+const SETTINGS_ARGS: &str = "--page unattended";
 const ID_BUTTON: u32 = 100;
 const INDICATOR_W: i32 = 480;
 const INDICATOR_H: i32 = 44;
@@ -163,6 +169,8 @@ struct Ui {
     view: View,
     texts: Texts,
     shown_notice: u64,
+    /// The last balloon opens the settings when clicked.
+    balloon_opens_settings: bool,
     taskbar_created: u32,
 }
 
@@ -234,6 +242,7 @@ impl Ui {
             self.shown_notice = seq;
             let (title, text) = shell::notice_text(&self.ctx.localizer, &n);
             let warning = !matches!(n, Notice::DeviceIdChanged { .. });
+            self.balloon_opens_settings = n.opens_settings();
             self.balloon(&title, &text, warning);
         }
     }
@@ -265,6 +274,7 @@ impl Ui {
             if let Some(d) = &self.texts.disconnect {
                 add(MF_STRING, ID_DISCONNECT, d);
             }
+            add(MF_STRING, ID_SETTINGS, &self.texts.settings);
             add(MF_STRING, ID_LOGS, &self.texts.open_logs);
             let mut auto = MF_STRING;
             if self.ctx.autostart {
@@ -288,6 +298,7 @@ impl Ui {
                 }
             }
             ID_DISCONNECT | ID_BUTTON => self.end_sessions(),
+            ID_SETTINGS => open_settings(self.hwnd),
             ID_LOGS => {
                 let _ = std::fs::create_dir_all(&self.ctx.logs_dir);
                 let (op, path) = (wide("open"), wide(&self.ctx.logs_dir.to_string_lossy()));
@@ -327,6 +338,42 @@ impl Ui {
             }
             _ => {}
         }
+    }
+}
+
+/// Starts the client on its remote access settings page; a client already
+/// running switches to that page instead (unattended design §2.1).
+fn open_settings(hwnd: HWND) {
+    let client = match std::env::current_exe() {
+        Ok(exe) => exe.with_file_name(CLIENT_EXE),
+        Err(e) => {
+            tracing::warn!("cannot find the client: {e}");
+            return;
+        }
+    };
+    if !client.is_file() {
+        tracing::warn!("no {CLIENT_EXE} next to the agent");
+        return;
+    }
+    let (op, file, args) = (
+        wide("open"),
+        wide(&client.to_string_lossy()),
+        wide(SETTINGS_ARGS),
+    );
+    // SAFETY: NUL-terminated strings that outlive the call.
+    let r = unsafe {
+        ShellExecuteW(
+            hwnd,
+            op.as_ptr(),
+            file.as_ptr(),
+            args.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Values above 32 mean success.
+    if r as usize <= 32 {
+        tracing::warn!("cannot start the client ({})", r as usize);
     }
 }
 
@@ -380,6 +427,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if quit == Some(true) {
                 // SAFETY: our own window.
                 unsafe { DestroyWindow(hwnd) };
+            }
+            0
+        }
+        WM_TRAY if lp as u32 == NIN_BALLOONUSERCLICK => {
+            if let Some((true, main)) = with_ui(|ui| (ui.balloon_opens_settings, ui.hwnd)) {
+                open_settings(main);
             }
             0
         }
@@ -571,6 +624,7 @@ pub fn run(ctx: UiContext) {
         view: View::default(),
         texts,
         shown_notice: 0,
+        balloon_opens_settings: false,
         taskbar_created,
     };
     ui.tray(true);

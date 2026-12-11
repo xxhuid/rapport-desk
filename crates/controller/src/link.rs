@@ -16,8 +16,8 @@ use rapport_crypto::SessionId;
 use rapport_ipc::{IpcClient, IpcError, PeerCheck};
 use rapport_protocol::device_id::DeviceId;
 use rapport_protocol::v1::{
-    AgentStatus, CloseLocalSession, Error as ProtoError, ErrorCode, GetStatus, Hangup,
-    OpenLocalSession, PeerEnvelope, Sealed, TurnCredentials, VersionInfo, WatchStatus,
+    AgentStatus, AuthSettings, CloseLocalSession, Error as ProtoError, ErrorCode, GetStatus,
+    Hangup, OpenLocalSession, PeerEnvelope, Sealed, TurnCredentials, VersionInfo, WatchStatus,
     ipc_message::Body, peer_envelope,
 };
 use tokio::sync::{mpsc, watch};
@@ -50,6 +50,9 @@ struct Inner {
     client: IpcClient,
     routes: Mutex<Routes>,
     status: watch::Sender<Option<AgentStatus>>,
+    /// This computer's unattended settings (task 2.7), pushed while
+    /// status is watched.
+    auth: watch::Sender<Option<AuthSettings>>,
     closed: watch::Sender<bool>,
 }
 
@@ -99,6 +102,7 @@ impl AgentLink {
             client,
             routes: Mutex::default(),
             status: watch::Sender::new(None),
+            auth: watch::Sender::new(None),
             closed: watch::Sender::new(false),
         });
         tokio::spawn(dispatch(Arc::downgrade(&inner), events));
@@ -129,6 +133,19 @@ impl AgentLink {
     /// The agent's latest status (`None` before [`AgentLink::watch_status`]).
     pub fn status(&self) -> watch::Receiver<Option<AgentStatus>> {
         self.inner.status.subscribe()
+    }
+
+    /// The latest unattended settings (`None` until read or pushed).
+    pub fn auth_settings_events(&self) -> watch::Receiver<Option<AuthSettings>> {
+        self.inner.auth.subscribe()
+    }
+
+    pub(crate) fn set_auth_settings(&self, s: AuthSettings) {
+        self.inner.auth.send_replace(Some(s));
+    }
+
+    pub(crate) fn client(&self) -> &IpcClient {
+        &self.inner.client
     }
 
     pub fn is_closed(&self) -> bool {
@@ -193,6 +210,10 @@ async fn dispatch(inner: std::sync::Weak<Inner>, mut events: mpsc::Receiver<Body
         let (sid, msg) = match body {
             Body::Status(s) => {
                 inner.status.send_replace(Some(s));
+                continue;
+            }
+            Body::AuthSettings(s) => {
+                inner.auth.send_replace(Some(s));
                 continue;
             }
             Body::PeerIn(env) => (env.session_id.clone(), Inbound::Envelope(env)),

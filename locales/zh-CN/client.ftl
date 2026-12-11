@@ -119,3 +119,134 @@ end-reason-in-use-by-other = 对方正在被其他设备操作，请稍后再试
 end-reason-ended-by-remote-user = 对方电脑上的人断开了连接。
 end-reason-connect-failed = 无法建立连接。请检查双方网络。
 end-reason-remote-error = 对方报告了错误。
+
+## 本机被控设置（docs/stage2-unattended-design.md 第 2 节）
+
+this-device-auth-none = ⚠ 未设置连接密码，别人无法控制本机
+this-device-auth-password = 已设置连接密码 · 建议开启验证码
+this-device-auth-totp = 已设置连接密码和验证码
+this-device-recovery-low = 恢复码只剩 { $count } 个
+this-device-settings = 设置
+
+unattended-back = ← 返回
+unattended-title = 本机被控设置
+unattended-intro = 别人用本机 ID 加下面的密码（和验证码）就能远程控制这台电脑。这些设置只能在本机修改。
+unattended-no-agent = 本机服务未运行，无法读取或修改设置。请先启动 rapport-agent。
+unattended-elevated = 正以管理员身份运行：可以不输入当前密码直接重设连接密码。
+unattended-password-label = 连接密码
+unattended-password-set-at = 已设置（{ $date }）
+unattended-password-set = 已设置
+unattended-password-not-set = 未设置：别人无法控制这台电脑
+unattended-password-set-button = 设置密码
+unattended-password-change-button = 修改密码
+unattended-password-reset-button = 重设密码
+unattended-forgot = 忘记密码？
+unattended-forgot-hint = 以管理员身份重新打开灵犀后，不需要当前密码就能设置新密码。Windows 会弹出确认窗口（UAC），需要在这台电脑跟前操作。
+unattended-restart-elevated = 以管理员身份重新打开
+unattended-totp-label = 验证码（二次验证）
+unattended-totp-on = { $count ->
+        [1] 已开启 · 恢复码剩 1 个
+       *[other] 已开启 · 恢复码剩 { $count } 个
+    }
+unattended-totp-off = 未开启（无人值守的电脑强烈建议开启）
+unattended-totp-enable = 开启验证码
+unattended-totp-needs-password = 先设置连接密码，才能开启验证码。
+unattended-recovery-regenerate = 重新生成恢复码
+unattended-invite-hint = 这台电脑还没有在服务器注册，需要邀请码。请向管理员索取。
+unattended-invite-label = 邀请码
+unattended-invite-save = 提交
+unattended-invite-sent = 已提交，正在注册…
+
+password-dialog-title-set = 设置连接密码
+password-dialog-title-change = 修改连接密码
+password-dialog-title-reset = 重设连接密码
+password-current = 当前密码
+password-new = 新密码
+password-repeat = 再输一次
+password-rules-hint = 至少 12 个字符；不要用常见密码、生日或本机 ID。几个不相关的词连在一起就很好记，也很难猜。
+password-save = 保存
+password-saving = 正在保存，需要几秒钟…
+password-saved = 密码已保存。从下一次连接开始生效，正在进行的远程控制不受影响。
+dialog-cancel = 取消
+dialog-close = 关闭
+settings-continue = 继续
+settings-checking = 正在核对密码…
+
+totp-enable-title = 开启验证码
+totp-disable-title = 关闭验证码
+totp-regenerate-title = 重新生成恢复码
+totp-enable-intro = 开启后，别人连接这台电脑时除了密码，还要输入手机验证器上的 6 位数。请先输入当前的连接密码。
+totp-disable-intro = 关闭后，只凭密码就能连接这台电脑。请输入当前的连接密码确认。
+totp-regenerate-intro = 生成新的恢复码后，旧的恢复码立即失效。请输入当前的连接密码确认。
+totp-disable = 关闭验证码
+totp-scan = 用手机上的验证器 App（如 Microsoft Authenticator、Google Authenticator）扫描二维码，然后输入它显示的 6 位数。
+totp-qr-label = 验证码设置二维码
+totp-manual = 无法扫码时，在验证器里手动输入这个密钥：
+totp-code-label = 验证器上的 6 位数
+totp-expires = 请在 { $time } 前完成。
+totp-confirm = 确认开启
+totp-enabled = 验证码已开启。
+totp-disabled = 验证码已关闭。
+
+recovery-intro = { $count ->
+        [1] 下面是 1 个恢复码。手机丢失时，可以用它代替验证码连接一次，用过即失效。它们只显示这一次，请保存在电脑以外的地方。
+       *[other] 下面是 { $count } 个恢复码。手机丢失时，每个可以代替验证码连接一次，用过即失效。它们只显示这一次，请保存在电脑以外的地方。
+    }
+recovery-copy = 复制
+recovery-copied = 已复制
+recovery-save = 保存为文本文件
+recovery-saved = 已保存
+recovery-ack = 我已经把恢复码保存在别处
+recovery-done = 完成
+recovery-file-heading = 灵犀 Rapport 恢复码（每个只能用一次）
+recovery-file-name = 灵犀恢复码.txt
+
+settings-error-password-rejected = 这个密码不能用。
+settings-error-current-password-wrong = { $attempts ->
+        [0] 当前密码不对。
+        [1] 当前密码不对，再错 1 次设置将被锁定 15 分钟。
+       *[other] 当前密码不对，还可以再试 { $attempts } 次。
+    }
+settings-error-settings-locked = 当前密码输错次数太多，设置已锁定，请 { $minutes } 分钟后再试。
+settings-error-totp-code-wrong = 验证码不对。请确认手机时间准确，并输入验证器当前显示的 6 位数。
+settings-error-totp-setup-expired = 开启验证码超时或已取消，请重新开始。
+settings-error-password-needed = 请先设置连接密码。
+settings-error-permission-denied = 只能在这台电脑本机修改这些设置。
+settings-error-invite-invalid = 邀请码格式不对，应为 XXXX-XXXX-XXXX-XXXX。
+settings-error-agent-not-running = 本机服务未运行，请先启动 rapport-agent。
+settings-error-agent-no-reply = 本机服务没有响应，请稍后再试。
+settings-error-elevation-cancelled = 已取消以管理员身份打开。
+settings-error-mismatch = 两次输入的新密码不一样。
+settings-error-internal = 出现了错误。
+
+password-rule-too-short = 至少需要 12 个字符。
+password-rule-too-long = 最多 128 个字符。
+password-rule-too-weak = 太容易被猜到。
+password-rule-contains-device-id = 不能包含本机 ID。
+
+password-warning-straight-rows-of-keys-are-easy-to-guess = 键盘上连成一排的键很容易被猜到。
+password-warning-short-keyboard-patterns-are-easy-to-guess = 短的键盘图案很容易被猜到。
+password-warning-repeats-like-aaa-are-easy-to-guess = "aaa" 这样的重复很容易被猜到。
+password-warning-repeats-like-abc-abc-are-only-slightly-harder-to-guess = "abcabc" 这样的重复只比 "abc" 难猜一点点。
+password-warning-this-is-a-common-password = 这是一个常见密码。
+password-warning-this-is-similar-to-a-commonly-used-password = 这和一个常用密码很像。
+password-warning-sequences-like-abc-are-easy-to-guess = "abc"、"6543" 这样的序列很容易被猜到。
+password-warning-recent-years-are-easy-to-guess = 最近的年份很容易被猜到。
+password-warning-a-word-by-itself-is-easy-to-guess = 单独一个词很容易被猜到。
+password-warning-dates-are-often-easy-to-guess = 日期通常很容易被猜到。
+password-warning-names-and-surnames-by-themselves-are-easy-to-guess = 单独的名字或姓氏很容易被猜到。
+password-warning-common-names-and-surnames-are-easy-to-guess = 常见的名字和姓氏很容易被猜到。
+
+password-suggestion-use-a-few-words-avoid-common-phrases = 用几个不相关的词组成，避免常见短语。
+password-suggestion-no-need-for-symbols-digits-or-uppercase-letters = 不一定需要符号、数字或大写字母，长度更重要。
+password-suggestion-add-another-word-or-two = 再加一两个不常见的词。
+password-suggestion-capitalization-doesnt-help-very-much = 改大小写帮助不大。
+password-suggestion-all-uppercase-is-almost-as-easy-to-guess-as-all-lowercase = 全部大写和全部小写几乎一样好猜。
+password-suggestion-reversed-words-arent-much-harder-to-guess = 把词倒过来写并不会难猜多少。
+password-suggestion-predictable-substitutions-dont-help-very-much = 用 "@" 代替 "a" 这类可预测的替换帮助不大。
+password-suggestion-use-a-longer-keyboard-pattern-with-more-turns = 键盘图案要更长、转折更多。
+password-suggestion-avoid-repeated-words-and-characters = 避免重复的词和字符。
+password-suggestion-avoid-sequences = 避免连续的序列。
+password-suggestion-avoid-recent-years = 避免最近的年份。
+password-suggestion-avoid-years-that-are-associated-with-you = 避免和你有关的年份。
+password-suggestion-avoid-dates-and-years-that-are-associated-with-you = 避免和你有关的日期和年份。

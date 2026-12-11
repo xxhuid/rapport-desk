@@ -1,18 +1,29 @@
 import { Localized } from "@fluent/react";
 import { useEffect, useState } from "react";
-import { agentStatus, onAgentStatus, type AgentStatus } from "./api";
+import {
+  agentStatus,
+  authSettings,
+  onAgentStatus,
+  onAuthSettings,
+  type AgentStatus,
+  type AuthSettings,
+} from "./api";
 import { formatDeviceId } from "./deviceId";
 
 /** This computer's ID and its agent's state (docs/stage2-client-design.md
- * 7.1). */
-export function ThisDevice() {
+ * 7.1), and whether others can control it (stage2-unattended-design 2.2). */
+export function ThisDevice({ onOpenSettings }: { onOpenSettings: () => void }) {
   const [status, setStatus] = useState<AgentStatus | null>(null);
+  const [auth, setAuth] = useState<AuthSettings | null>(null);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    const sub = onAgentStatus(setStatus);
+    const subs = [onAgentStatus(setStatus), onAuthSettings(setAuth)];
     void agentStatus().then(setStatus);
-    return () => void sub.then((unlisten) => unlisten());
+    void authSettings().then(setAuth);
+    return () => {
+      for (const s of subs) void s.then((unlisten) => unlisten());
+    };
   }, []);
 
   useEffect(() => {
@@ -51,6 +62,28 @@ export function ThisDevice() {
           <p className="notice" />
         </Localized>
       )}
+      {auth && (
+        <div className="this-device-row">
+          <Localized id={`this-device-auth-${authState(auth)}`}>
+            <span className={auth.passwordSet ? "muted" : "warning-text"} />
+          </Localized>
+          {auth.totpEnabled && auth.recoveryCodesLeft < 3 && (
+            <Localized id="this-device-recovery-low" vars={{ count: auth.recoveryCodesLeft }}>
+              <span className="warning-text" />
+            </Localized>
+          )}
+          <button type="button" className="link" onClick={onOpenSettings}>
+            <Localized id="this-device-settings">
+              <span />
+            </Localized>
+          </button>
+        </div>
+      )}
     </section>
   );
+}
+
+function authState(a: AuthSettings): "none" | "password" | "totp" {
+  if (!a.passwordSet) return "none";
+  return a.totpEnabled ? "totp" : "password";
 }

@@ -173,13 +173,16 @@ pub struct Client {
     #[cfg(not(windows))]
     pub sessions: Mutex<HashMap<SessionId, ()>>,
     pub controller: Controller,
+    /// `--page` from the command line, taken once by the UI.
+    pub initial_page: Mutex<Option<String>>,
 }
 
 impl Client {
-    pub fn new(controller: Controller) -> Self {
+    pub fn new(controller: Controller, initial_page: Option<String>) -> Self {
         Self {
             sessions: Mutex::default(),
             controller,
+            initial_page: Mutex::new(initial_page),
         }
     }
 
@@ -417,7 +420,7 @@ pub fn to_hex(bytes: &[u8]) -> String {
 }
 
 /// Exactly 32 hex digits (either case); anything else is refused.
-fn from_hex(s: &str) -> Option<[u8; 16]> {
+pub fn from_hex(s: &str) -> Option<[u8; 16]> {
     let s = s.as_bytes();
     if s.len() != 32 {
         return None;

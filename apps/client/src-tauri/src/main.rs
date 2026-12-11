@@ -18,6 +18,7 @@ mod keyroute;
 mod process;
 #[cfg(windows)]
 mod session;
+mod unattended;
 #[cfg(windows)]
 mod video;
 
@@ -25,7 +26,7 @@ use rapport_keystore::data_dir::{self, DataDir, Role};
 use rapport_keystore::logging::LogFiles;
 use rapport_keystore::{FileStore, SecretStore};
 use std::sync::Arc;
-use tauri::{WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tracing_subscriber::prelude::*;
 
 /// Logs to the daily files once their directory is known, and to stderr
@@ -86,18 +87,57 @@ fn open_store(data: Option<&DataDir>) -> Option<Arc<dyn SecretStore>> {
     }
 }
 
+/// Drops `WEBVIEW2_*` variables in an elevated client, before any thread
+/// or WebView starts (see [`process::webview_overrides`]).
+fn drop_webview_overrides(elevated: bool) -> Vec<String> {
+    if !elevated {
+        return Vec::new();
+    }
+    let names =
+        process::webview_overrides(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
+    for n in &names {
+        // SAFETY: called first thing in `main`, while this is the only
+        // thread, so nothing reads the environment concurrently.
+        unsafe { std::env::remove_var(n) };
+    }
+    names
+}
+
 fn main() {
+    let elevated = process::elevated();
+    let dropped = drop_webview_overrides(elevated);
     process::init();
+    let args: Vec<String> = std::env::args().collect();
     #[cfg(windows)]
-    if std::env::args().nth(1).as_deref() == Some(keyboard::HELPER_ARG) {
+    if args.get(1).map(String::as_str) == Some(keyboard::HELPER_ARG) {
         std::process::exit(keyboard::run_helper());
     }
     let logs = init_logging();
+    if !dropped.is_empty() {
+        tracing::warn!("security: elevated; ignoring {}", dropped.join(", "));
+    }
+    // Restarted elevated: the old instance must be gone before this one
+    // takes the single-instance lock.
+    unattended::elevate::wait_for_parent(&args);
     let data = open_data_dir(&logs);
     let store = open_store(data.as_ref());
-    let client = commands::Client::new(controller::Controller::new(store));
+    let client = commands::Client::new(
+        controller::Controller::new(store),
+        unattended::page_from_args(&args),
+    );
 
     let result = tauri::Builder::default()
+        // First, so a second start exits before doing anything else.
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+            if let Some(page) = unattended::page_from_args(&argv) {
+                let _ = app.emit(unattended::PAGE_EVENT, page);
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
         .manage(client)
         .setup(move |app| {
             let mut main = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
@@ -105,9 +145,15 @@ fn main() {
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(640.0, 400.0)
                 .center();
-            // WebView2's cache next to the other data (design decision 9).
+            // WebView2's cache next to the other data (design decision 9);
+            // an elevated client must not share it with a normal one.
             if let Some(d) = &data {
-                main = main.data_directory(d.dir().join("webview"));
+                let name = if elevated {
+                    "webview-elevated"
+                } else {
+                    "webview"
+                };
+                main = main.data_directory(d.dir().join(name));
             }
             main.build()?;
             controller::start(app.handle().clone());
@@ -127,6 +173,17 @@ fn main() {
             commands::set_overlay,
             commands::focus_video,
             commands::set_quality,
+            unattended::auth_settings,
+            unattended::set_password,
+            unattended::totp_begin,
+            unattended::totp_confirm,
+            unattended::totp_cancel,
+            unattended::totp_disable,
+            unattended::regenerate_recovery_codes,
+            unattended::set_invite_code,
+            unattended::save_recovery_codes,
+            unattended::initial_page,
+            unattended::restart_elevated,
         ])
         .on_window_event(|_window, event| {
             if matches!(

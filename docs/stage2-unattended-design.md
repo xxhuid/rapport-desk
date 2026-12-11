@@ -29,7 +29,7 @@
 
 - 控制端首页"本机"卡片上新增一行状态和"设置"按钮（见 2.2）；
 - 被控端托盘菜单新增"**被控设置…**"：启动同目录的 `rapport-client.exe --page unattended`（已经在运行的控制端则切到这个页面）；
-- 本机还没设密码时，托盘第一次上线后弹一次通知："还没有设置连接密码，别人无法远程控制这台电脑"，点击打开设置页。只弹一次，记在 `state.toml`。
+- 本机还没设密码时，托盘第一次上线后弹一次通知："还没有设置连接密码，别人无法远程控制这台电脑"，点击打开设置页。只弹一次，记在 `settings.toml`（实现时从 `state.toml` 改到这里：和本机设置的其他状态放在一起）。
 
 ### 2.2 首页"本机"卡片
 
@@ -194,7 +194,7 @@ message SetInviteCode { string invite_code = 1; }
 | `apps/client` Rust 侧 | Tauri 命令：`auth_settings`、`set_password`、`totp_begin`、`totp_confirm`、`totp_cancel`、`totp_disable`、`regenerate_recovery_codes`；把 `otpauth://` URI 画成二维码 SVG（新依赖 `qrcode`，只用纯 Rust 的 SVG 输出）；`--page unattended` 启动参数；以管理员身份重启自己（`ShellExecuteW` + `runas`） |
 | `apps/client` 界面 | 首页"本机"卡片的状态行；设置页、修改密码对话框、开启验证码向导、恢复码展示；中英文资源 |
 | `locales/*/client.ftl`、`agent.ftl` | 新文案；错误码 71–75 和 `zxcvbn` 提示的翻译 |
-| `dev-setup` | 保留（调试构建），改为调用同一套 `settings` 代码，避免两套逻辑 |
+| `dev-setup` | 保留（调试构建）。第 2 步实现时**未改**：密码规则已与 `settings` 共用 `rapport_crypto::password::check`；`dev-setup` 本来就是绕过当前密码的开发重置工具，只在调试构建里存在 |
 
 新增依赖（理由写进 PR）：
 
