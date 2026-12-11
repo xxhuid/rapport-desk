@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use rapport_ipc::IPC_VERSION;
 use rapport_ipc::frame::{FRAME_TIMEOUT, read_frame, write_frame};
 use rapport_ipc::message::{
-    check_peer_out, error_reply, required_tier, sent_by_client, session_id, tier_allows,
+    check_peer_out, error_reply, is_settings, required_tier, sent_by_client, session_id,
+    tier_allows, wipe_secrets,
 };
 use rapport_protocol::device_id::DeviceId;
 use rapport_protocol::v1::{
@@ -21,7 +22,9 @@ use tokio::sync::{mpsc, watch};
 
 use super::{Bucket, Duplex, OUT_QUEUE, ToHub};
 use crate::router::LocalId;
+use crate::settings::Settings;
 use rapport_protocol::v1::AgentStatus;
+use std::sync::Arc;
 
 /// The client must say hello this soon after connecting (design §6.2).
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,6 +39,8 @@ pub const FORWARD_PER_S: f64 = 20.0;
 enum Step {
     Reply(IpcMessage),
     Forward(u64, Body),
+    /// For the settings service (design 2.7).
+    Settings(u64, Body),
     Status(u64),
     Watch(u64, bool),
     Ignore,
@@ -72,6 +77,15 @@ fn check(msg: IpcMessage, tier: IpcTier, bucket: &mut Bucket, now: Instant) -> S
     }
     if !tier_allows(tier, required_tier(&body)) {
         return Step::Reply(error_reply(rid, ErrorCode::PermissionDenied, ""));
+    }
+    if is_settings(&body) {
+        // Every settings request costs a turn of the bucket too; changes
+        // are further limited by the current-password lockout.
+        return if bucket.take(now) {
+            Step::Settings(rid, body)
+        } else {
+            Step::Reply(error_reply(rid, ErrorCode::RateLimited, ""))
+        };
     }
     let step = match body {
         Body::GetStatus(_) => return Step::Status(rid),
@@ -110,15 +124,43 @@ fn status_msg(request_id: u64, status: &watch::Receiver<AgentStatus>) -> IpcMess
     }
 }
 
+fn auth_settings_msg(request_id: u64, settings: &Settings, elevated: bool) -> IpcMessage {
+    match settings.snapshot(elevated) {
+        Ok(body) => IpcMessage {
+            request_id,
+            body: Some(body),
+        },
+        Err(e) => IpcMessage {
+            request_id,
+            body: Some(Body::Error(e)),
+        },
+    }
+}
+
+/// What one connection works with besides its stream.
+pub struct ConnContext {
+    pub tier: IpcTier,
+    /// The client's token is elevated (UAC).
+    pub elevated: bool,
+    pub id: LocalId,
+    pub hub: mpsc::Sender<ToHub>,
+    pub status: watch::Receiver<AgentStatus>,
+    pub version: VersionInfo,
+    /// `None`: settings unavailable (tests without them).
+    pub settings: Option<Arc<Settings>>,
+}
+
 /// Serves one connection until either side ends it.
-pub async fn serve(
-    stream: Box<dyn Duplex>,
-    tier: IpcTier,
-    id: LocalId,
-    hub: mpsc::Sender<ToHub>,
-    mut status: watch::Receiver<AgentStatus>,
-    version: VersionInfo,
-) {
+pub async fn serve(stream: Box<dyn Duplex>, ctx: ConnContext) {
+    let ConnContext {
+        tier,
+        elevated,
+        id,
+        hub,
+        mut status,
+        version,
+        settings,
+    } = ctx;
     let (mut rd, mut wr) = tokio::io::split(stream);
 
     let hello = match tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut rd)).await {
@@ -160,9 +202,13 @@ pub async fn serve(
     }
 
     let (out_tx, mut out) = mpsc::channel(OUT_QUEUE);
+    // Settings replies have their own queue: a clone of `out_tx` would keep
+    // `out` open after the hub dropped this connection.
+    let (own_out, mut settings_out) = mpsc::channel::<IpcMessage>(OUT_QUEUE);
     if hub.send(ToHub::Open { id, out: out_tx }).await.is_err() {
         return;
     }
+    let mut settings_changed = settings.as_ref().map(|s| s.subscribe());
     let (in_tx, mut incoming) = mpsc::channel(16);
     let reader = tokio::spawn(async move {
         loop {
@@ -187,6 +233,9 @@ pub async fn serve(
                         // The next change is news; the client asks for the
                         // current state with `get_status`.
                         status.mark_unchanged();
+                        if let Some(rx) = &mut settings_changed {
+                            rx.mark_unchanged();
+                        }
                         Some(IpcMessage { request_id: rid, body: Some(Body::Ok(IpcOk {})) })
                     }
                     Step::Forward(request_id, body) => {
@@ -195,6 +244,27 @@ pub async fn serve(
                             break "agent stopping".to_owned();
                         }
                         None
+                    }
+                    Step::Settings(request_id, body) => {
+                        match &settings {
+                            Some(s) => {
+                                let (s, tx) = (s.clone(), own_out.clone());
+                                tokio::spawn(async move {
+                                    let body = match s.request(body, elevated).await {
+                                        Ok(b) => b,
+                                        Err(e) => Body::Error(e),
+                                    };
+                                    let msg = IpcMessage { request_id, body: Some(body) };
+                                    // Wiped after writing (below), or here if
+                                    // the connection is already gone.
+                                    if let Err(mpsc::error::SendError(mut m)) = tx.send(msg).await {
+                                        wipe_secrets(&mut m);
+                                    }
+                                });
+                                None
+                            }
+                            None => Some(error_reply(request_id, ErrorCode::NotAllowed, "no settings")),
+                        }
                     }
                     Step::Ignore => None,
                     Step::Close(why) => break why.to_owned(),
@@ -206,6 +276,8 @@ pub async fn serve(
                 Some(m) => Some(m),
                 None => break "dropped by the agent".to_owned(),
             },
+            // Never `None`: `own_out` lives as long as this loop.
+            Some(m) = settings_out.recv() => Some(m),
             r = status.changed(), if watching => match r {
                 Ok(()) => {
                     status.mark_unchanged();
@@ -213,9 +285,23 @@ pub async fn serve(
                 }
                 Err(_) => break "agent stopping".to_owned(),
             },
+            r = async {
+                match &mut settings_changed {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            }, if watching => match (r, &settings) {
+                (Ok(()), Some(s)) => Some(auth_settings_msg(0, s, elevated)),
+                _ => {
+                    settings_changed = None;
+                    None
+                }
+            },
         };
-        if let Some(m) = msg {
-            match tokio::time::timeout(FRAME_TIMEOUT, write_frame(&mut wr, &m)).await {
+        if let Some(mut m) = msg {
+            let written = tokio::time::timeout(FRAME_TIMEOUT, write_frame(&mut wr, &m)).await;
+            wipe_secrets(&mut m);
+            match written {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => break e.to_string(),
                 Err(_) => break "client does not read".to_owned(),

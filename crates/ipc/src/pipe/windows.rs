@@ -17,8 +17,8 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
+    TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -85,6 +85,25 @@ fn token_user_sid(token: HANDLE) -> io::Result<String> {
     Ok(text)
 }
 
+/// Whether an access token is elevated (UAC "Run as administrator"). Read
+/// from the token itself; a failure counts as not elevated.
+fn token_elevated(token: HANDLE) -> bool {
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut len = 0u32;
+    let size = u32::try_from(std::mem::size_of::<TOKEN_ELEVATION>()).unwrap_or(4);
+    // SAFETY: `elevation` is a TOKEN_ELEVATION of exactly `size` bytes.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            size,
+            &mut len,
+        )
+    };
+    ok != 0 && elevation.TokenIsElevated != 0
+}
+
 /// The SID of the user this process runs as.
 pub fn current_user_sid() -> io::Result<String> {
     let mut token: HANDLE = std::ptr::null_mut();
@@ -143,6 +162,7 @@ fn process_info(pid: u32) -> io::Result<PeerInfo> {
         exe,
         user_sid: token_user_sid(token.0)?,
         session_id: session_of(pid)?,
+        elevated: token_elevated(token.0),
     })
 }
 

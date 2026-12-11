@@ -24,6 +24,9 @@ pub struct PeerInfo {
     pub user_sid: String,
     /// The Windows session (not a Rapport session) the process runs in.
     pub session_id: u32,
+    /// Its token is elevated (UAC). Stage 2 uses it only to let the
+    /// settings page reset a forgotten password (design 2.7 §4).
+    pub elevated: bool,
 }
 
 /// Decides whether to talk to a peer. `Err` explains why not, for the log
@@ -108,6 +111,7 @@ mod tests {
             exe,
             user_sid: user.into(),
             session_id: 1,
+            elevated: false,
         }
     }
 

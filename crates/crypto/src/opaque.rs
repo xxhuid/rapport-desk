@@ -55,6 +55,9 @@ const CLIENT_IDENTIFIER: &[u8] = b"rapport-controller";
 /// OPAQUE `credential_identifier`, which seeds the per-user OPRF key. A has
 /// exactly one password, so it is a constant.
 const CREDENTIAL_IDENTIFIER: &[u8] = b"rapport/v1/opaque-credential";
+/// OPAQUE `context` of [`PasswordRecord::verify_locally`]: never a
+/// transcript hash, so a local check can never stand in for a login.
+const LOCAL_CHECK_CONTEXT: &[u8] = b"rapport/v1/local-password-check";
 
 /// Argon2id parameters (`docs/security.md` §4.2): 64 MiB, 3 passes, 1 lane.
 pub const ARGON2_M_COST_KIB: u32 = 64 * 1024;
@@ -233,6 +236,72 @@ impl PasswordRecord {
     /// changed), the password must be set again on this device.
     pub fn is_for(&self, agent_pk: &PublicKey) -> bool {
         self.0.get(1..1 + AGENT_PK_LEN) == Some(agent_pk.to_bytes().as_slice())
+    }
+
+    /// Whether `password` is the one this record was made with: a complete
+    /// OPAQUE login with both sides in this process (A's settings page asks
+    /// for the current password before changes; design 2.7 §3). Takes as
+    /// long as a login (Argon2id). `Ok(false)` for a wrong password;
+    /// `Err` for a record that is not for `agent_pk` or is corrupt.
+    pub fn verify_locally(&self, password: &[u8], agent_pk: &PublicKey) -> Result<bool> {
+        if check_password(password).is_err() {
+            return Ok(false);
+        }
+        if !self.is_for(agent_pk) {
+            return Err(CryptoError::RecordKeyMismatch);
+        }
+        let (setup, registration) = self.parts()?;
+        let agent_pk = agent_pk.to_bytes();
+        let mut rng = OsRng;
+        let client =
+            ClientLogin::<Suite>::start(&mut rng, password).map_err(|_| CryptoError::Opaque)?;
+        let server = ServerLogin::start(
+            &mut rng,
+            &setup,
+            Some(registration),
+            client.message,
+            CREDENTIAL_IDENTIFIER,
+            ServerLoginParameters {
+                context: Some(LOCAL_CHECK_CONTEXT),
+                identifiers: identifiers(&agent_pk),
+            },
+        )
+        .map_err(|_| CryptoError::Opaque)?;
+        let finished = client.state.finish(
+            &mut rng,
+            password,
+            server.message,
+            ClientLoginFinishParameters::new(
+                Some(LOCAL_CHECK_CONTEXT),
+                identifiers(&agent_pk),
+                None,
+            ),
+        );
+        let Ok(ClientLoginFinishResult {
+            message,
+            mut session_key,
+            mut export_key,
+            ..
+        }) = finished
+        else {
+            return Ok(false);
+        };
+        export_key.as_mut_slice().zeroize();
+        session_key.as_mut_slice().zeroize();
+        let confirmed = server.state.finish(
+            message,
+            ServerLoginParameters {
+                context: Some(LOCAL_CHECK_CONTEXT),
+                identifiers: identifiers(&agent_pk),
+            },
+        );
+        match confirmed {
+            Ok(mut r) => {
+                r.session_key.as_mut_slice().zeroize();
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
     }
 
     fn parts(&self) -> Result<(ServerSetup<Suite>, ServerRegistration<Suite>)> {
@@ -430,6 +499,38 @@ impl fmt::Debug for AgentLogin {
 /// about why.
 fn login_error(_: ProtocolError) -> CryptoError {
     CryptoError::AuthFailed
+}
+
+#[cfg(test)]
+mod local_check_tests {
+    use super::*;
+    use crate::identity::IdentityKey;
+
+    #[test]
+    fn verify_locally_accepts_only_the_right_password_and_key() {
+        let pk = IdentityKey::from_secret_bytes(&[7u8; 32])
+            .unwrap()
+            .public_key();
+        let other = IdentityKey::from_secret_bytes(&[8u8; 32])
+            .unwrap()
+            .public_key();
+        let record = PasswordRecord::register(b"correct horse battery staple", &pk).unwrap();
+        assert!(
+            record
+                .verify_locally(b"correct horse battery staple", &pk)
+                .unwrap()
+        );
+        assert!(
+            !record
+                .verify_locally(b"correct horse battery stapl", &pk)
+                .unwrap()
+        );
+        assert!(!record.verify_locally(b"", &pk).unwrap());
+        assert!(matches!(
+            record.verify_locally(b"correct horse battery staple", &other),
+            Err(CryptoError::RecordKeyMismatch)
+        ));
+    }
 }
 
 #[cfg(test)]

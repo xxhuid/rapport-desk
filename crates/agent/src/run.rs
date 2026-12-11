@@ -114,22 +114,23 @@ pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
         Some(id) => tracing::info!("device ID {id}"),
         None => tracing::info!("no device ID yet; registering on first connection"),
     }
+    let invite = Arc::new(crate::invite::InviteFile::new(
+        opt.invite,
+        paths.config_file(),
+    ));
     let client = ClientConfig {
         endpoints: cfg.endpoints()?,
         version: version_info(),
         locale: rapport_i18n::system_locale().to_owned(),
         timing: Timing::default(),
-        invite: Arc::new(crate::invite::InviteFile::new(
-            opt.invite,
-            paths.config_file(),
-        )),
+        invite: invite.clone(),
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let deps = Deps {
         key: key.clone(),
-        store,
+        store: store.clone(),
         version: version_info(),
         host: platform_host(),
         access: Arc::new(AllowAll),
@@ -138,6 +139,13 @@ pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
         options: SessionOptions::default(),
     };
     let state = Arc::new(state);
+    let settings = Arc::new(crate::settings::Settings::new(
+        store,
+        key.public_key(),
+        state.clone(),
+        Some(invite),
+        paths.settings_file(),
+    ));
     let stop = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -166,7 +174,16 @@ pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
             .spawn(move || {
                 rt.block_on(async {
                     let ipc = crate::ipc::start(ipc_dir.as_deref());
-                    serve(client, key, state, deps, Some(link), ipc, stop).await;
+                    serve(
+                        client,
+                        key,
+                        state,
+                        deps,
+                        Some(link),
+                        (ipc, Some(settings)),
+                        stop,
+                    )
+                    .await;
                 });
             })?;
         // Returns when the user quits or the agent stopped. Without a shell
@@ -181,7 +198,7 @@ pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
     #[cfg(not(windows))]
     rt.block_on(async {
         let ipc = crate::ipc::start(ipc_dir.as_deref());
-        serve(client, key, state, deps, None, ipc, stop).await;
+        serve(client, key, state, deps, None, (ipc, Some(settings)), stop).await;
     });
     Ok(())
 }
@@ -344,16 +361,22 @@ impl ViewKeeper {
     }
 }
 
+/// Verified local clients (or why there are none), and the settings
+/// service they may use.
+pub type LocalSide = (
+    Result<mpsc::Receiver<Accepted>, IpcError>,
+    Option<Arc<crate::settings::Settings>>,
+);
+
 /// Runs until `shutdown` completes, the shell asks to quit, or the
-/// signaling client stops for good. `ipc`: verified local clients, or why
-/// there are none.
+/// signaling client stops for good.
 pub async fn serve(
     cfg: ClientConfig,
     key: Arc<IdentityKey>,
     ids: Arc<dyn DeviceIdStore>,
     deps: Deps,
     shell: Option<ShellLink>,
-    ipc: Result<mpsc::Receiver<Accepted>, IpcError>,
+    (ipc, settings): LocalSide,
     shutdown: impl Future<Output = ()>,
 ) {
     let known_id = ids.device_id();
@@ -383,7 +406,7 @@ pub async fn serve(
             None
         }
     };
-    let mut hub = Hub::new(ipc, version);
+    let mut hub = Hub::new(ipc, version, settings);
     keeper.publish();
     tokio::pin!(shutdown);
     loop {

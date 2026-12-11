@@ -19,6 +19,7 @@
 mod error;
 pub mod identity;
 pub mod opaque;
+pub mod password;
 pub mod schedule;
 pub mod sealed;
 mod session_id;

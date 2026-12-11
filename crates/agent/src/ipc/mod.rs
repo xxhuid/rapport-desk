@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::router::LocalId;
 use crate::sessions::manager::Manager;
+use crate::settings::Settings;
 use crate::signal::{OfflineReason, Status};
 
 /// A byte stream to one client: a pipe instance, or memory in tests.
@@ -35,6 +36,8 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Duplex for T {}
 pub struct Accepted {
     pub stream: Box<dyn Duplex>,
     pub tier: IpcTier,
+    /// Its token is elevated (UAC); see `settings`.
+    pub elevated: bool,
     /// For the log: process ID and program path.
     pub peer: String,
 }
@@ -132,7 +135,13 @@ pub fn listen(
             let accepted = Accepted {
                 stream: Box::new(stream),
                 tier: tier_for(peer.session_id, agent_session),
-                peer: format!("process {} ({})", peer.pid, peer.exe.display()),
+                elevated: peer.elevated,
+                peer: format!(
+                    "process {} ({}){}",
+                    peer.pid,
+                    peer.exe.display(),
+                    if peer.elevated { ", elevated" } else { "" }
+                ),
             };
             if tx.send(accepted).await.is_err() {
                 break;
@@ -159,11 +168,17 @@ pub struct Hub {
     version: VersionInfo,
     /// `peer_out` of all clients together.
     peer_out: Bucket,
+    settings: Option<Arc<Settings>>,
 }
 
 impl Hub {
-    /// `accepted`: verified clients, or `None` without IPC.
-    pub fn new(accepted: Option<mpsc::Receiver<Accepted>>, version: VersionInfo) -> Self {
+    /// `accepted`: verified clients, or `None` without IPC. `settings`:
+    /// the unattended settings service (design 2.7), if any.
+    pub fn new(
+        accepted: Option<mpsc::Receiver<Accepted>>,
+        version: VersionInfo,
+        settings: Option<Arc<Settings>>,
+    ) -> Self {
         let (to_hub, from_conns) = mpsc::channel(TO_HUB_QUEUE);
         Self {
             accepted,
@@ -174,6 +189,7 @@ impl Hub {
             next_id: 1,
             version,
             peer_out: Bucket::new(PEER_OUT_BURST, PEER_OUT_PER_S, std::time::Instant::now()),
+            settings,
         }
     }
 
@@ -200,11 +216,15 @@ impl Hub {
                 tracing::info!("local IPC client #{} connected: {}", id.0, a.peer);
                 tokio::spawn(conn::serve(
                     a.stream,
-                    a.tier,
-                    id,
-                    self.to_hub.clone(),
-                    self.status.subscribe(),
-                    self.version.clone(),
+                    conn::ConnContext {
+                        tier: a.tier,
+                        elevated: a.elevated,
+                        id,
+                        hub: self.to_hub.clone(),
+                        status: self.status.subscribe(),
+                        version: self.version.clone(),
+                        settings: self.settings.clone(),
+                    },
                 ));
             }
             HubEvent::Message(ToHub::Open { id, out }) => {

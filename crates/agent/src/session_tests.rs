@@ -131,7 +131,7 @@ impl Agent {
                 commands,
                 view: view_tx,
             }),
-            Err(rapport_ipc::IpcError::Unsupported),
+            (Err(rapport_ipc::IpcError::Unsupported), None),
             async {
                 let _ = stopped.await;
             },

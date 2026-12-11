@@ -28,7 +28,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rapport_crypto::opaque::MAX_PASSWORD_LEN;
+use rapport_crypto::password;
 use rapport_keystore::{FileStore, SecretStore};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -38,10 +38,6 @@ use crate::signal::DeviceIdStore;
 use crate::state::AgentState;
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
-
-/// Shorter passwords are refused here; the stage 4 settings page applies the
-/// real policy (`security.md` §4.2).
-const MIN_PASSWORD_LEN: usize = 12;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -109,11 +105,25 @@ pub fn run(args: &[String]) -> Res<()> {
             if !bool::from(first.as_bytes().ct_eq(second.as_bytes())) {
                 return Err("the passwords differ".into());
             }
-            let chars = first.chars().count();
-            if chars < MIN_PASSWORD_LEN || first.len() > MAX_PASSWORD_LEN {
-                return Err(
-                    format!("use {MIN_PASSWORD_LEN} to {MAX_PASSWORD_LEN} characters").into(),
-                );
+            // The same rules as the settings page (design 2.7 §6).
+            let first = password::normalize(&first);
+            let state = AgentState::load(&paths.state_file(), &agent_pk.to_bytes())?;
+            if let Err(r) = password::check(&first, state.device_id().as_deref(), &[]) {
+                return Err(match r {
+                    password::Rejection::TooShort | password::Rejection::TooLong => format!(
+                        "use {} to {} characters",
+                        password::MIN_CHARS,
+                        password::MAX_CHARS
+                    ),
+                    password::Rejection::ContainsDeviceId => {
+                        "the password must not contain this device's ID".to_owned()
+                    }
+                    password::Rejection::TooWeak { warning, .. } => format!(
+                        "too easy to guess{}; try a few unrelated words",
+                        warning.map(|w| format!(" ({w})")).unwrap_or_default()
+                    ),
+                }
+                .into());
             }
             println!("Deriving the password record (a few seconds)...");
             auth_store::set_password(&*store, first.as_bytes(), &agent_pk)?;

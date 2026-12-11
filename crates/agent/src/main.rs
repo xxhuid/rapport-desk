@@ -38,6 +38,7 @@ mod process;
 mod router;
 mod run;
 mod sessions;
+mod settings;
 // The texts are tested everywhere; only the Windows shell shows them yet.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod shell;
