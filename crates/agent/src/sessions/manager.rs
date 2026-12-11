@@ -25,7 +25,7 @@ use tokio::task::AbortHandle;
 use super::hooks::{AccessPolicy, AuditSink, AuthLimiter, EndReason};
 use super::host::{Host, InputJob};
 use super::incoming::{
-    Admission, Command, FromSession, Incoming, SessionOptions, Shared, ToSession,
+    Admission, CodeState, Command, FromSession, Incoming, SessionOptions, Shared, ToSession,
 };
 use super::limits::{AuthKind, Caller};
 use super::policy::{ActiveSession, Decision, decide};
@@ -398,6 +398,7 @@ impl Manager {
             requeued: Vec::new(),
             ke1_seen: false,
             attempt: None,
+            code: CodeState::None,
         };
         let abort = tokio::spawn(task.run()).abort_handle();
         self.sessions.insert(

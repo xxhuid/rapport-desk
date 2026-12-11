@@ -151,6 +151,19 @@ pub enum FromSession {
 struct CountedCode<'a> {
     inner: &'a mut StoredSecondFactor,
     limiter: &'a dyn AuthLimiter,
+    code: &'a mut CodeState,
+}
+
+/// What became of this session's second-factor code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CodeState {
+    /// No code was checked (none sent yet, or TOTP is off).
+    #[default]
+    None,
+    /// Counted by [`CountedCode`].
+    Counted,
+    /// Refused unchecked: the second-factor lockout is on.
+    Locked,
 }
 
 impl SecondFactor for CountedCode<'_> {
@@ -158,9 +171,13 @@ impl SecondFactor for CountedCode<'_> {
         let id = match self.limiter.begin_second_factor(Instant::now()) {
             Ok(id) => id,
             // Locked: refused like a wrong code, without checking it.
-            Err(LimitRefusal::Locked(_)) => return Err(SecondFactorError::Invalid),
+            Err(LimitRefusal::Locked(_)) => {
+                *self.code = CodeState::Locked;
+                return Err(SecondFactorError::Invalid);
+            }
             Err(LimitRefusal::Fault) => return Err(SecondFactorError::LocalFault),
         };
+        *self.code = CodeState::Counted;
         let result = self.inner.verify(code, now_s);
         if !matches!(result, Err(SecondFactorError::Invalid)) {
             self.limiter.withdraw_second_factor(id);
@@ -193,6 +210,7 @@ pub struct Incoming {
     pub ke1_seen: bool,
     /// The failure counted at KE1, to withdraw it after a local fault.
     pub attempt: Option<AttemptId>,
+    pub code: CodeState,
 }
 
 /// How the session ended: the reason and the code for the controller
@@ -331,6 +349,22 @@ impl Incoming {
         if f.kind == FailureKind::Local {
             self.withdraw_attempt();
         }
+        // Past the password with TOTP required, but no code checked (none
+        // sent): counted too, so someone who has the password still sets
+        // off the warning (re-review of PR #58, A). Not when TOTP was only
+        // turned on during the login (no code was asked for).
+        // (Locked or unsaved: nothing more to count; refused either way.)
+        if f.kind == FailureKind::SecondFactor
+            && self.code == CodeState::None
+            && self.second_factor.is_some()
+        {
+            let _ = self.limiter.begin_second_factor(Instant::now());
+        }
+        // Refused because of the lockout, not a wrong code: say so (B).
+        if self.code == CodeState::Locked {
+            tracing::debug!("session {:?}: {f}", self.id);
+            return End::new(EndReason::NotAuthenticated, ErrorCode::RateLimited);
+        }
         tracing::debug!("session {:?}: {f}", self.id);
         End::new(EndReason::NotAuthenticated, f.code)
     }
@@ -467,6 +501,7 @@ impl Incoming {
             let mut counted = self.second_factor.as_mut().map(|inner| CountedCode {
                 inner,
                 limiter: &*self.limiter,
+                code: &mut self.code,
             });
             let sf = counted.as_mut().map(|c| c as &mut dyn SecondFactor);
             match self.establish.on_sealed(Instant::now(), now_s(), &s, sf) {
