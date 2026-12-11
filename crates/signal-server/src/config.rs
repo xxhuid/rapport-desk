@@ -211,6 +211,11 @@ impl Limits {
                 "must not exceed max_pending_per_target",
             ));
         }
+        // At least the server's own authentication limit (90 s, §4.5), or a
+        // lockout could end before the attempts that caused it do.
+        if self.auth_lock_s < 90 {
+            return Err(ConfigError::BadLimit("auth_lock_s", "at least 90"));
+        }
         if !(self.auth_lock_s..=7 * 86_400).contains(&self.auth_lock_max_s) {
             return Err(ConfigError::BadLimit(
                 "auth_lock_max_s",
@@ -483,6 +488,7 @@ mod tests {
         assert!(limits(|l| l.auth_lock_max_s = 600).is_err());
         assert!(limits(|l| l.auth_lock_max_s = 8 * 86_400).is_err());
         assert!(limits(|l| l.auth_target_lock_s = 0).is_err());
+        assert!(limits(|l| l.auth_lock_s = 60).is_err());
         assert!(limits(|l| l.max_connections_per_ip = 0).is_err());
         assert!(limits(|l| l.session_ttl_s = 45).is_err());
         assert!(limits(|l| l.message_burst = 10).is_err());
