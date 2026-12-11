@@ -1,0 +1,406 @@
+# 部署：信令核心（阶段 2 任务 2.13 第一项）
+
+本目录目前只覆盖 `docs/milestones.md` 2.13 的**第一项**：在优化线路 VPS 上部署"Caddy（自动证书）+ 信令"，然后让欧洲电脑和大陆电脑各挂一个 release 版被控端至少 24 小时，用日志判断**欧洲能否经 TCP 443 稳定连上信令**（ADR 0003 第 5 条、推翻条件第 1 条）。另附一个可选的"入口"反向代理示例（nginx），欧洲连不上时用。
+
+**不在本次范围**（2.13 其余部分，测试通过后再做）：coturn 中继、完整的主机加固自动化（fail2ban、自动安全更新、chrony、SSH 只用密钥）、TURN 的 TLS 443。见第 13 节。
+
+## 目录
+
+| 文件 | 作用 |
+|---|---|
+| `signal/Dockerfile` | 信令镜像：多阶段构建（release 配置：LTO、strip、panic=abort），运行镜像无 shell，以 65532 用户运行 |
+| `signal/docker-compose.yml` | 信令 + Caddy 两个容器；信令只读根文件系统、去掉全部 capability |
+| `signal/Caddyfile` | TLS 443、自动申请和续期证书；只转发 `/v1/ws` 和 `/healthz` |
+| `signal/signal.toml` | 生产配置模板（邀请码注册、只信任本机 Caddy 的 `X-Forwarded-For`） |
+| `signal/.env.example` | 域名、证书通知邮箱、状态目录 |
+| `signal/backup.sh` | 信令数据库每日备份（本机保留 + 复制到另一台机器） |
+| `entry/nginx-entry.conf.example` | 可选的入口反向代理（第 11 节） |
+| `tools/agent-log-stats.ps1` | 在 Windows 上统计被控端日志：能否连上、成功率、断线次数和每次时长 |
+| `tools/Test-AgentLogStats.ps1`、`tools/testdata/` | 统计脚本的自测和样例日志 |
+
+## 0. 需要你先告诉我 / 先准备的
+
+文中用占位符代替，**仓库里不会写入你的域名、IP 或任何机密**（它们只出现在 VPS 上的 `.env`、`/srv/rapport/` 和你电脑上的 `agent.toml` 里）。
+
+| 占位符 | 含义 | 状态 |
+|---|---|---|
+| `<域名>` | 信令用的域名，如 `signal.example.com` | 待你提供 / 自己替换 |
+| `<VPS IP>` | 优化线路 VPS 的公网 IPv4 | 你自己知道即可 |
+| `<SSH 用户>` | 登录 VPS 的用户 | 待你确认（root 还是普通用户 + sudo） |
+| VPS 系统 | 本文按 **Debian 12 / Ubuntu 22.04 / 24.04** 写 | 待你确认；其他系统告诉我再改 |
+| Docker | 是否已安装 | 待你确认；没装按第 2 节装 |
+
+准备工作：
+
+1. **域名 A 记录** `<域名>` → `<VPS IP>`。如果用 Cloudflare 等 DNS，**只做 DNS 解析，不要开代理（橙色云朵关掉）**。暂时不要加 AAAA 记录（IPv6），除非确认 VPS 的 IPv6 可用。
+2. VPS 服务商控制台的**安全组 / 防火墙**放行入站 **TCP 80、TCP 443**（80 只用于申请证书和跳转）和 SSH 端口。
+3. 在你自己电脑上确认解析生效（PowerShell）：
+
+   ```powershell
+   Resolve-DnsName <域名>
+   ```
+
+## 1. 登录 VPS，开防火墙
+
+以下命令都在 VPS 上执行；不是 root 时前面加 `sudo`（下文已加）。
+
+```bash
+ssh <SSH 用户>@<VPS IP>
+sudo apt update && sudo apt install -y git sqlite3 ufw curl
+sudo ufw allow OpenSSH        # 如果 SSH 不在 22 端口，改成 sudo ufw allow <端口>/tcp
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw enable
+sudo ufw status
+```
+
+说明：两个容器都用**主机网络**（`network_mode: host`），所以 ufw 规则照常生效（Docker 的"端口映射"会绕过 ufw，这里没用它）；信令只监听 `127.0.0.1:8080`，外网访问不到，只有本机 Caddy 能连。
+
+## 2. 安装 Docker（已装可跳过）
+
+```bash
+curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
+sudo sh /tmp/get-docker.sh
+sudo docker version
+sudo docker compose version     # 需要 Compose v2
+```
+
+**内存小于 2 GB 的 VPS**：第一次构建信令镜像（Rust release + LTO）可能内存不够，先加 2 GB swap：
+
+```bash
+sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile
+sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+```
+
+## 3. 取代码，建状态目录
+
+代码放 `/opt/rapport/src`；**运行状态放 `/srv/rapport`**（配置、数据库、机密），和代码分开，`git` 操作不会碰到它们。
+
+```bash
+sudo git clone https://github.com/xxhuid/rapport-desk.git /opt/rapport/src
+cd /opt/rapport/src/deploy/signal
+
+sudo install -d -m 0755 /srv/rapport
+sudo install -d -o 65532 -g 65532 -m 0700 /srv/rapport/data       # SQLite 数据库
+sudo install -d -o 65532 -g 65532 -m 0500 /srv/rapport/secrets    # 机密文件
+sudo install -d -m 0700 /srv/rapport/backups                      # 本机备份
+sudo cp signal.toml Caddyfile /srv/rapport/
+
+sudo cp .env.example .env
+sudo nano .env      # 填 RAPPORT_DOMAIN=<域名>、ACME_EMAIL=<你的邮箱>
+```
+
+`65532` 是信令容器里运行用的用户编号（不是 root），数据目录和机密文件都归它所有。
+
+## 4. 生成 TURN 密钥（机密）
+
+即使现在还没有部署 coturn，信令也要求至少一把 TURN 密钥（用来签发中继凭证）。在 VPS 上生成，权限 `0400`，**不进仓库、不发给任何人**：
+
+```bash
+sudo sh -c 'umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n" > /srv/rapport/secrets/turn_secret'
+sudo chown 65532:65532 /srv/rapport/secrets/turn_secret
+sudo chmod 0400 /srv/rapport/secrets/turn_secret
+sudo ls -l /srv/rapport/secrets/      # 应显示 -r-------- 65532 65532
+```
+
+以后部署 coturn 时，coturn 的 `static-auth-secret` 用同一个文件的内容。
+
+## 5. 构建并启动
+
+```bash
+cd /opt/rapport/src/deploy/signal
+sudo docker compose build          # 第一次 10–30 分钟，看 VPS 配置
+sudo docker compose up -d
+sudo docker compose ps             # signal 和 caddy 都应是 running
+sudo docker compose logs -f        # Ctrl+C 退出查看，不影响运行
+```
+
+日志里应看到：
+
+- signal：`rapport-signal-server 0.2.0`、`serving listen=127.0.0.1:8080 registration=Invite`；
+- caddy：`certificate obtained successfully`（第一次申请证书，通常 1 分钟内）。
+
+## 6. 检查
+
+在 VPS 上：
+
+```bash
+curl -fsS https://<域名>/healthz ; echo     # 应输出 ok
+curl -sI https://<域名>/ | head -1          # 应是 404（其他路径一律 404）
+```
+
+在**欧洲电脑**和**大陆电脑**上（PowerShell）：
+
+```powershell
+Test-NetConnection <域名> -Port 443
+```
+
+```powershell
+curl.exe -sS https://<域名>/healthz
+```
+
+`TcpTestSucceeded : True` 且输出 `ok`，说明这一刻 TCP 443 和证书都没问题；**稳不稳定要靠第 9 节的 24 小时测试**。
+
+## 7. 创建邀请码
+
+新设备注册需要邀请码（`registration = "invite"`）。两台电脑各一个（也可以 `--uses 2` 生成一个用两次）：
+
+```bash
+cd /opt/rapport/src/deploy/signal
+sudo docker compose exec -e USER="$USER" signal /usr/local/bin/rapport-signal-server \
+    /etc/rapport/signal.toml invite create --uses 1 --days 7 --note "EU PC, 2.13 test"
+sudo docker compose exec -e USER="$USER" signal /usr/local/bin/rapport-signal-server \
+    /etc/rapport/signal.toml invite create --uses 1 --days 7 --note "CN PC, 2.13 test"
+```
+
+邀请码明文**只显示这一次**，记下来；服务器只存它的哈希。其他命令（同样的前缀）：`invite list`、`invite cancel <哈希前缀>`、`audit`。`-e USER="$USER"` 让审计记录里写上你的 SSH 用户名。
+
+## 8. 每日异地备份
+
+信令数据库（设备表、邀请记录）每天备份一次，本机保留 30 天，并复制到**另一台机器**（如普通线路 VPS）。数据库里没有密码或私钥，但有设备 ID、公钥、IP 等元数据，备份目标也要只允许你访问。
+
+1. 在 VPS 上生成备份专用的 SSH 密钥，并把公钥加到备份目标机器：
+
+   ```bash
+   sudo ssh-keygen -t ed25519 -N '' -f /root/.ssh/rapport_backup -C rapport-backup
+   sudo cat /root/.ssh/rapport_backup.pub
+   ```
+
+   在备份目标机器上：建目录（如 `/srv/rapport-backups`，只允许该用户访问），把上面的公钥加入该用户的 `~/.ssh/authorized_keys`。然后在 VPS 上试一次登录，接受主机指纹：
+
+   ```bash
+   sudo ssh -i /root/.ssh/rapport_backup <备份用户>@<备份机器> true
+   ```
+
+2. 写备份配置 `/srv/rapport/backup.env`：
+
+   ```bash
+   sudo tee /srv/rapport/backup.env >/dev/null <<'EOF'
+   BACKUP_REMOTE=<备份用户>@<备份机器>:/srv/rapport-backups/
+   BACKUP_SSH_KEY=/root/.ssh/rapport_backup
+   BACKUP_KEEP_DAYS=30
+   EOF
+   sudo chmod 600 /srv/rapport/backup.env
+   ```
+
+3. 手动跑一次，应看到 `local copy ...` 和 `copied to ...`：
+
+   ```bash
+   sudo bash /opt/rapport/src/deploy/signal/backup.sh
+   ```
+
+4. 每天 03:17 自动执行（按服务器时区；VPS 一般是 UTC，即北京时间 11:17）：
+
+   ```bash
+   echo '17 3 * * * root /bin/bash /opt/rapport/src/deploy/signal/backup.sh >> /var/log/rapport-backup.log 2>&1' \
+       | sudo tee /etc/cron.d/rapport-signal-backup
+   ```
+
+   退出码：0 成功；3 本机备份成功但没复制出去（看 `/var/log/rapport-backup.log`）；1 失败。
+
+**恢复**（换机器或数据库损坏时）：
+
+```bash
+cd /opt/rapport/src/deploy/signal
+sudo docker compose stop signal
+sudo mv /srv/rapport/data/signal.db /srv/rapport/data/signal.db.broken
+sudo rm -f /srv/rapport/data/signal.db-wal /srv/rapport/data/signal.db-shm
+sudo sh -c 'gunzip -c /srv/rapport/backups/signal-<时间>.db.gz > /srv/rapport/data/signal.db'
+sudo chown 65532:65532 /srv/rapport/data/signal.db && sudo chmod 600 /srv/rapport/data/signal.db
+sudo docker compose start signal
+```
+
+备份之后才注册的设备会被要求重新注册（需要邀请码，或用 `allow-key` 放行）。
+
+## 9. 两台电脑挂被控端，测 24 小时
+
+### 9.1 准备 release 版被控端
+
+在开发电脑上构建（不带 `dev-lan` 等开发功能）：
+
+```powershell
+cargo build --release -p rapport-agent
+```
+
+把 `target\release\rapport-agent.exe` 复制到两台电脑的同一类位置，如 `D:\Rapport\rapport-agent.exe`。release 版的数据目录是**程序所在目录下的 `data\machine\`**（如 `D:\Rapport\data\machine\`），配置文件是其中的 `agent.toml`，日志在其中的 `logs\`。已经装过的电脑直接覆盖程序即可（先在托盘里退出）。
+
+### 9.2 改 `agent.toml`
+
+两台电脑都改成（第一次运行会自动生成模板，没有的话新建）：
+
+```toml
+signal_urls = ["wss://<域名>/v1/ws"]
+autostart = true
+invite_code = "第 7 节生成的邀请码"
+```
+
+- 每台电脑用自己的邀请码。注册成功后 `invite_code` 这一行会被自动删掉。
+- 以前连过开发用的临时信令的电脑，在新服务器上是"未知设备"，会自动用邀请码重新注册，得到新的设备 ID（正常）。
+- 欧洲电脑上的控制端也借用本机被控端的信令连接，改完后控制端同样连新服务器。
+
+然后启动 `rapport-agent.exe`（或注销再登录，让它自启动）。打开当天的日志 `data\machine\logs\agent-YYYY-MM-DD.log`（文件名和行内时间都是 **UTC**），应看到：
+
+```
+... INFO signaling: online at wss://<域名>/v1/ws as <设备 ID>
+```
+
+### 9.3 测试期间
+
+- **至少 24 小时，必须包含北京时间晚高峰 20:00–23:00**（= UTC 12:00–15:00 = 欧洲冬令时 13:00–16:00）。
+- **关掉睡眠**，否则睡眠会被算成断线（测完可以改回）：
+
+  ```powershell
+  powercfg /change standby-timeout-ac 0
+  ```
+
+- 尽量不重启、不断网。有计划内的中断（重启、换网络、拔网线）记下时间，统计时排除。
+- 大陆电脑作为对照：它到优化线路 VPS 质量一直不错，如果它也频繁断，问题多半在服务器一侧。
+
+## 10. 统计日志，做判断
+
+### 10.1 运行统计脚本
+
+把 `deploy\tools\agent-log-stats.ps1` 复制到电脑上（或直接用开发电脑上的仓库），在被控端**仍在运行**时执行（`-Until (Get-Date)` 让最后一段在线时间算到现在）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\agent-log-stats.ps1 -Path "D:\Rapport\data\machine\logs" -Until (Get-Date)
+```
+
+只看某个时间之后（例如换到新服务器之后）的数据，加 `-Since "2026-12-12 10:00"`（本地时间）。大陆电脑的日志也可以打包拿到欧洲电脑上统计（不加 `-Until`，统计到最后一行）。
+
+输出各行的意思：
+
+| 行 | 含义 |
+|---|---|
+| `Window (UTC)` | 统计的时间范围 |
+| `Agent starts` | 被控端启动次数 |
+| `State at end` | 最后状态：`ONLINE`（在线）/ `OFFLINE`（运行中但没连上）/ 没在运行 |
+| `Attempts ... success rate` | 连接尝试次数、成功、失败、成功率 |
+| `Online ... (xx%)` | 被控端运行期间在线时间的比例 |
+| `Disconnects` | 在线后掉线的次数；括号里是发生在北京晚高峰的次数 |
+| `Outages` | 每段"运行中但离线"：次数、合计、最长、中位数；表格逐段列出开始时间（UTC 和北京时间）、是否晚高峰、时长、原因 |
+| `Failed attempts by error` | 失败原因统计（如 `connect timed out`、TLS 错误、连接被重置） |
+
+`Kind` 列：`startup` = 被控端刚启动、还没连上的那一段；`disconnect` = 在线后掉线。
+
+服务器侧也可以对照（VPS 上）：`sudo docker compose logs --since 24h signal | grep <设备 ID>`。
+
+### 10.2 判断标准（建议，你确认后按此执行）
+
+**欧洲侧稳定**，同时满足：
+
+1. 能连上，失败原因里没有持续性的错误（如一直 `connect timed out` 或 TLS 握手失败）；
+2. 在线比例 ≥ 99%（排除你记录的计划内中断）；
+3. 24 小时内掉线不超过 3 次，每次 2 分钟内自动恢复；
+4. 晚高峰时段和其他时段没有明显差别。
+
+→ 结论写进 ADR 0003，**继续 2.13 的其余部署**（coturn、主机加固等）。
+
+**欧洲侧不稳定**：连不上，或掉线频繁 / 长时间离线 / 集中在某些时段 → 按 ADR 0003 第 5 条**加一个欧洲能连上的入口**（第 11 节，如普通线路 VPS），欧洲电脑改为先连入口，**再测 24 小时**，通过后才继续。
+
+介于两者之间时，把统计输出和两台电脑的 `logs\` 打包发给 Claude 一起看。
+
+## 11. 可选：加一个入口（nginx）
+
+入口是另一台机器上的**无状态反向代理**：自己终结 TLS（443、自己的域名证书），再用 `wss` 连到核心，并把客户端真实 IP 放进 `X-Forwarded-For`。它只看得到元数据，认证后的内容是端到端密封的（ADR 0003 第 5 条）。主机加固要求与核心相同。
+
+以普通线路 VPS（Debian / Ubuntu）为例，入口域名记为 `<入口域名>`（A 记录指向这台机器）：
+
+1. 安装并申请证书：
+
+   ```bash
+   sudo apt update && sudo apt install -y nginx certbot
+   sudo ufw allow 80/tcp && sudo ufw allow 443/tcp
+   sudo mkdir -p /var/www/certbot
+   sudo certbot certonly --webroot -w /var/www/certbot -d <入口域名> -m <你的邮箱> --agree-tos -n
+   ```
+
+   （第一次申请前 nginx 需要先能响应 80 端口：可以先只放第 2 步配置里的 `listen 80` 那段，申请成功后再放完整配置。）
+
+2. 复制 `deploy/entry/nginx-entry.conf.example` 到 `/etc/nginx/conf.d/rapport-entry.conf`，把 `ENTRY_DOMAIN` 换成 `<入口域名>`、`CORE_DOMAIN` 换成 `<域名>`。路径前缀默认 `/rapport/`，转发时去掉（`proxy_pass` 结尾的 `/` 不能少）；不想要前缀就按文件里的注释改。
+
+   ```bash
+   sudo nginx -t && sudo systemctl reload nginx
+   ```
+
+3. **在核心上信任这个入口**，否则所有经入口的人会被当成同一个 IP 一起限流。把入口机器的公网 IPv4（有 IPv6 的话也加上）写进两处：
+
+   - `/srv/rapport/signal.toml`：`trusted_proxies = ["127.0.0.1", "<入口 IP>"]`
+   - `/srv/rapport/Caddyfile`：取消 `trusted_proxies static ...` 那行的注释，换成 `<入口 IP>`
+
+   ```bash
+   cd /opt/rapport/src/deploy/signal
+   sudo docker compose restart signal caddy
+   ```
+
+4. 检查（欧洲电脑上）：
+
+   ```powershell
+   curl.exe -sS https://<入口域名>/rapport/healthz
+   ```
+
+   应输出 `ok`。
+
+5. 改欧洲电脑的 `agent.toml`，**入口放前面**，核心作为备用（按顺序尝试，失败自动换下一个）：
+
+   ```toml
+   signal_urls = ["wss://<入口域名>/rapport/v1/ws", "wss://<域名>/v1/ws"]
+   ```
+
+   大陆电脑保持只连核心（或核心在前、入口在后）。重启被控端，按第 9、10 节再测 24 小时；统计输出的 `By address` 会分别列出每个地址的成功和失败次数。
+
+## 12. 更新与回滚
+
+**更新**（拉新代码、重建镜像）：
+
+```bash
+cd /opt/rapport/src
+sudo git pull
+cd deploy/signal
+sudo bash backup.sh                                       # 先备份数据库
+sudo docker tag rapport-signal:latest rapport-signal:previous
+sudo docker compose build signal
+sudo docker compose pull caddy
+sudo docker compose up -d
+sudo docker compose logs --tail 50 signal
+curl -fsS https://<域名>/healthz ; echo
+```
+
+模板（`signal.toml`、`Caddyfile`）有更新时，对比后手动合并到 `/srv/rapport/` 里的副本：
+
+```bash
+diff /opt/rapport/src/deploy/signal/signal.toml /srv/rapport/signal.toml
+```
+
+**回滚**到上一个镜像：
+
+```bash
+cd /opt/rapport/src/deploy/signal
+sudo docker tag rapport-signal:previous rapport-signal:latest
+sudo docker compose up -d --no-build
+```
+
+如果新版本改过数据库结构，旧版本可能打不开新数据库：此时按第 8 节用**更新前那份备份**恢复。也可以回到某个具体提交重新构建：`sudo git checkout <提交或标签>`，再 `sudo docker compose build signal && sudo docker compose up -d`。
+
+已建立的远程会话不经过信令，更新或重启信令只影响这段时间内发起新连接；被控端会自动重连。
+
+## 13. 后续步骤（2.13 其余部分，本次不做）
+
+测试通过后再做：
+
+- coturn（`security.md` 6.2：`use-auth-secret`、`denied-peer-ip`、`user-quota` / `total-quota` / `max-bps`、`no-cli`、关闭旧 TLS），UDP/TCP 3478 和 TLS 443；TURN 的 TLS 443 与 Caddy 的 443 怎么共存（子域名 + 另一个 IP，或按 SNI 分流）到时再定。`signal.toml` 补上 `[[turn.servers]]`。
+- 主机加固（`security.md` 6.3）：SSH 只用密钥、禁止 root 密码登录、`fail2ban`、`unattended-upgrades`、chrony。
+- 信令日志保留 30 天（目前 Docker 按大小轮转，约 200 MB）。
+
+## 14. 常见问题
+
+| 现象 | 原因与处理 |
+|---|---|
+| Caddy 日志里证书申请失败 | 域名没解析到这台 VPS、80/443 没放行（服务商安全组也要放）、DNS 开了代理。修好后 `sudo docker compose restart caddy` |
+| `/healthz` 返回 502 | 信令没在运行：`sudo docker compose logs signal` 看原因 |
+| 信令日志 `cannot read /run/secrets/turn_secret` 或 `opening /var/lib/rapport/signal.db` 失败 | 权限不对：`sudo chown -R 65532:65532 /srv/rapport/data /srv/rapport/secrets/turn_secret`，数据目录 `0700`、密钥 `0400` |
+| 被控端日志 `refused the registration: an invite code is required` | `agent.toml` 没写 `invite_code`，或格式不对（要带引号） |
+| 被控端日志 `the invite code is not valid, expired or used up` | 邀请码输错、过期或已用完：重新生成一个 |
+| 被控端日志一直 `connect timed out` | 这台电脑到 VPS 的 TCP 443 不通：先用第 6 节的 `Test-NetConnection` 确认；欧洲电脑出现这种情况就是第 10.2 节的"不稳定" |
+| 统计脚本提示无法运行脚本 | 用文中的 `powershell -ExecutionPolicy Bypass -File ...` 方式运行 |

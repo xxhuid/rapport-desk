@@ -1,0 +1,4 @@
+2026-12-11T06:00:00.000000Z  INFO rapport-agent 0.2.0
+2026-12-11T06:00:01.000000Z  INFO signaling: online at wss://sig.example.com/v1/ws as 123-456-789-01
+2026-12-11T10:00:00.000000Z  INFO signaling: disconnected from wss://sig.example.com/v1/ws after 14399 s: connection closed
+2026-12-11T10:00:05.000000Z  INFO signaling: online at wss://sig.example.com/v1/ws as 123-456-789-01

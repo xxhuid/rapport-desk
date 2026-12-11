@@ -1,0 +1,75 @@
+# Signaling core: Caddy (TLS 443, automatic ACME certificate) in front of
+# rapport-signal-server on 127.0.0.1:8080. Step-by-step guide: ../README.md.
+#
+# Both services use the host network:
+# - the signal server listens on loopback only, so nothing but Caddy on this
+#   host can reach it, and `trusted_proxies = ["127.0.0.1"]` is exact;
+# - Caddy sees the clients' real IPv4 and IPv6 addresses (a published port
+#   behind Docker's userland proxy can hide them), and the host firewall
+#   (ufw) applies as usual, which published ports would bypass.
+#
+# Host state lives outside the git checkout, in RAPPORT_STATE_DIR
+# (default /srv/rapport): signal.toml, Caddyfile, data/, secrets/.
+# Settings come from .env next to this file (copy .env.example).
+
+name: rapport
+
+services:
+  signal:
+    build:
+      context: ../..
+      dockerfile: deploy/signal/Dockerfile
+    image: rapport-signal:latest
+    network_mode: host
+    restart: unless-stopped
+    # The server shuts down cleanly on SIGINT (Ctrl+C); `docker stop` would
+    # otherwise send SIGTERM to PID 1 and wait 10 s before killing it.
+    stop_signal: SIGINT
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    environment:
+      RUST_LOG: info
+    volumes:
+      - ${RAPPORT_STATE_DIR:-/srv/rapport}/signal.toml:/etc/rapport/signal.toml:ro
+      # SQLite database (WAL files live next to it). Owned by 65532, 0700.
+      - ${RAPPORT_STATE_DIR:-/srv/rapport}/data:/var/lib/rapport
+      # TURN secret files (0400, owned by 65532). Never in git or the image.
+      - ${RAPPORT_STATE_DIR:-/srv/rapport}/secrets:/run/secrets:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "10"
+
+  caddy:
+    image: caddy:2
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=16m
+    environment:
+      RAPPORT_DOMAIN: ${RAPPORT_DOMAIN:?set RAPPORT_DOMAIN in .env}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+    volumes:
+      - ${RAPPORT_STATE_DIR:-/srv/rapport}/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates and the ACME account key.
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - signal
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  caddy_data:
+  caddy_config:

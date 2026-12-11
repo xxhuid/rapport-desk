@@ -1,0 +1,18 @@
+# Build context for deploy/signal/Dockerfile is the repository root.
+# Keep it small and free of local state and secrets.
+.git
+.github
+.claude
+**/target
+**/node_modules
+apps/client/dist
+apps/client/src-tauri/gen
+spikes/**/gen
+logs
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/config.json
+deploy/**/secrets
+deploy/**/data
