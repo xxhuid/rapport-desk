@@ -42,6 +42,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::arbiter::{InputArbiter, Refusal, Verdict};
 use super::hooks::{AuditSink, AuthLimiter, EndReason};
 use super::host::{Host, InputJob};
+use super::limits::{AttemptId, AuthKind, Caller, Counted, Refusal as LimitRefusal};
 use crate::auth_store::StoredSecondFactor;
 use crate::media::quality::NATIVE;
 use crate::media::{DesktopState, MediaEvent, StreamLimits, Subscription};
@@ -164,6 +165,8 @@ pub struct Incoming {
     /// handled first by the live loop.
     pub requeued: Vec<ToSession>,
     pub ke1_seen: bool,
+    /// The failure counted at KE1, to withdraw it after a local fault.
+    pub attempt: Option<AttemptId>,
 }
 
 /// How the session ended: the reason and the code for the controller
@@ -297,6 +300,17 @@ impl Incoming {
     fn fail(&self, f: &Failure) -> End {
         self.audit
             .auth_failed(&self.id, &self.controller_device, f.kind);
+        match f.kind {
+            FailureKind::SecondFactor => self.limiter.second_factor_failed(Instant::now()),
+            // A fault on this side is not the controller's failure.
+            FailureKind::Local => {
+                if let Some(id) = self.attempt {
+                    let pk = self.establish.controller_pk().to_bytes();
+                    self.limiter.withdraw(&pk, id);
+                }
+            }
+            _ => {}
+        }
         tracing::debug!("session {:?}: {f}", self.id);
         End::new(EndReason::NotAuthenticated, f.code)
     }
@@ -357,9 +371,21 @@ impl Incoming {
                 // Counted before KE1 is looked at (design §6.3); refused if
                 // the key or the device got locked since the request was
                 // accepted (review M1).
-                let attempt = match self.limiter.begin_attempt(&pk, now) {
-                    Ok(a) => a,
-                    Err(retry) => {
+                let caller = Caller {
+                    pk: &pk,
+                    device_id: &self.controller_device,
+                    ip: None,
+                    kind: AuthKind::Password,
+                };
+                let attempt = match self.limiter.begin_attempt(&caller, now) {
+                    Ok(Counted { attempt, id }) => {
+                        self.attempt = Some(id);
+                        attempt
+                    }
+                    Err(LimitRefusal::Fault) => {
+                        return Err(End::new(EndReason::Error, ErrorCode::Internal));
+                    }
+                    Err(LimitRefusal::Locked(retry)) => {
                         tracing::info!(
                             "session {:?}: login from {} refused, locked for {retry} s",
                             self.id,

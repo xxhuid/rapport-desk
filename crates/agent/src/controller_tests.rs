@@ -26,7 +26,7 @@ use crate::auth_store::tests::code_at;
 use crate::ipc::tests::LocalAgent;
 use crate::run::version_info;
 use crate::session_tests::{Agent, Connected, Controller, PASSWORD};
-use crate::sessions::hooks::MAX_FAILURES;
+use crate::sessions::limits::MAX_FAILURES;
 use crate::tests::real_server;
 
 /// This computer: its agent B, the link to it, the user's key and book.

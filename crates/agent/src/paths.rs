@@ -46,6 +46,11 @@ impl AgentPaths {
         self.dir().join("settings.toml")
     }
 
+    /// Remote login failures and lockouts (task 2.8), kept across restarts.
+    pub fn auth_limits_file(&self) -> PathBuf {
+        self.dir().join("auth-limits.toml")
+    }
+
     pub fn totp_lock_file(&self) -> PathBuf {
         self.secrets_dir().join("totp.lock")
     }

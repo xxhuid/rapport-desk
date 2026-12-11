@@ -22,9 +22,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::media::{Control, FrameSource, MediaPipeline, SourceOutput, VideoFrame};
 use crate::run::{ShellLink, version_info};
-use crate::sessions::hooks::{AllowAll, LogAudit, MAX_FAILURES, MemoryLimiter};
+use crate::sessions::hooks::{AllowAll, LogAudit};
 use crate::sessions::host::{Host, InputJob};
 use crate::sessions::incoming::SessionOptions;
+use crate::sessions::limits::{AuthLimits, MAX_FAILURES};
 use crate::sessions::manager::Deps;
 use crate::shell::{ShellCommand, View, ViewStatus};
 use crate::signal::{SignalEvent, SignalHandle, spawn};
@@ -106,7 +107,7 @@ impl Agent {
             version: version_info(),
             host: Some(Arc::new(host)),
             access: Arc::new(AllowAll),
-            limiter: Arc::new(MemoryLimiter::default()),
+            limiter: Arc::new(AuthLimits::memory()),
             audit: Arc::new(LogAudit),
             options: SessionOptions {
                 ke1_timeout: Duration::from_millis(500),

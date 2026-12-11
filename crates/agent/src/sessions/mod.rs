@@ -6,5 +6,6 @@ pub mod arbiter;
 pub mod hooks;
 pub mod host;
 pub mod incoming;
+pub mod limits;
 pub mod manager;
 pub mod policy;

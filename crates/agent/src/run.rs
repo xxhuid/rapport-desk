@@ -18,9 +18,10 @@ use tokio::sync::{mpsc, watch};
 use crate::config::AgentConfig;
 use crate::ipc::{Accepted, Hub};
 use crate::paths::AgentPaths;
-use crate::sessions::hooks::{AllowAll, LogAudit, MemoryLimiter};
+use crate::sessions::hooks::{AllowAll, LogAudit};
 use crate::sessions::host::Host;
 use crate::sessions::incoming::SessionOptions;
+use crate::sessions::limits::{AuthLimits, NoticeGate};
 use crate::sessions::manager::{Deps, Manager};
 use crate::shell::{Notice, ShellCommand, View, ViewStatus};
 use crate::signal::{
@@ -134,7 +135,7 @@ pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
         version: version_info(),
         host: platform_host(),
         access: Arc::new(AllowAll),
-        limiter: Arc::new(MemoryLimiter::default()),
+        limiter: Arc::new(AuthLimits::open(&paths.auth_limits_file())),
         audit: Arc::new(LogAudit),
         options: SessionOptions::default(),
     };
@@ -384,6 +385,9 @@ pub async fn serve(
     let (signal, _task) = signal::spawn(cfg, key, ids, ev_tx);
     let mut status = signal.status();
     let version = deps.version.clone();
+    let mut lockouts = deps.limiter.events();
+    let audit = deps.audit.clone();
+    let mut notice_gate = NoticeGate::default();
     let mut manager = Manager::new(deps, signal);
     let mut keeper = ViewKeeper {
         view: View {
@@ -442,6 +446,12 @@ pub async fn serve(
                 None => break,
             },
             Some(msg) = manager.next() => manager.on_session(msg),
+            Some(l) = next_lockout(&mut lockouts) => {
+                audit.lockout(&l);
+                if notice_gate.allow(&l.kind, std::time::Instant::now()) {
+                    keeper.notice(Notice::from(&l));
+                }
+            }
             ev = hub.next() => hub.handle(ev, &mut manager),
         }
         keeper.view.sessions = manager.active();
@@ -456,6 +466,22 @@ pub async fn serve(
     manager.shutdown().await;
     keeper.view.sessions.clear();
     keeper.publish();
+}
+
+/// The limiter's next lockout; never resolves without one.
+async fn next_lockout(
+    rx: &mut Option<mpsc::Receiver<crate::sessions::limits::Lockout>>,
+) -> Option<crate::sessions::limits::Lockout> {
+    match rx {
+        Some(r) => match r.recv().await {
+            Some(l) => Some(l),
+            None => {
+                *rx = None;
+                std::future::pending().await
+            }
+        },
+        None => std::future::pending().await,
+    }
 }
 
 /// The shell's next command; never resolves without a shell.
