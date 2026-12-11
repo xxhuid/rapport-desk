@@ -24,8 +24,9 @@ use super::{Accepted, ToHub, conn};
 use crate::router::LocalId;
 use crate::run::version_info;
 use crate::session_tests::{Agent, PASSWORD};
-use crate::sessions::hooks::{AllowAll, LogAudit, MemoryLimiter};
+use crate::sessions::hooks::{AllowAll, LogAudit};
 use crate::sessions::incoming::SessionOptions;
+use crate::sessions::limits::AuthLimits;
 use crate::sessions::manager::{Deps, MAX_LOCAL_PER_OWNER};
 use crate::tests::{MemIds, WAIT, client_config};
 
@@ -234,7 +235,7 @@ impl LocalAgent {
             version: version_info(),
             host: None,
             access: Arc::new(AllowAll),
-            limiter: Arc::new(MemoryLimiter::default()),
+            limiter: Arc::new(AuthLimits::memory()),
             audit: Arc::new(LogAudit),
             options: SessionOptions::default(),
         };

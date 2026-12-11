@@ -48,12 +48,43 @@ pub enum Notice {
     /// No connection password yet: nobody can control this computer
     /// (unattended design §2.1). Shown once.
     NoPassword,
+    /// A controller got the password wrong too often (protocol §6.7).
+    /// `None`: the server sent an ID that does not parse; it is not shown,
+    /// so a compromised server cannot put its own text in the balloon.
+    ControllerLocked {
+        device_id: Option<String>,
+        minutes: u32,
+    },
+    /// Too many failed logins on this device: trusted devices only.
+    LoginsPaused {
+        minutes: u32,
+    },
+    /// Too many wrong verification codes: the password is probably known.
+    SecondFactorLocked,
 }
 
 impl Notice {
     /// Clicking the balloon opens the client's remote access settings.
     pub fn opens_settings(&self) -> bool {
-        matches!(self, Notice::NoPassword | Notice::Invite(_))
+        matches!(
+            self,
+            Notice::NoPassword | Notice::Invite(_) | Notice::SecondFactorLocked
+        )
+    }
+}
+
+impl From<&crate::sessions::limits::Lockout> for Notice {
+    fn from(l: &crate::sessions::limits::Lockout) -> Self {
+        use crate::sessions::limits::LockoutKind;
+        let minutes = l.retry_after_s.div_ceil(60).max(1);
+        match &l.kind {
+            LockoutKind::Controller { device_id, .. } => Notice::ControllerLocked {
+                device_id: DeviceId::parse(device_id).ok().map(|_| device_id.clone()),
+                minutes,
+            },
+            LockoutKind::Global => Notice::LoginsPaused { minutes },
+            LockoutKind::SecondFactor => Notice::SecondFactorLocked,
+        }
     }
 }
 
@@ -198,6 +229,29 @@ pub fn notice_text(l: &Localizer, n: &Notice) -> (String, String) {
             l.format("agent-notice-no-password-title", None),
             l.format("agent-notice-no-password", None),
         ),
+        Notice::ControllerLocked { device_id, minutes } => {
+            let mut args = Args::new();
+            args.set("minutes", *minutes);
+            let text = match device_id {
+                Some(id) => {
+                    args.set("id", display_id(id));
+                    l.format("agent-notice-controller-locked", Some(&args))
+                }
+                None => l.format("agent-notice-controller-locked-unknown", Some(&args)),
+            };
+            (l.format("agent-notice-controller-locked-title", None), text)
+        }
+        Notice::LoginsPaused { minutes } => (
+            l.format("agent-notice-logins-paused-title", None),
+            l.format(
+                "agent-notice-logins-paused",
+                Some(&one("minutes", *minutes)),
+            ),
+        ),
+        Notice::SecondFactorLocked => (
+            l.format("agent-notice-second-factor-locked-title", None),
+            l.format("agent-notice-second-factor-locked", None),
+        ),
     }
 }
 
@@ -282,6 +336,16 @@ mod tests {
                 Notice::Invite(OfflineReason::InviteInvalid),
                 Notice::PipeTaken,
                 Notice::NoPassword,
+                Notice::ControllerLocked {
+                    device_id: Some("12345678901".into()),
+                    minutes: 15,
+                },
+                Notice::ControllerLocked {
+                    device_id: None,
+                    minutes: 1,
+                },
+                Notice::LoginsPaused { minutes: 10 },
+                Notice::SecondFactorLocked,
             ] {
                 let (title, text) = notice_text(&l, &n);
                 resolved(&title);

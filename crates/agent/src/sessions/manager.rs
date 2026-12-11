@@ -25,8 +25,9 @@ use tokio::task::AbortHandle;
 use super::hooks::{AccessPolicy, AuditSink, AuthLimiter, EndReason};
 use super::host::{Host, InputJob};
 use super::incoming::{
-    Admission, Command, FromSession, Incoming, SessionOptions, Shared, ToSession,
+    Admission, CodeState, Command, FromSession, Incoming, SessionOptions, Shared, ToSession,
 };
+use super::limits::{AuthKind, Caller};
 use super::policy::{ActiveSession, Decision, decide};
 use crate::auth_store::{self, StoredSecondFactor};
 use crate::router::{LocalId, Owner, Route, Router};
@@ -300,7 +301,19 @@ impl Manager {
             self.reject(&env, ErrorCode::NotAllowed, 0);
             return;
         }
-        if let Err(retry) = self.deps.limiter.check(&pk, Instant::now()) {
+        // The server fills in `PeerContext`; it is not trusted, but faking
+        // it only makes the device harder to reach (design §2.1).
+        let ip = env
+            .peer_context
+            .as_ref()
+            .and_then(|c| c.controller_ip.parse().ok());
+        let caller = Caller {
+            pk: &pk,
+            device_id: &device,
+            ip,
+            kind: AuthKind::Password,
+        };
+        if let Err(retry) = self.deps.limiter.admit(&caller, Instant::now()) {
             self.reject(&env, ErrorCode::RateLimited, retry);
             return;
         }
@@ -384,6 +397,8 @@ impl Manager {
             manager: self.from_tx.clone(),
             requeued: Vec::new(),
             ke1_seen: false,
+            attempt: None,
+            code: CodeState::None,
         };
         let abort = tokio::spawn(task.run()).abort_handle();
         self.sessions.insert(

@@ -31,6 +31,7 @@ use rapport_protocol::v1::{
 };
 use rapport_session::establish::{
     AgentEstablish, AgentProgress, Failure, FailureKind, SealedChannel, SecondFactor,
+    SecondFactorError,
 };
 use rapport_session::{AgentAction, AgentSession, Outgoing};
 use rapport_transport::{
@@ -42,6 +43,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::arbiter::{InputArbiter, Refusal, Verdict};
 use super::hooks::{AuditSink, AuthLimiter, EndReason};
 use super::host::{Host, InputJob};
+use super::limits::{AttemptId, AuthKind, Caller, Counted, Refusal as LimitRefusal};
 use crate::auth_store::StoredSecondFactor;
 use crate::media::quality::NATIVE;
 use crate::media::{DesktopState, MediaEvent, StreamLimits, Subscription};
@@ -142,6 +144,48 @@ pub enum FromSession {
     },
 }
 
+/// The stored second factor, with every code counted as wrong before it
+/// is checked and withdrawn when it was right (review of PR #58,
+/// finding 1): sessions parked at the code step cannot together submit
+/// more codes than the limit allows.
+struct CountedCode<'a> {
+    inner: &'a mut StoredSecondFactor,
+    limiter: &'a dyn AuthLimiter,
+    code: &'a mut CodeState,
+}
+
+/// What became of this session's second-factor code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CodeState {
+    /// No code was checked (none sent yet, or TOTP is off).
+    #[default]
+    None,
+    /// Counted by [`CountedCode`].
+    Counted,
+    /// Refused unchecked: the second-factor lockout is on.
+    Locked,
+}
+
+impl SecondFactor for CountedCode<'_> {
+    fn verify(&mut self, code: &str, now_s: u64) -> Result<(), SecondFactorError> {
+        let id = match self.limiter.begin_second_factor(Instant::now()) {
+            Ok(id) => id,
+            // Locked: refused like a wrong code, without checking it.
+            Err(LimitRefusal::Locked(_)) => {
+                *self.code = CodeState::Locked;
+                return Err(SecondFactorError::Invalid);
+            }
+            Err(LimitRefusal::Fault) => return Err(SecondFactorError::LocalFault),
+        };
+        *self.code = CodeState::Counted;
+        let result = self.inner.verify(code, now_s);
+        if !matches!(result, Err(SecondFactorError::Invalid)) {
+            self.limiter.withdraw_second_factor(id);
+        }
+        result
+    }
+}
+
 /// Everything a session task needs.
 pub struct Incoming {
     pub id: SessionId,
@@ -164,6 +208,9 @@ pub struct Incoming {
     /// handled first by the live loop.
     pub requeued: Vec<ToSession>,
     pub ke1_seen: bool,
+    /// The failure counted at KE1, to withdraw it after a local fault.
+    pub attempt: Option<AttemptId>,
+    pub code: CodeState,
 }
 
 /// How the session ended: the reason and the code for the controller
@@ -297,6 +344,27 @@ impl Incoming {
     fn fail(&self, f: &Failure) -> End {
         self.audit
             .auth_failed(&self.id, &self.controller_device, f.kind);
+        // A fault on this side is not the controller's failure. (Wrong
+        // codes are counted before they are checked, `CountedCode`.)
+        if f.kind == FailureKind::Local {
+            self.withdraw_attempt();
+        }
+        // Past the password with TOTP required, but no code checked (none
+        // sent): counted too, so someone who has the password still sets
+        // off the warning (re-review of PR #58, A). Not when TOTP was only
+        // turned on during the login (no code was asked for).
+        // (Locked or unsaved: nothing more to count; refused either way.)
+        if f.kind == FailureKind::SecondFactor
+            && self.code == CodeState::None
+            && self.second_factor.is_some()
+        {
+            let _ = self.limiter.begin_second_factor(Instant::now());
+        }
+        // Refused because of the lockout, not a wrong code: say so (B).
+        if self.code == CodeState::Locked {
+            tracing::debug!("session {:?}: {f}", self.id);
+            return End::new(EndReason::NotAuthenticated, ErrorCode::RateLimited);
+        }
         tracing::debug!("session {:?}: {f}", self.id);
         End::new(EndReason::NotAuthenticated, f.code)
     }
@@ -357,9 +425,21 @@ impl Incoming {
                 // Counted before KE1 is looked at (design §6.3); refused if
                 // the key or the device got locked since the request was
                 // accepted (review M1).
-                let attempt = match self.limiter.begin_attempt(&pk, now) {
-                    Ok(a) => a,
-                    Err(retry) => {
+                let caller = Caller {
+                    pk: &pk,
+                    device_id: &self.controller_device,
+                    ip: None,
+                    kind: AuthKind::Password,
+                };
+                let attempt = match self.limiter.begin_attempt(&caller, now) {
+                    Ok(Counted { attempt, id }) => {
+                        self.attempt = Some(id);
+                        attempt
+                    }
+                    Err(LimitRefusal::Fault) => {
+                        return Err(End::new(EndReason::Error, ErrorCode::Internal));
+                    }
+                    Err(LimitRefusal::Locked(retry)) => {
                         tracing::info!(
                             "session {:?}: login from {} refused, locked for {retry} s",
                             self.id,
@@ -408,13 +488,22 @@ impl Incoming {
         }
     }
 
+    fn withdraw_attempt(&self) {
+        if let Some(id) = self.attempt {
+            let pk = self.establish.controller_pk().to_bytes();
+            self.limiter.withdraw(&pk, id);
+        }
+    }
+
     fn on_sealed_list(&mut self, list: Vec<Sealed>) -> Result<Option<Authenticated>, End> {
         let mut it = list.into_iter();
         while let Some(s) = it.next() {
-            let sf = self
-                .second_factor
-                .as_mut()
-                .map(|s| s as &mut dyn SecondFactor);
+            let mut counted = self.second_factor.as_mut().map(|inner| CountedCode {
+                inner,
+                limiter: &*self.limiter,
+                code: &mut self.code,
+            });
+            let sf = counted.as_mut().map(|c| c as &mut dyn SecondFactor);
             match self.establish.on_sealed(Instant::now(), now_s(), &s, sf) {
                 Ok(AgentProgress::NeedMore) => {}
                 Ok(AgentProgress::Authenticated(a)) => {
@@ -447,6 +536,9 @@ impl Incoming {
             })),
             Err(e) => {
                 tracing::error!("cannot read the TOTP settings: {e}");
+                // A local fault: not the controller's failure (review
+                // finding 5).
+                self.withdraw_attempt();
                 Err(End::new(EndReason::Error, ErrorCode::Internal))
             }
         }

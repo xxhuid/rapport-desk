@@ -35,6 +35,22 @@ agent-notice-pipe-taken-title = Local channel in use
 agent-notice-pipe-taken = Another program holds the channel { app-name } uses on this computer. This computer can still be controlled remotely, but controlling other computers from here will not work until you restart it.
 agent-notice-no-password-title = No connection password yet
 agent-notice-no-password = Nobody can control this computer remotely yet. Click here to set a password.
+agent-notice-controller-locked-title = A device was paused
+agent-notice-controller-locked = Device { $id } entered a wrong password too often and cannot connect to this computer for { $minutes ->
+    [one] 1 minute
+   *[other] { $minutes } minutes
+}.
+agent-notice-controller-locked-unknown = A device entered a wrong password too often and cannot connect to this computer for { $minutes ->
+    [one] 1 minute
+   *[other] { $minutes } minutes
+}.
+agent-notice-logins-paused-title = Too many connection attempts
+agent-notice-logins-paused = Many connection attempts failed in a short time. Only trusted devices can connect for { $minutes ->
+    [one] 1 minute
+   *[other] { $minutes } minutes
+}.
+agent-notice-second-factor-locked-title = Connection password may be known
+agent-notice-second-factor-locked = Verification codes were entered wrong several times, so someone may know the connection password. Only trusted devices can connect for 24 hours. Click here to change the password.
 
 agent-already-running = { app-name } is already running on this computer.
 agent-start-failed = { app-name } could not start: { $error }
