@@ -6,7 +6,8 @@
 //! go nowhere but the local agent. The agent decides; failures come back as
 //! reason codes (`settings-error-<reason>` in `client.ftl`) with their
 //! arguments, never as text. What must be shown to the user (the QR code and
-//! its secret, recovery codes) is handed to the UI once and not kept here.
+//! its secret, recovery codes) is handed to the UI once and not kept here;
+//! this side's copies of secrets, in and out, are `Zeroizing`.
 
 use std::collections::HashMap;
 
@@ -227,9 +228,9 @@ pub struct TotpSetupView {
     /// Pass to `totp_confirm` / `totp_cancel` (not secret).
     pub setup: String,
     /// The `otpauth://` URI drawn as an SVG QR code.
-    pub qr_svg: String,
+    pub qr_svg: Zeroizing<String>,
     /// The secret in groups of four, for typing it in by hand.
-    pub secret: String,
+    pub secret: Zeroizing<String>,
     pub expires_at_s: u64,
 }
 
@@ -243,8 +244,8 @@ pub async fn totp_begin(
     let qr_svg = qr_svg(&setup.uri).map_err(|e| SettingsFailure::with("internal", e))?;
     Ok(TotpSetupView {
         setup: to_hex(&setup.pending_id),
-        qr_svg: qr_svg.to_string(),
-        secret: grouped_secret(&setup.uri).to_string(),
+        qr_svg,
+        secret: grouped_secret(&setup.uri),
         expires_at_s: setup.expires_at_s,
     })
 }
@@ -257,8 +258,8 @@ fn setup_id(s: &str) -> Result<[u8; 16], SettingsFailure> {
 pub async fn totp_confirm(
     app: tauri::AppHandle,
     setup: String,
-    code: String,
-) -> Result<Vec<String>, SettingsFailure> {
+    code: Zeroizing<String>,
+) -> Result<Vec<Zeroizing<String>>, SettingsFailure> {
     let code = Zeroizing::new(
         code.chars()
             .filter(|c| !c.is_whitespace())
@@ -269,7 +270,7 @@ pub async fn totp_confirm(
     }
     let codes = link(&app)?.totp_confirm(&setup_id(&setup)?, &code).await?;
     tracing::info!("unattended settings: verification code turned on");
-    Ok(codes.0.iter().map(|c| c.to_string()).collect())
+    Ok(codes.0)
 }
 
 #[tauri::command]
@@ -290,15 +291,18 @@ pub async fn totp_disable(app: tauri::AppHandle, current: String) -> Result<(), 
 pub async fn regenerate_recovery_codes(
     app: tauri::AppHandle,
     current: String,
-) -> Result<Vec<String>, SettingsFailure> {
+) -> Result<Vec<Zeroizing<String>>, SettingsFailure> {
     let current = Password::new(current);
     let codes = link(&app)?.regenerate_recovery_codes(&current).await?;
     tracing::info!("unattended settings: recovery codes regenerated");
-    Ok(codes.0.iter().map(|c| c.to_string()).collect())
+    Ok(codes.0)
 }
 
 #[tauri::command]
-pub async fn set_invite_code(app: tauri::AppHandle, code: String) -> Result<(), SettingsFailure> {
+pub async fn set_invite_code(
+    app: tauri::AppHandle,
+    code: Zeroizing<String>,
+) -> Result<(), SettingsFailure> {
     let code = Zeroizing::new(code.trim().to_owned());
     if rapport_protocol::invite::InviteCode::parse(&code).is_none() {
         return Err(SettingsFailure::new("invite-invalid"));
@@ -313,11 +317,10 @@ pub async fn set_invite_code(app: tauri::AppHandle, code: String) -> Result<(), 
 pub async fn save_recovery_codes(
     app: tauri::AppHandle,
     heading: String,
-    codes: Vec<String>,
+    codes: Vec<Zeroizing<String>>,
     file_name: String,
 ) -> Result<bool, SettingsFailure> {
     use tauri_plugin_dialog::DialogExt;
-    let codes: Vec<Zeroizing<String>> = codes.into_iter().map(Zeroizing::new).collect();
     let picked = app
         .dialog()
         .file()
@@ -590,6 +593,21 @@ mod tests {
         let svg = qr_svg("otpauth://totp/Rapport:123?secret=JBSWY3DPEHPK3PXP").unwrap();
         assert!(svg.starts_with("<?xml") || svg.starts_with("<svg"));
         assert!(svg.contains("</svg>"));
+    }
+
+    #[test]
+    fn wiped_secrets_reach_the_ui_as_plain_strings() {
+        let view = TotpSetupView {
+            setup: "00".into(),
+            qr_svg: Zeroizing::new("<svg/>".into()),
+            secret: Zeroizing::new("JBSW Y3DP".into()),
+            expires_at_s: 1,
+        };
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["qrSvg"], "<svg/>");
+        assert_eq!(json["secret"], "JBSW Y3DP");
+        let codes: Vec<Zeroizing<String>> = serde_json::from_str(r#"["a-b","c-d"]"#).unwrap();
+        assert_eq!(serde_json::to_string(&codes).unwrap(), r#"["a-b","c-d"]"#);
     }
 
     #[test]

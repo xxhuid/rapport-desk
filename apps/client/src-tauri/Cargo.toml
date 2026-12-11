@@ -30,7 +30,8 @@ rapport-ipc = { path = "../../../crates/ipc" }
 rapport-keystore = { path = "../../../crates/keystore" }
 rapport-protocol = { path = "../../../crates/protocol" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
-zeroize = "1.9.2"
+# `serde`: secrets taken from and handed to the UI are wiped here too.
+zeroize = { version = "1.9.2", features = ["serde"] }
 # TOTP QR code for the unattended settings page, as SVG only (no image
 # crates).
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
