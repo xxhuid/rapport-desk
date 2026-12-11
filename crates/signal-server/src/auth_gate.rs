@@ -172,7 +172,10 @@ impl AuthGate {
                 last: now,
             });
         p.failures = p.failures.saturating_add(1);
-        p.last = now;
+        // Never earlier than a lockout's end already recorded: a failure
+        // arriving during the lockout (a second, concurrent session) must
+        // not pull the quiet day forward (re-review of PR #59, M1).
+        p.last = p.last.max(now);
         if p.failures >= self.rules.fail_per_pair && p.locked_until.is_none() {
             let d = rules.lock_for(p.level);
             p.locked_until = Some(now + d);
@@ -399,6 +402,31 @@ mod tests {
         let quiet = t + Duration::from_secs(86_400) + LEVEL_RESET;
         g.prune(quiet);
         assert!(g.pairs.is_empty());
+    }
+
+    #[test]
+    fn a_failure_during_the_lockout_does_not_shorten_the_quiet_day() {
+        let mut g = gate();
+        let mut t = Instant::now();
+        for _ in 0..5 {
+            g.failed(C, A, t);
+        }
+        let mut expected = 900u64;
+        while expected < 86_400 {
+            t += Duration::from_secs(expected);
+            assert_eq!(g.check_pair(C, A, t), Ok(()));
+            g.failed(C, A, t);
+            expected = (expected * 2).min(86_400);
+        }
+        // A concurrent session ends 30 s into the day-long lockout.
+        g.failed(C, A, t + Duration::from_secs(30));
+        let end = t + Duration::from_secs(86_400);
+        g.prune(end + Duration::from_secs(60));
+        assert!(g.pairs.contains_key(&(C.to_owned(), A.to_owned())), "kept");
+        let t2 = end + Duration::from_secs(60);
+        assert_eq!(g.check_pair(C, A, t2), Ok(()));
+        g.failed(C, A, t2);
+        assert_eq!(g.check_pair(C, A, t2), Err(86_400));
     }
 
     #[test]
