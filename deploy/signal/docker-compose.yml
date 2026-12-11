@@ -11,15 +11,17 @@
 # Host state lives outside the git checkout, in RAPPORT_STATE_DIR
 # (default /srv/rapport): signal.toml, Caddyfile, data/, secrets/.
 # Settings come from .env next to this file (copy .env.example).
+#
+# The signal image is built by CI (.github/workflows/signal-image.yml) and
+# pulled from GHCR; RAPPORT_SIGNAL_TAG picks the tag (main, sha-<commit>, or
+# a version). To build on this host instead, add docker-compose.build.yml
+# (see that file).
 
 name: rapport
 
 services:
   signal:
-    build:
-      context: ../..
-      dockerfile: deploy/signal/Dockerfile
-    image: rapport-signal:latest
+    image: ghcr.io/xxhuid/rapport-signal:${RAPPORT_SIGNAL_TAG:-main}
     network_mode: host
     restart: unless-stopped
     # The server shuts down cleanly on SIGINT (Ctrl+C); `docker stop` would

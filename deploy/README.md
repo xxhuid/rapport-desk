@@ -9,11 +9,13 @@
 | 文件 | 作用 |
 |---|---|
 | `signal/Dockerfile` | 信令镜像：多阶段构建（release 配置：LTO、strip、panic=abort），运行镜像无 shell，以 65532 用户运行 |
-| `signal/docker-compose.yml` | 信令 + Caddy 两个容器；信令只读根文件系统、去掉全部 capability |
+| `../.github/workflows/signal-image.yml` | GitHub Actions 自动构建信令镜像并推送到 `ghcr.io/xxhuid/rapport-signal`（`main` 有改动、打 `v*` 标签、手动触发时） |
+| `signal/docker-compose.yml` | 信令 + Caddy 两个容器；信令镜像默认从 GHCR 拉取；只读根文件系统、去掉全部 capability |
+| `signal/docker-compose.build.yml` | 可选：改为在 VPS 上本地构建信令镜像（第 5.3 节） |
 | `signal/Caddyfile` | TLS 443、自动申请和续期证书；只转发 `/v1/ws` 和 `/healthz` |
 | `signal/signal.toml` | 生产配置模板（邀请码注册、只信任本机 Caddy 的 `X-Forwarded-For`） |
-| `signal/.env.example` | 域名、证书通知邮箱、状态目录 |
-| `signal/backup.sh` | 信令数据库每日备份（本机保留 + 复制到另一台机器） |
+| `signal/.env.example` | 域名、证书通知邮箱、状态目录、信令镜像标签 |
+| `signal/backup.sh` | 可选，以后再配：信令数据库每日备份（本机保留 + 复制到另一台机器） |
 | `entry/nginx-entry.conf.example` | 可选的入口反向代理（第 11 节） |
 | `tools/agent-log-stats.ps1` | 在 Windows 上统计被控端日志：能否连上、成功率、断线次数和每次时长 |
 | `tools/Test-AgentLogStats.ps1`、`tools/testdata/` | 统计脚本的自测和样例日志 |
@@ -24,11 +26,11 @@
 
 | 占位符 | 含义 | 状态 |
 |---|---|---|
-| `<域名>` | 信令用的域名，如 `signal.example.com` | 待你提供 / 自己替换 |
+| `<域名>` | 信令用的域名；建议用已有域名下的子域名，如 `signal.example.com` | 你自己替换（仓库里不写真实域名） |
 | `<VPS IP>` | 优化线路 VPS 的公网 IPv4 | 你自己知道即可 |
-| `<SSH 用户>` | 登录 VPS 的用户 | 待你确认（root 还是普通用户 + sudo） |
-| VPS 系统 | 本文按 **Debian 12 / Ubuntu 22.04 / 24.04** 写 | 待你确认；其他系统告诉我再改 |
-| Docker | 是否已安装 | 待你确认；没装按第 2 节装 |
+| `<SSH 用户>` | 登录 VPS 的用户（root，或 `ubuntu` 等有 sudo 权限的用户） | 都可以，见第 1 节 |
+| VPS 系统 | 本文按 **Ubuntu 22.04 / 24.04**（Debian 12 同样适用）写 | 已确认：Ubuntu |
+| Docker | 是否已安装 | 没装按第 2 节装 |
 
 准备工作：
 
@@ -42,11 +44,11 @@
 
 ## 1. 登录 VPS，开防火墙
 
-以下命令都在 VPS 上执行；不是 root 时前面加 `sudo`（下文已加）。
+以下命令都在 VPS 上执行。命令都已带 `sudo`：用 root 登录或用 `ubuntu` 等有 sudo 权限的用户登录都能照抄（root 执行 `sudo` 也没问题）。
 
 ```bash
 ssh <SSH 用户>@<VPS IP>
-sudo apt update && sudo apt install -y git sqlite3 ufw curl
+sudo apt update && sudo apt install -y git ufw curl
 sudo ufw allow OpenSSH        # 如果 SSH 不在 22 端口，改成 sudo ufw allow <端口>/tcp
 sudo ufw allow 80/tcp
 sudo ufw allow 443/tcp
@@ -65,7 +67,15 @@ sudo docker version
 sudo docker compose version     # 需要 Compose v2
 ```
 
-**内存小于 2 GB 的 VPS**：第一次构建信令镜像（Rust release + LTO）可能内存不够，先加 2 GB swap：
+**按 VPS 配置**：信令镜像默认由 GitHub Actions 构建好，VPS 只需拉取（第 5 节），运行时信令 + Caddy 只占几十 MB 内存。
+
+| 配置 | 建议 |
+|---|---|
+| 1 核 1 GB | 只用拉取镜像；**不要在本机构建**（Rust release + LTO 会内存不足或要一个多小时）。建议仍加 1–2 GB swap 作为余量 |
+| 2 核 2 GB | 拉取镜像；实在需要本机构建时先加 2 GB swap |
+| 2 核 4 GB | 拉取镜像；本机构建也可以（10–30 分钟） |
+
+加 2 GB swap（内存小于 2 GB，或要在 2 GB 的机器上本机构建时）：
 
 ```bash
 sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile
@@ -75,7 +85,7 @@ echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 
 ## 3. 取代码，建状态目录
 
-代码放 `/opt/rapport/src`；**运行状态放 `/srv/rapport`**（配置、数据库、机密），和代码分开，`git` 操作不会碰到它们。
+代码放 `/opt/rapport/src`（用里面的 compose 文件和配置模板；拉取镜像时不在 VPS 上编译）；**运行状态放 `/srv/rapport`**（配置、数据库、机密），和代码分开，`git` 操作不会碰到它们。
 
 ```bash
 sudo git clone https://github.com/xxhuid/rapport-desk.git /opt/rapport/src
@@ -84,11 +94,10 @@ cd /opt/rapport/src/deploy/signal
 sudo install -d -m 0755 /srv/rapport
 sudo install -d -o 65532 -g 65532 -m 0700 /srv/rapport/data       # SQLite 数据库
 sudo install -d -o 65532 -g 65532 -m 0500 /srv/rapport/secrets    # 机密文件
-sudo install -d -m 0700 /srv/rapport/backups                      # 本机备份
 sudo cp signal.toml Caddyfile /srv/rapport/
 
 sudo cp .env.example .env
-sudo nano .env      # 填 RAPPORT_DOMAIN=<域名>、ACME_EMAIL=<你的邮箱>
+sudo nano .env      # 填 RAPPORT_DOMAIN=<域名>、ACME_EMAIL=<你的邮箱>；RAPPORT_SIGNAL_TAG 保持 main
 ```
 
 `65532` 是信令容器里运行用的用户编号（不是 root），数据目录和机密文件都归它所有。
@@ -106,15 +115,45 @@ sudo ls -l /srv/rapport/secrets/      # 应显示 -r-------- 65532 65532
 
 以后部署 coturn 时，coturn 的 `static-auth-secret` 用同一个文件的内容。
 
-## 5. 构建并启动
+## 5. 拉取镜像并启动
+
+### 5.1 第一次：把 GHCR 上的镜像设为公开（只做一次）
+
+信令镜像由 GitHub Actions（`.github/workflows/signal-image.yml`）在 `main` 有相关改动时自动构建，推送到 `ghcr.io/xxhuid/rapport-signal`。GitHub 新建的镜像包**默认是私有的**，VPS 匿名拉不下来。第一次构建成功后（仓库 Actions 页里 "Signal image" 变绿），二选一：
+
+- **推荐：设为公开**。GitHub 个人主页 → Packages → `rapport-signal` → Package settings → Danger Zone → Change visibility → Public。仓库本身是公开的，镜像里没有任何机密（密钥、域名、配置都在 VPS 的 `/srv/rapport`），公开没有额外风险。
+- 保持私有：在 GitHub 建一个只有 `read:packages` 权限的 token（classic PAT），在 VPS 上登录一次：`echo <token> | sudo docker login ghcr.io -u xxhuid --password-stdin`。token 存在 VPS 的 `/root/.docker/config.json` 里，注意不要泄露。
+
+如果还没有构建过（Actions 里没有 "Signal image" 的成功记录），在仓库 Actions 页选 "Signal image" → Run workflow 手动跑一次。
+
+### 5.2 启动
 
 ```bash
 cd /opt/rapport/src/deploy/signal
-sudo docker compose build          # 第一次 10–30 分钟，看 VPS 配置
+sudo docker compose pull           # 拉信令和 Caddy 镜像
 sudo docker compose up -d
 sudo docker compose ps             # signal 和 caddy 都应是 running
 sudo docker compose logs -f        # Ctrl+C 退出查看，不影响运行
 ```
+
+### 5.3 备选：在 VPS 上本机构建
+
+GHCR 拉不下来、或想用未合并的代码时才用。需要约 2 GB 内存（不够先按第 2 节加 swap），第一次 10–30 分钟；1 核 1 GB 的机器不建议。在 `.env` 里加一行：
+
+```
+COMPOSE_FILE=docker-compose.yml:docker-compose.build.yml
+```
+
+然后：
+
+```bash
+cd /opt/rapport/src/deploy/signal
+sudo docker compose build signal
+sudo docker compose pull --ignore-buildable     # 只拉 Caddy
+sudo docker compose up -d
+```
+
+改回拉取镜像：删掉 `.env` 里这一行，再按 5.2 执行。
 
 日志里应看到：
 
@@ -156,7 +195,9 @@ sudo docker compose exec -e USER="$USER" signal /usr/local/bin/rapport-signal-se
 
 邀请码明文**只显示这一次**，记下来；服务器只存它的哈希。其他命令（同样的前缀）：`invite list`、`invite cancel <哈希前缀>`、`audit`。`-e USER="$USER"` 让审计记录里写上你的 SSH 用户名。
 
-## 8. 每日异地备份
+## 8. 每日异地备份（可选，以后再配）
+
+**2.13 测试阶段可以先跳过本节**，信令跑稳定后再配。不配备份时，至少在更新前按第 12 节手动复制一份数据目录。开始配之前先装 `sqlite3` 并建本机备份目录：`sudo apt install -y sqlite3 && sudo install -d -m 0700 /srv/rapport/backups`。
 
 信令数据库（设备表、邀请记录）每天备份一次，本机保留 30 天，并复制到**另一台机器**（如普通线路 VPS）。数据库里没有密码或私钥，但有设备 ID、公钥、IP 等元数据，备份目标也要只允许你访问。
 
@@ -352,16 +393,26 @@ powershell -ExecutionPolicy Bypass -File .\agent-log-stats.ps1 -Path "D:\Rapport
 
 ## 12. 更新与回滚
 
-**更新**（拉新代码、重建镜像）：
+信令镜像标签（`.env` 里的 `RAPPORT_SIGNAL_TAG`）：
+
+| 标签 | 含义 |
+|---|---|
+| `main` | `main` 分支最新一次构建（默认） |
+| `sha-<7 位提交号>` | 某一次构建，固定不变；回滚用 |
+| `0.2.0` 这类版本号 | 打 `v0.2.0` 标签时构建 |
+
+可用的标签在 GitHub 个人主页 → Packages → `rapport-signal` 里能看到；当前运行的是哪一个：`sudo docker compose images signal`。
+
+**更新**：
 
 ```bash
 cd /opt/rapport/src
-sudo git pull
+sudo git pull                                             # 取新的 compose 文件和配置模板
 cd deploy/signal
-sudo bash backup.sh                                       # 先备份数据库
-sudo docker tag rapport-signal:latest rapport-signal:previous
-sudo docker compose build signal
-sudo docker compose pull caddy
+# 先备份数据库：配了第 8 节就运行 sudo bash backup.sh；没配就复制一份：
+sudo docker compose stop signal
+sudo cp -a /srv/rapport/data "/srv/rapport/data.bak-$(date +%Y%m%d-%H%M)"
+sudo docker compose pull
 sudo docker compose up -d
 sudo docker compose logs --tail 50 signal
 curl -fsS https://<域名>/healthz ; echo
@@ -373,15 +424,17 @@ curl -fsS https://<域名>/healthz ; echo
 diff /opt/rapport/src/deploy/signal/signal.toml /srv/rapport/signal.toml
 ```
 
-**回滚**到上一个镜像：
+**回滚**：把 `.env` 里的 `RAPPORT_SIGNAL_TAG` 改成之前那次的 `sha-…`（更新前用 `sudo docker compose images signal` 记下当时的镜像，或在 Packages 页面里找），然后：
 
 ```bash
 cd /opt/rapport/src/deploy/signal
-sudo docker tag rapport-signal:previous rapport-signal:latest
-sudo docker compose up -d --no-build
+sudo docker compose pull signal
+sudo docker compose up -d
 ```
 
-如果新版本改过数据库结构，旧版本可能打不开新数据库：此时按第 8 节用**更新前那份备份**恢复。也可以回到某个具体提交重新构建：`sudo git checkout <提交或标签>`，再 `sudo docker compose build signal && sudo docker compose up -d`。
+问题修好后改回 `main` 再 `pull` + `up -d`。如果新版本改过数据库结构，旧版本可能打不开新数据库：此时停掉 signal，用**更新前复制的那份数据目录**（或第 8 节的备份）替换 `/srv/rapport/data`，再启动。
+
+本机构建（第 5.3 节）时：更新用 `sudo docker compose build signal && sudo docker compose pull --ignore-buildable && sudo docker compose up -d`；回滚用 `sudo git checkout <提交或标签>` 后重新构建。
 
 已建立的远程会话不经过信令，更新或重启信令只影响这段时间内发起新连接；被控端会自动重连。
 

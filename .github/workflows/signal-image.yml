@@ -1,0 +1,73 @@
+# Builds the signaling server image (deploy/signal/Dockerfile) and pushes it
+# to GHCR, so small VPS hosts pull it instead of compiling Rust with LTO.
+# Not a required check: it runs only after changes land on main, on tags and
+# on demand. Guide: deploy/README.md.
+
+name: Signal image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "crates/**"
+      - "proto/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".dockerignore"
+      - "deploy/signal/Dockerfile"
+      - ".github/workflows/signal-image.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: signal-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/rapport-signal
+
+jobs:
+  image:
+    name: build + push (linux/amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          labels: |
+            org.opencontainers.image.title=rapport-signal
+            org.opencontainers.image.description=Rapport signaling server
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/signal/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=signal-image
+          cache-to: type=gha,scope=signal-image,mode=max
+          provenance: false
