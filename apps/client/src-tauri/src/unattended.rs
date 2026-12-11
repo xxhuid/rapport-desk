@@ -411,7 +411,8 @@ pub mod elevate {
 
     #[derive(Debug)]
     pub enum Error {
-        /// The user said no to UAC.
+        /// The user said no to UAC (Windows only so far).
+        #[cfg_attr(not(windows), allow(dead_code))]
         Cancelled,
         Other(String),
     }
