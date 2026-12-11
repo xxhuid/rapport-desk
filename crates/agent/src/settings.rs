@@ -57,6 +57,9 @@ struct SettingsFile {
     failures: u32,
     #[serde(default)]
     locked_until_s: u64,
+    /// The tray said once that no password is set (design §2.1).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_password_notice_shown: bool,
 }
 
 /// A TOTP secret shown to the user, not yet confirmed.
@@ -161,6 +164,26 @@ impl Settings {
     /// Changes to watch (`AuthSettings` events for clients watching status).
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
+    }
+
+    /// Whether the tray should say, this once, that no password is set
+    /// (design §2.1). Remembered in `settings.toml`; runs on a blocking
+    /// thread.
+    pub async fn no_password_notice_due(self: &Arc<Self>) -> bool {
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut inner = me.lock();
+            if inner.file.no_password_notice_shown || me.password_set().unwrap_or(true) {
+                return false;
+            }
+            inner.file.no_password_notice_shown = true;
+            if let Err(e) = me.save(&inner.file) {
+                tracing::warn!("settings: notice not remembered: {}", e.debug);
+            }
+            true
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Handles one request on a blocking thread. `elevated`: the client's

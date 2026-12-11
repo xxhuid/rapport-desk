@@ -30,7 +30,16 @@ rapport-ipc = { path = "../../../crates/ipc" }
 rapport-keystore = { path = "../../../crates/keystore" }
 rapport-protocol = { path = "../../../crates/protocol" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
-zeroize = "1.9.2"
+# `serde`: secrets taken from and handed to the UI are wiped here too.
+zeroize = { version = "1.9.2", features = ["serde"] }
+# TOTP QR code for the unattended settings page, as SVG only (no image
+# crates).
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+# A second start (tray menu "Remote access settings…") opens the page in the
+# running client instead of a new window.
+tauri-plugin-single-instance = "2.5.5"
+# "Save recovery codes" picks the file; used from Rust only.
+tauri-plugin-dialog = "2.9.0"
 
 [target."cfg(windows)".dependencies]
 # The session itself (video, input, WebRTC) runs on Windows only so far.
@@ -39,7 +48,7 @@ rapport-input = { path = "../../../crates/input" }
 rapport-session = { path = "../../../crates/session" }
 rapport-transport = { path = "../../../crates/transport" }
 windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_UI_Shell"] }
-windows-sys = { version = "0.101", features = ["Win32_Media", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Media", "Win32_Security", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 serde_json = "1.0"

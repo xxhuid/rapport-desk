@@ -339,3 +339,80 @@ button.secondary {
   background: #5a4a1a;
   color: #f7e7b4;
 }
+
+/* Remote access settings (docs/stage2-unattended-design.md 2.3). */
+.setting-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-block: 8px;
+  border-block-start: 1px solid var(--border);
+}
+
+.setting-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-inline-size: 0;
+}
+
+.warning-text {
+  color: var(--danger);
+}
+
+.hint-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 12px;
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.hint-box p {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.dialog {
+  max-block-size: calc(100vh - 48px);
+  overflow-y: auto;
+}
+
+.dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.qr {
+  inline-size: 200px;
+  block-size: 200px;
+  align-self: center;
+  image-rendering: pixelated;
+}
+
+.secret {
+  margin: 0;
+  font-size: 15px;
+  letter-spacing: 0.05em;
+  overflow-wrap: anywhere;
+}
+
+.recovery-codes {
+  display: grid;
+  grid-template-columns: repeat(2, max-content);
+  gap: 6px 32px;
+  margin: 0;
+  padding-inline-start: 28px;
+  font-size: 15px;
+}
+
+.suggestions {
+  margin: 0;
+  padding-inline-start: 20px;
+  line-height: 1.5;
+}

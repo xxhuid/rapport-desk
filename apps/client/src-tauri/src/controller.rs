@@ -286,7 +286,7 @@ impl Controller {
     }
 
     /// The link, or why there is none.
-    fn link(&self) -> Result<AgentLink, Failure> {
+    pub fn link(&self) -> Result<AgentLink, Failure> {
         let s = lock(&self.link);
         if let Some(l) = s.link.as_ref().filter(|l| !l.is_closed()) {
             return Ok(l.clone());
@@ -337,9 +337,14 @@ pub fn start(app: AppHandle) {
                         failures = 0;
                         tracing::info!("connected to the local agent");
                         ctl.set_link(&app, Some(link.clone()), UiStatus::from_agent(&s));
+                        // Read once; later changes arrive as events.
+                        if let Err(e) = link.auth_settings().await {
+                            tracing::warn!("unattended settings unavailable: {e}");
+                        }
                         follow(&app, &link).await;
                         tracing::info!("local agent connection lost");
                         ctl.set_link(&app, None, UiStatus::only(UiState::NotRunning));
+                        let _ = app.emit(crate::unattended::AUTH_EVENT, None::<()>);
                     }
                     Err(e) => {
                         tracing::warn!("local agent status unavailable: {e}");
@@ -368,12 +373,26 @@ pub fn start(app: AppHandle) {
     });
 }
 
-/// Passes status changes to the UI until the link closes.
+/// Passes status and settings changes to the UI until the link closes.
 async fn follow(app: &AppHandle, link: &AgentLink) {
     let mut status = link.status();
+    let mut auth = link.auth_settings_events();
+    auth.mark_changed();
     loop {
         tokio::select! {
             () = link.closed() => return,
+            changed = auth.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let s = auth
+                    .borrow_and_update()
+                    .as_ref()
+                    .map(crate::unattended::UiAuthSettings::from);
+                if let Some(s) = s {
+                    let _ = app.emit(crate::unattended::AUTH_EVENT, s);
+                }
+            }
             changed = status.changed() => {
                 if changed.is_err() {
                     return;

@@ -52,6 +52,15 @@ fn lock(p: &Pending) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<B
     p.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Wipes the secrets of a reply nobody will read.
+fn wipe_body(body: Body) {
+    let mut msg = IpcMessage {
+        request_id: 0,
+        body: Some(body),
+    };
+    crate::message::wipe_secrets(&mut msg);
+}
+
 impl IpcClient {
     pub async fn handshake<S>(
         mut stream: S,
@@ -94,11 +103,18 @@ impl IpcClient {
         let pending: Pending = Arc::default();
 
         tokio::spawn(async move {
-            while let Some(msg) = out_rx.recv().await {
-                if let Err(e) = write_frame(&mut wr, &msg).await {
+            while let Some(mut msg) = out_rx.recv().await {
+                let written = write_frame(&mut wr, &msg).await;
+                // Settings requests carry passwords (task 2.7).
+                crate::message::wipe_secrets(&mut msg);
+                if let Err(e) = written {
                     tracing::debug!("IPC write failed: {e}");
                     break;
                 }
+            }
+            // Requests still queued when the pipe broke.
+            while let Ok(mut msg) = out_rx.try_recv() {
+                crate::message::wipe_secrets(&mut msg);
             }
         });
         let reader_pending = pending.clone();
@@ -120,8 +136,13 @@ impl IpcClient {
                     // A dropped receiver just means nobody listens.
                     let _ = events_tx.send(body).await;
                 } else if let Some(tx) = lock(&reader_pending).remove(&msg.request_id) {
-                    let _ = tx.send(body);
+                    // The caller gave up (timed out) just now.
+                    if let Err(body) = tx.send(body) {
+                        wipe_body(body);
+                    }
                 } else {
+                    // A late reply may carry secrets (TOTP URI, recovery codes).
+                    wipe_body(body);
                     tracing::debug!("IPC reply to an unknown request dropped");
                 }
             }
@@ -147,6 +168,19 @@ impl IpcClient {
     /// Sends `body` and waits for its reply. An `Error` reply becomes
     /// [`IpcError::Refused`].
     pub async fn request(&self, body: Body) -> Result<Body, IpcError> {
+        match self.call(body, REPLY_TIMEOUT).await? {
+            Body::Error(e) => Err(IpcError::Refused(match e.code() {
+                ErrorCode::Unspecified => ErrorCode::Internal,
+                c => c,
+            })),
+            other => Ok(other),
+        }
+    }
+
+    /// Sends `body` and waits up to `timeout` for its reply, which is
+    /// returned as it came, an `Error` included (its `args` explain a
+    /// refused setting, task 2.7).
+    pub async fn call(&self, body: Body, timeout: Duration) -> Result<Body, IpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         lock(&self.pending).insert(id, tx);
@@ -157,24 +191,18 @@ impl IpcClient {
                 body: Some(body),
             })
             .await;
-        if sent.is_err() {
+        if let Err(mpsc::error::SendError(mut msg)) = sent {
+            crate::message::wipe_secrets(&mut msg);
             lock(&self.pending).remove(&id);
             return Err(IpcError::Closed);
         }
-        let reply = match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
-            Ok(Ok(b)) => b,
-            Ok(Err(_)) => return Err(IpcError::Closed),
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(b)) => Ok(b),
+            Ok(Err(_)) => Err(IpcError::Closed),
             Err(_) => {
                 lock(&self.pending).remove(&id);
-                return Err(IpcError::Timeout);
+                Err(IpcError::Timeout)
             }
-        };
-        match reply {
-            Body::Error(e) => Err(IpcError::Refused(match e.code() {
-                ErrorCode::Unspecified => ErrorCode::Internal,
-                c => c,
-            })),
-            other => Ok(other),
         }
     }
 }

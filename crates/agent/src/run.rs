@@ -406,6 +406,7 @@ pub async fn serve(
             None
         }
     };
+    let mut notice_settings = settings.clone();
     let mut hub = Hub::new(ipc, version, settings);
     keeper.publish();
     tokio::pin!(shutdown);
@@ -424,6 +425,13 @@ pub async fn serve(
                 }
                 let s = status.borrow_and_update().clone();
                 keeper.on_status(&s);
+                // Once online, say once if nobody can connect yet.
+                if matches!(s, Status::Online { .. })
+                    && let Some(settings) = notice_settings.take()
+                    && settings.no_password_notice_due().await
+                {
+                    keeper.notice(Notice::NoPassword);
+                }
             }
             ev = ev_rx.recv() => match ev {
                 Some(ev) => {
