@@ -103,7 +103,7 @@ impl AuditSink for LogAudit {
     fn lockout(&self, l: &Lockout) {
         match &l.kind {
             LockoutKind::Controller { device_id, pk } => tracing::warn!(
-                "audit: logins from {device_id} (key {}) locked for {} s",
+                "audit: logins from {device_id:?} (key {}) locked for {} s",
                 key_fingerprint(pk),
                 l.retry_after_s
             ),

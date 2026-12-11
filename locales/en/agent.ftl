@@ -40,6 +40,10 @@ agent-notice-controller-locked = Device { $id } entered a wrong password too oft
     [one] 1 minute
    *[other] { $minutes } minutes
 }.
+agent-notice-controller-locked-unknown = A device entered a wrong password too often and cannot connect to this computer for { $minutes ->
+    [one] 1 minute
+   *[other] { $minutes } minutes
+}.
 agent-notice-logins-paused-title = Too many connection attempts
 agent-notice-logins-paused = Many connection attempts failed in a short time. Only trusted devices can connect for { $minutes ->
     [one] 1 minute

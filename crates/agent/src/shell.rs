@@ -49,8 +49,10 @@ pub enum Notice {
     /// (unattended design §2.1). Shown once.
     NoPassword,
     /// A controller got the password wrong too often (protocol §6.7).
+    /// `None`: the server sent an ID that does not parse; it is not shown,
+    /// so a compromised server cannot put its own text in the balloon.
     ControllerLocked {
-        device_id: String,
+        device_id: Option<String>,
         minutes: u32,
     },
     /// Too many failed logins on this device: trusted devices only.
@@ -77,7 +79,7 @@ impl From<&crate::sessions::limits::Lockout> for Notice {
         let minutes = l.retry_after_s.div_ceil(60).max(1);
         match &l.kind {
             LockoutKind::Controller { device_id, .. } => Notice::ControllerLocked {
-                device_id: device_id.clone(),
+                device_id: DeviceId::parse(device_id).ok().map(|_| device_id.clone()),
                 minutes,
             },
             LockoutKind::Global => Notice::LoginsPaused { minutes },
@@ -229,12 +231,15 @@ pub fn notice_text(l: &Localizer, n: &Notice) -> (String, String) {
         ),
         Notice::ControllerLocked { device_id, minutes } => {
             let mut args = Args::new();
-            args.set("id", display_id(device_id));
             args.set("minutes", *minutes);
-            (
-                l.format("agent-notice-controller-locked-title", None),
-                l.format("agent-notice-controller-locked", Some(&args)),
-            )
+            let text = match device_id {
+                Some(id) => {
+                    args.set("id", display_id(id));
+                    l.format("agent-notice-controller-locked", Some(&args))
+                }
+                None => l.format("agent-notice-controller-locked-unknown", Some(&args)),
+            };
+            (l.format("agent-notice-controller-locked-title", None), text)
         }
         Notice::LoginsPaused { minutes } => (
             l.format("agent-notice-logins-paused-title", None),
@@ -332,8 +337,12 @@ mod tests {
                 Notice::PipeTaken,
                 Notice::NoPassword,
                 Notice::ControllerLocked {
-                    device_id: "12345678901".into(),
+                    device_id: Some("12345678901".into()),
                     minutes: 15,
+                },
+                Notice::ControllerLocked {
+                    device_id: None,
+                    minutes: 1,
                 },
                 Notice::LoginsPaused { minutes: 10 },
                 Notice::SecondFactorLocked,

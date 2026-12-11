@@ -94,6 +94,10 @@ pub enum Refusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttemptId(u64);
 
+/// A second-factor code counted as wrong before it is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeId(u64);
+
 /// A failure counted in advance; [`Attempt::succeed`] withdraws it.
 pub struct Counted {
     pub attempt: Box<dyn Attempt>,
@@ -128,8 +132,14 @@ pub trait AuthLimiter: Send + Sync {
     /// The attempt failed through a fault on this side, not the peer's
     /// doing: it does not count against the controller.
     fn withdraw(&self, pk: &Pk, id: AttemptId);
-    /// A wrong, missing or reused second-factor code.
-    fn second_factor_failed(&self, now: Instant);
+    /// A second-factor code is about to be checked: counts it as wrong
+    /// first, saved before this returns, so sessions parked at the code
+    /// step cannot submit more than the limit at once (review of PR #58,
+    /// finding 1). Refused while the second-factor lockout lasts.
+    fn begin_second_factor(&self, now: Instant) -> Result<CodeId, Refusal>;
+    /// The code was right (or could not be checked through a fault on
+    /// this side): it does not count.
+    fn withdraw_second_factor(&self, id: CodeId);
     /// Lockout events, once; `None` if already taken or not offered.
     fn events(&self) -> Option<mpsc::Receiver<Lockout>> {
         None
@@ -207,12 +217,15 @@ struct Entry {
 #[derive(Debug, Default)]
 struct State {
     keys: HashMap<Pk, Entry>,
-    /// Attempts in progress or failed within [`GLOBAL_WINDOW`].
-    recent: Vec<(u64, u64)>,
+    /// Attempts in progress or failed within [`GLOBAL_WINDOW`]: id, time,
+    /// and whether it counted against its key (passwords only).
+    recent: Vec<(u64, u64, bool)>,
     global_until: Option<u64>,
-    /// Wrong codes within [`SECOND_FACTOR_WINDOW`].
-    second_factor: Vec<u64>,
+    /// Codes counted as wrong within [`SECOND_FACTOR_WINDOW`]: id, time.
+    second_factor: Vec<(u64, u64)>,
     second_factor_until: Option<u64>,
+    /// The code whose count caused the lockout (not saved).
+    second_factor_locked_by: Option<u64>,
     /// Connection requests per source (memory only).
     ips: HashMap<Option<IpAddr>, Vec<u64>>,
     next_id: u64,
@@ -255,9 +268,9 @@ impl State {
 
     fn prune(&mut self, now: u64) {
         self.recent
-            .retain(|(_, t)| now.saturating_sub(*t) < ms(GLOBAL_WINDOW));
+            .retain(|(_, t, _)| now.saturating_sub(*t) < ms(GLOBAL_WINDOW));
         self.second_factor
-            .retain(|t| now.saturating_sub(*t) < ms(SECOND_FACTOR_WINDOW));
+            .retain(|(_, t)| now.saturating_sub(*t) < ms(SECOND_FACTOR_WINDOW));
         if self.keys.len() >= MAX_KEYS {
             self.keys.retain(|_, e| {
                 e.locked_until.is_some_and(|u| now < u)
@@ -288,9 +301,11 @@ impl State {
                 !v.is_empty()
             });
             if self.ips.len() >= MAX_IPS {
-                // Thousands of sources within a minute: the global limit
-                // does the work; refuse new sources meanwhile.
-                return Err(retry(now + window, now));
+                // Thousands of sources within a minute: stop tracking new
+                // ones rather than refuse them (which would shut out
+                // trusted devices too, review of PR #58 finding 3); the
+                // key and device-wide limits still apply.
+                return Ok(());
             }
         }
         let times = self.ips.entry(ip).or_default();
@@ -363,9 +378,9 @@ impl Saved {
         Self {
             version: FILE_VERSION,
             keys,
-            global_failures_ms: st.recent.iter().map(|(_, t)| *t).collect(),
+            global_failures_ms: st.recent.iter().map(|(_, t, _)| *t).collect(),
             global_until_ms: st.global_until,
-            second_factor_failures_ms: st.second_factor.clone(),
+            second_factor_failures_ms: st.second_factor.iter().map(|(_, t)| *t).collect(),
             second_factor_until_ms: st.second_factor_until,
         }
     }
@@ -395,14 +410,16 @@ impl Saved {
         for t in self.global_failures_ms {
             let id = st.next_id;
             st.next_id += 1;
-            st.recent.push((id, past(t)));
+            // After a restart nothing withdraws these, so which key they
+            // counted against no longer matters.
+            st.recent.push((id, past(t), false));
         }
         st.global_until = until(self.global_until_ms, GLOBAL_LOCKOUT);
-        st.second_factor = self
-            .second_factor_failures_ms
-            .into_iter()
-            .map(past)
-            .collect();
+        for t in self.second_factor_failures_ms {
+            let id = st.next_id;
+            st.next_id += 1;
+            st.second_factor.push((id, past(t)));
+        }
         st.second_factor_until = until(self.second_factor_until_ms, SECOND_FACTOR_LOCKOUT);
         st.prune(now);
         Some(st)
@@ -541,7 +558,7 @@ impl AuthLimits {
 
     fn succeed(&self, pk: &Pk, id: u64) {
         let mut st = self.lock();
-        st.recent.retain(|(i, _)| *i != id);
+        st.recent.retain(|(i, _, _)| *i != id);
         // A success clears the record, and the lockout only if this very
         // attempt caused it (counted in advance); not one that other
         // attempts caused meanwhile (review L6).
@@ -574,7 +591,7 @@ impl AuthLimiter for AuthLimits {
         st.prune(now);
         let id = st.next_id;
         st.next_id += 1;
-        st.recent.push((id, now));
+        st.recent.push((id, now, caller.kind == AuthKind::Password));
         let mut events = Vec::new();
         if st.recent.len() >= GLOBAL_MAX_FAILURES && st.global_until.is_none_or(|u| u <= now) {
             let until = now + ms(GLOBAL_LOCKOUT);
@@ -624,13 +641,14 @@ impl AuthLimiter for AuthLimits {
 
     fn withdraw(&self, pk: &Pk, AttemptId(id): AttemptId) {
         let mut st = self.lock();
-        let before = st.recent.len();
-        st.recent.retain(|(i, _)| *i != id);
-        if st.recent.len() == before {
+        let Some(pos) = st.recent.iter().position(|(i, _, _)| *i == id) else {
             // Already withdrawn, succeeded or aged out.
             return;
-        }
-        if let Some(e) = st.keys.get_mut(pk) {
+        };
+        let (_, _, counted_for_key) = st.recent.remove(pos);
+        // A trusted-device attempt never counted against the key, so it
+        // must not take a failure off it either (review finding 4).
+        if counted_for_key && let Some(e) = st.keys.get_mut(pk) {
             e.failures = e.failures.saturating_sub(1);
             if e.locked_by == Some(id) {
                 e.locked_until = None;
@@ -643,28 +661,59 @@ impl AuthLimiter for AuthLimits {
         }
     }
 
-    fn second_factor_failed(&self, now: Instant) {
+    fn begin_second_factor(&self, now: Instant) -> Result<CodeId, Refusal> {
         let now = self.now_ms(now);
         let mut st = self.lock();
+        match st.second_factor_until {
+            Some(u) if now < u => return Err(Refusal::Locked(retry(u, now))),
+            Some(_) => {
+                st.second_factor_until = None;
+                st.second_factor_locked_by = None;
+            }
+            None => {}
+        }
         st.prune(now);
-        st.second_factor.push(now);
+        let id = st.next_id;
+        st.next_id += 1;
+        st.second_factor.push((id, now));
         let mut event = None;
-        if st.second_factor.len() >= SECOND_FACTOR_MAX
-            && st.second_factor_until.is_none_or(|u| u <= now)
-        {
+        if st.second_factor.len() >= SECOND_FACTOR_MAX {
             let until = now + ms(SECOND_FACTOR_LOCKOUT);
             st.second_factor_until = Some(until);
+            st.second_factor_locked_by = Some(id);
             event = Some(Lockout {
                 kind: LockoutKind::SecondFactor,
                 retry_after_s: retry(until, now),
             });
         }
         if let Err(e) = self.save(&st) {
-            tracing::warn!("cannot save login limits: {e}");
+            tracing::error!("cannot save login limits; code not checked: {e}");
+            return Err(Refusal::Fault);
         }
         drop(st);
         if let Some(ev) = event {
             self.emit(ev);
+        }
+        Ok(CodeId(id))
+    }
+
+    fn withdraw_second_factor(&self, CodeId(id): CodeId) {
+        let mut st = self.lock();
+        let before = st.second_factor.len();
+        st.second_factor.retain(|(i, _)| *i != id);
+        if st.second_factor.len() == before {
+            return;
+        }
+        // The code that would have locked was right: lift the lockout it
+        // caused (the owner's fifth try after four typos). Not one that
+        // other codes caused meanwhile.
+        if st.second_factor_locked_by == Some(id) {
+            st.second_factor_until = None;
+            st.second_factor_locked_by = None;
+        }
+        if let Err(e) = self.save(&st) {
+            // The count stays on disk: stricter, not looser.
+            tracing::warn!("cannot save login limits: {e}");
         }
     }
 

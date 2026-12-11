@@ -36,6 +36,11 @@ fn fail(l: &AuthLimits, pk: &Pk, now: Instant) {
     drop(begin(l, &pw(pk), now));
 }
 
+/// A code counted, checked and found wrong.
+fn wrong_code(l: &AuthLimits, now: Instant) {
+    l.begin_second_factor(now).expect("code allowed");
+}
+
 fn check(l: &AuthLimits, c: &Caller<'_>, now: Instant) -> Result<(), u32> {
     let mut st = l.lock();
     st.locked(c, l.now_ms(now))
@@ -222,7 +227,7 @@ fn trusted_devices_pass_device_wide_locks() {
         fail(&l, &key(i), t0);
     }
     for _ in 0..SECOND_FACTOR_MAX {
-        l.second_factor_failed(t0);
+        wrong_code(&l, t0);
     }
     let pk = [0x11; 32];
     assert!(check(&l, &pw(&pk), t0).is_err());
@@ -271,11 +276,14 @@ fn five_wrong_codes_in_a_day_lock_for_a_day() {
     let pk = [0x33; 32];
     for i in 0..SECOND_FACTOR_MAX - 1 {
         // Spread over almost a day: still within the window.
-        l.second_factor_failed(t0 + Duration::from_secs(3600) * u32::try_from(i).unwrap());
+        wrong_code(
+            &l,
+            t0 + Duration::from_secs(3600) * u32::try_from(i).unwrap(),
+        );
     }
     let t1 = t0 + Duration::from_secs(23 * 3600);
     assert_eq!(check(&l, &pw(&pk), t1), Ok(()));
-    l.second_factor_failed(t1);
+    wrong_code(&l, t1);
     let left = check(&l, &pw(&pk), t1).unwrap_err();
     assert_eq!(u64::from(left), SECOND_FACTOR_LOCKOUT.as_secs());
     let ev = rx.try_recv().unwrap();
@@ -288,10 +296,10 @@ fn old_wrong_codes_age_out() {
     let l = AuthLimits::memory();
     let t0 = Instant::now();
     for _ in 0..SECOND_FACTOR_MAX - 1 {
-        l.second_factor_failed(t0);
+        wrong_code(&l, t0);
     }
     let t1 = t0 + SECOND_FACTOR_WINDOW;
-    l.second_factor_failed(t1);
+    wrong_code(&l, t1);
     assert_eq!(check(&l, &pw(&[0x34; 32]), t1), Ok(()));
 }
 
@@ -373,7 +381,7 @@ fn locks_survive_a_restart() {
             fail(&l, &pk, t0);
         }
         for _ in 0..SECOND_FACTOR_MAX - 1 {
-            l.second_factor_failed(t0);
+            wrong_code(&l, t0);
         }
     }
     // Restarted five minutes later.
@@ -386,7 +394,7 @@ fn locks_survive_a_restart() {
     fail(&l, &pk, t2);
     assert_eq!(u64::from(locked_for(&l, &pk, t2)), 2 * LOCKOUT.as_secs());
     // And one more wrong code reaches the second-factor limit.
-    l.second_factor_failed(t1);
+    wrong_code(&l, t1);
     assert!(check(&l, &pw(&[0x56; 32]), t1).is_err());
 }
 
@@ -524,4 +532,109 @@ fn balloons_are_throttled_per_kind() {
     assert!(!g.allow(&c, t0 + Duration::from_secs(60)));
     assert!(g.allow(&LockoutKind::Global, t0));
     assert!(g.allow(&c, t0 + NOTICE_INTERVAL));
+}
+
+// -- review of PR #58 ----------------------------------------------------------
+
+#[test]
+fn codes_are_counted_before_they_are_checked() {
+    // Finding 1: sessions parked at the code step submit together; the
+    // sixth is refused before its code is looked at.
+    let l = AuthLimits::memory();
+    let t0 = Instant::now();
+    let parked: Vec<_> = (0..SECOND_FACTOR_MAX)
+        .map(|_| l.begin_second_factor(t0).expect("allowed"))
+        .collect();
+    assert!(matches!(l.begin_second_factor(t0), Err(Refusal::Locked(_))));
+    assert!(check(&l, &pw(&[0x12; 32]), t0).is_err());
+    drop(parked);
+}
+
+#[test]
+fn a_right_code_is_withdrawn() {
+    let l = AuthLimits::memory();
+    let t0 = Instant::now();
+    for _ in 0..SECOND_FACTOR_MAX - 1 {
+        wrong_code(&l, t0);
+    }
+    // The owner's fifth try is right: it does not lock, and does not count.
+    let fifth = l.begin_second_factor(t0).unwrap();
+    l.withdraw_second_factor(fifth);
+    assert_eq!(check(&l, &pw(&[0x13; 32]), t0), Ok(()));
+    wrong_code(&l, t0);
+    assert!(check(&l, &pw(&[0x13; 32]), t0).is_err());
+    // A right code does not lift a lockout another code caused.
+    let l2 = AuthLimits::memory();
+    let early = l2.begin_second_factor(t0).unwrap();
+    for _ in 0..SECOND_FACTOR_MAX - 1 {
+        wrong_code(&l2, t0);
+    }
+    l2.withdraw_second_factor(early);
+    assert!(check(&l2, &pw(&[0x13; 32]), t0).is_err());
+}
+
+#[test]
+fn a_code_that_cannot_be_saved_is_not_checked() {
+    let path = temp_file("code-unwritable");
+    let t0 = Instant::now();
+    let l = AuthLimits::open_with(&path, clock(t0, 1_800_000_000_000));
+    std::fs::create_dir_all(&path).unwrap();
+    assert_eq!(l.begin_second_factor(t0), Err(Refusal::Fault));
+}
+
+#[test]
+fn counted_codes_survive_a_restart() {
+    let path = temp_file("codes-restart");
+    let t0 = Instant::now();
+    let wall = 1_800_000_000_000;
+    {
+        let l = AuthLimits::open_with(&path, clock(t0, wall));
+        // Counted, then the agent is killed before the check.
+        for _ in 0..SECOND_FACTOR_MAX {
+            let _ = l.begin_second_factor(t0).unwrap();
+        }
+    }
+    let l = AuthLimits::open_with(&path, clock(t0, wall));
+    assert!(check(&l, &pw(&[0x14; 32]), t0).is_err());
+}
+
+#[test]
+fn a_full_address_table_stops_tracking_instead_of_refusing() {
+    // Finding 3: thousands of sources must not shut everyone out.
+    let l = AuthLimits::memory();
+    let t0 = Instant::now();
+    let pk = [0x15; 32];
+    for i in 0..MAX_IPS {
+        let ip = std::net::Ipv4Addr::from(0x0A00_0000 + u32::try_from(i).unwrap());
+        let c = Caller {
+            ip: Some(IpAddr::V4(ip)),
+            kind: AuthKind::Device,
+            ..pw(&pk)
+        };
+        assert_eq!(l.admit(&c, t0), Ok(()));
+    }
+    let newcomer = Caller {
+        ip: Some("192.0.2.1".parse().unwrap()),
+        kind: AuthKind::Device,
+        ..pw(&pk)
+    };
+    assert_eq!(l.admit(&newcomer, t0), Ok(()));
+}
+
+#[test]
+fn withdrawing_a_device_attempt_leaves_the_key_alone() {
+    // Finding 4: a DEVICE attempt never counted against the key.
+    let l = AuthLimits::memory();
+    let t0 = Instant::now();
+    let pk = [0x16; 32];
+    for _ in 0..MAX_FAILURES - 1 {
+        fail(&l, &pk, t0);
+    }
+    for _ in 0..3 {
+        let Counted { attempt, id } = begin(&l, &dev(&pk), t0);
+        drop(attempt);
+        l.withdraw(&pk, id);
+    }
+    fail(&l, &pk, t0);
+    assert!(check(&l, &pw(&pk), t0).is_err());
 }

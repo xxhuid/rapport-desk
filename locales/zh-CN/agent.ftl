@@ -37,6 +37,7 @@ agent-notice-no-password-title = 还没有设置连接密码
 agent-notice-no-password = 别人还无法远程控制这台电脑。点击这里设置密码。
 agent-notice-controller-locked-title = 已暂停一台设备的连接
 agent-notice-controller-locked = 设备 { $id } 多次输错密码，{ $minutes } 分钟内不能再连接这台电脑。
+agent-notice-controller-locked-unknown = 一台设备多次输错密码，{ $minutes } 分钟内不能再连接这台电脑。
 agent-notice-logins-paused-title = 连接尝试过多
 agent-notice-logins-paused = 短时间内有大量失败的连接尝试。{ $minutes } 分钟内只接受受信任设备。
 agent-notice-second-factor-locked-title = 连接密码可能已泄露
