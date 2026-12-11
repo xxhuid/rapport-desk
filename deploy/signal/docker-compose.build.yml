@@ -1,0 +1,14 @@
+# Optional: build the signal image on this host instead of pulling it from
+# GHCR. Needs about 2 GB of RAM (or swap) and 10-30 minutes.
+#
+# Enable it by adding this line to .env:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.build.yml
+# then: docker compose build signal && docker compose up -d
+# `docker compose pull --ignore-buildable` still pulls Caddy.
+
+services:
+  signal:
+    build:
+      context: ../..
+      dockerfile: deploy/signal/Dockerfile
+    image: rapport-signal:local
