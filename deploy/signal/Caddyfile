@@ -1,0 +1,41 @@
+# Caddy in front of rapport-signal-server. Copy to $RAPPORT_STATE_DIR/Caddyfile
+# (default /srv/rapport/Caddyfile); RAPPORT_DOMAIN and ACME_EMAIL come from
+# .env through docker-compose.yml.
+#
+# Serves only:
+#   wss://<domain>/v1/ws  -> 127.0.0.1:8080/v1/ws  (WebSocket upgrade)
+#   https://<domain>/healthz -> "ok"
+# Everything else gets 404.
+
+{
+	email {$ACME_EMAIL}
+
+	servers {
+		# HTTP/1.1 and HTTP/2 over TCP only. WebSocket upgrades use HTTP/1.1;
+		# no HTTP/3 keeps UDP 443 free for coturn later (milestones 2.13).
+		protocols h1 h2
+
+		# Entry proxies (ADR 0003 item 5, deploy/README.md section 11): list
+		# their public addresses here AND in signal.toml trusted_proxies, so
+		# their X-Forwarded-For is kept instead of replaced. Leave commented
+		# out while there is no entry.
+		# trusted_proxies static 203.0.113.10 2001:db8::10
+	}
+}
+
+{$RAPPORT_DOMAIN} {
+	handle /v1/ws {
+		# Caddy forwards Upgrade/Connection itself and sets X-Forwarded-For
+		# to the client address (an X-Forwarded-For sent by an untrusted
+		# client is replaced, not passed on).
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	handle /healthz {
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	handle {
+		respond 404
+	}
+}

@@ -413,6 +413,30 @@ mod tests {
         assert!(!format!("{cfg:?}").contains("\"k\""));
     }
 
+    /// The shipped files must stay loadable as the configuration evolves.
+    #[test]
+    fn shipped_config_files_are_valid() {
+        for (name, text) in [
+            (
+                "signal.example.toml",
+                include_str!("../signal.example.toml"),
+            ),
+            (
+                "deploy/signal/signal.toml",
+                include_str!("../../../deploy/signal/signal.toml"),
+            ),
+        ] {
+            let file: FileConfig = toml::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            Config::from_file(file, TurnSecret::new(b"k".to_vec()))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        let deploy: FileConfig =
+            toml::from_str(include_str!("../../../deploy/signal/signal.toml")).expect("valid");
+        assert_eq!(deploy.registration, RegistrationMode::Invite);
+        assert_eq!(deploy.listen, default_listen());
+        assert_eq!(deploy.turn.secret_files.len(), 1);
+    }
+
     fn limits(tweak: impl FnOnce(&mut Limits)) -> Result<(), ConfigError> {
         let mut l = Limits::default();
         tweak(&mut l);

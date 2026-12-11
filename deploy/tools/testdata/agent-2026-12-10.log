@@ -1,0 +1,11 @@
+2026-12-10T08:00:00.104311Z  INFO rapport-agent 0.2.0
+2026-12-10T08:00:00.205532Z  INFO data directory: D:\Rapport\data\machine
+2026-12-10T08:00:11.317004Z  INFO signaling: wss://sig.example.com/v1/ws: connect timed out
+2026-12-10T08:00:13.008121Z  INFO signaling: online at wss://sig.example.com/v1/ws as 123-456-789-01
+2026-12-10T12:30:00.000000Z  INFO signaling: disconnected from wss://sig.example.com/v1/ws after 16186 s: heartbeat timed out
+2026-12-10T12:30:01.120000Z  INFO signaling: wss://sig.example.com/v1/ws: IO error: An existing connection was forcibly closed by the remote host. (os error 10054)
+2026-12-10T12:30:03.500000Z  INFO signaling: wss://sig.example.com/v1/ws: connect timed out
+2026-12-10T12:32:10.000000Z  INFO signaling: online at wss://sig.example.com/v1/ws as 123-456-789-01
+2026-12-10T20:00:00.000000Z  WARN signaling: another connection logged in with this device key
+2026-12-10T20:00:30.000000Z  INFO signaling: online at wss://sig.example.com/v1/ws as 123-456-789-01
+2026-12-10T22:00:00.000000Z  INFO shutting down

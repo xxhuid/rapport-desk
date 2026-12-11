@@ -1,0 +1,43 @@
+# Production configuration for rapport-signal-server behind Caddy
+# (docker-compose.yml). Copy to $RAPPORT_STATE_DIR/signal.toml (default
+# /srv/rapport/signal.toml) and adjust there; the copy is mounted read-only
+# at /etc/rapport/signal.toml. All options: crates/signal-server/signal.example.toml.
+# Nothing secret here: the TURN secret is read from a separate file.
+
+# Loopback only; Caddy on the same host (host network) terminates TLS on 443.
+listen = "127.0.0.1:8080"
+
+# Peers whose X-Forwarded-For is trusted: Caddy. When an entry proxy is
+# added (deploy/README.md section 11), append its public IPv4/IPv6 address
+# here and in the Caddyfile's trusted_proxies.
+trusted_proxies = ["127.0.0.1"]
+
+# Inside the container; the host directory is $RAPPORT_STATE_DIR/data.
+database = "/var/lib/rapport/signal.db"
+
+server_id = "sig-1"
+min_client_version = "0.2.0"
+download_url = ""
+
+# New devices need an invite code (ADR 0004):
+#   docker compose exec signal /usr/local/bin/rapport-signal-server \
+#       /etc/rapport/signal.toml invite create --note "..."
+registration = "invite"
+
+[turn]
+# Required even before coturn is deployed: the server signs TURN
+# credentials with the first file. Generated on the host (deploy/README.md
+# section 4), mode 0400, owner 65532; never committed.
+secret_files = ["/run/secrets/turn_secret"]
+
+# coturn is a later step of milestones 2.13; until then no relay servers are
+# offered. Add them then, for example:
+# [[turn.servers]]
+# region = "usw"
+# urls = [
+#     "turn:turn.example.com:3478?transport=udp",
+#     "turn:turn.example.com:3478?transport=tcp",
+#     "turns:turn.example.com:443?transport=tcp",
+# ]
+
+# Limits: defaults (docs/protocol.md §11, docs/security.md §6.1).
