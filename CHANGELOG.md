@@ -21,6 +21,7 @@
   - `dev-setup password` 改用同一套密码规则。
   - 新依赖：`zxcvbn`（密码强度，MIT）、`unicode-normalization`（NFC，MIT/Apache-2.0）。
   - 安全：密码、TOTP 密钥、恢复码、邀请码在调试输出中一律显示为 `[REDACTED]`，发送后从内存清零，不写日志。**本 PR 需单独会话做安全审查后才能合并。**
+  - 安全审查后的修正：设置变化推送给客户端时，读取设置改在后台线程进行，不再占用被控端的主工作线程（否则有人正在改密码时，被控端的信令和远程会话可能卡顿几秒）；被拒绝的设置请求（权限不足、请求过快等）里的密码也会清零；新增测试确认密码、TOTP 密钥、验证码、恢复码、邀请码不出现在日志里。对使用无影响。
 - 信令镜像改由 GitHub Actions 自动构建并发布到 `ghcr.io/xxhuid/rapport-signal`（`main` 上信令相关代码有改动、打 `v*` 标签或手动触发时）。VPS 部署改为直接拉镜像（`docker compose pull && docker compose up -d`），1 核 1 GB 的 VPS 也不必在本机编译；回滚只需在 `.env` 里把 `RAPPORT_SIGNAL_TAG` 改成之前的 `sha-…`。本机构建保留为备选（`docker-compose.build.yml`）。第一次构建后需要你在 GitHub 上把这个镜像包设为公开（`deploy/README.md` 第 5.1 节）。每日备份改为可选，以后再配。
 - 阶段 2 任务 2.13 第一项：信令部署文件和"欧洲能否经 TCP 443 稳定连上信令"的测试工具（新目录 `deploy/`，步骤见 `deploy/README.md`）。
   - 信令用 docker-compose 部署在优化线路 VPS 上：Caddy 负责 443、自动申请和续期证书，只转发 `wss://<域名>/v1/ws` 和 `/healthz`；信令容器以非 root 用户运行、根文件系统只读、去掉全部权限，只监听本机，只信任本机 Caddy 转来的真实 IP。生产配置模板默认需要邀请码注册。域名、IP、TURN 密钥都只放在 VPS 上，不进仓库。

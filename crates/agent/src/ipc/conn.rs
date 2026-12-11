@@ -15,8 +15,8 @@ use rapport_ipc::message::{
 };
 use rapport_protocol::device_id::DeviceId;
 use rapport_protocol::v1::{
-    ErrorCode, IpcMessage, IpcOk, IpcTier, IpcWelcome, OpenLocalSession, VersionInfo,
-    ipc_message::Body,
+    ErrorCode, GetAuthSettings, IpcMessage, IpcOk, IpcTier, IpcWelcome, OpenLocalSession,
+    VersionInfo, ipc_message::Body,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -66,9 +66,11 @@ fn check(msg: IpcMessage, tier: IpcTier, bucket: &mut Bucket, now: Instant) -> S
         return Step::Close("second hello");
     }
     if rid == 0 {
+        discard(body);
         return Step::Close("request without an ID");
     }
     if !sent_by_client(&body) {
+        discard(body);
         return Step::Reply(error_reply(
             rid,
             ErrorCode::UnexpectedMessage,
@@ -76,6 +78,7 @@ fn check(msg: IpcMessage, tier: IpcTier, bucket: &mut Bucket, now: Instant) -> S
         ));
     }
     if !tier_allows(tier, required_tier(&body)) {
+        discard(body);
         return Step::Reply(error_reply(rid, ErrorCode::PermissionDenied, ""));
     }
     if is_settings(&body) {
@@ -84,6 +87,7 @@ fn check(msg: IpcMessage, tier: IpcTier, bucket: &mut Bucket, now: Instant) -> S
         return if bucket.take(now) {
             Step::Settings(rid, body)
         } else {
+            discard(body);
             Step::Reply(error_reply(rid, ErrorCode::RateLimited, ""))
         };
     }
@@ -117,6 +121,14 @@ fn check(msg: IpcMessage, tier: IpcTier, bucket: &mut Bucket, now: Instant) -> S
     step
 }
 
+/// Drops a refused request, wiping any secret it carries (design 2.7 §3).
+fn discard(body: Body) {
+    wipe_secrets(&mut IpcMessage {
+        request_id: 0,
+        body: Some(body),
+    });
+}
+
 fn status_msg(request_id: u64, status: &watch::Receiver<AgentStatus>) -> IpcMessage {
     IpcMessage {
         request_id,
@@ -124,17 +136,33 @@ fn status_msg(request_id: u64, status: &watch::Receiver<AgentStatus>) -> IpcMess
     }
 }
 
-fn auth_settings_msg(request_id: u64, settings: &Settings, elevated: bool) -> IpcMessage {
-    match settings.snapshot(elevated) {
-        Ok(body) => IpcMessage {
+/// Runs a settings request on the settings service's blocking thread and
+/// queues the reply on `tx`. Never on this task: the service holds a lock
+/// across Argon2id and reads the secret store, which would stall a runtime
+/// worker.
+fn spawn_settings(
+    settings: &Arc<Settings>,
+    tx: &mpsc::Sender<IpcMessage>,
+    request_id: u64,
+    body: Body,
+    elevated: bool,
+) {
+    let (s, tx) = (settings.clone(), tx.clone());
+    tokio::spawn(async move {
+        let body = match s.request(body, elevated).await {
+            Ok(b) => b,
+            Err(e) => Body::Error(e),
+        };
+        let msg = IpcMessage {
             request_id,
             body: Some(body),
-        },
-        Err(e) => IpcMessage {
-            request_id,
-            body: Some(Body::Error(e)),
-        },
-    }
+        };
+        // Wiped after writing (in `serve`), or here if the connection is
+        // already gone.
+        if let Err(mpsc::error::SendError(mut m)) = tx.send(msg).await {
+            wipe_secrets(&mut m);
+        }
+    });
 }
 
 /// What one connection works with besides its stream.
@@ -245,27 +273,16 @@ pub async fn serve(stream: Box<dyn Duplex>, ctx: ConnContext) {
                         }
                         None
                     }
-                    Step::Settings(request_id, body) => {
-                        match &settings {
-                            Some(s) => {
-                                let (s, tx) = (s.clone(), own_out.clone());
-                                tokio::spawn(async move {
-                                    let body = match s.request(body, elevated).await {
-                                        Ok(b) => b,
-                                        Err(e) => Body::Error(e),
-                                    };
-                                    let msg = IpcMessage { request_id, body: Some(body) };
-                                    // Wiped after writing (below), or here if
-                                    // the connection is already gone.
-                                    if let Err(mpsc::error::SendError(mut m)) = tx.send(msg).await {
-                                        wipe_secrets(&mut m);
-                                    }
-                                });
-                                None
-                            }
-                            None => Some(error_reply(request_id, ErrorCode::NotAllowed, "no settings")),
+                    Step::Settings(request_id, body) => match &settings {
+                        Some(s) => {
+                            spawn_settings(s, &own_out, request_id, body, elevated);
+                            None
                         }
-                    }
+                        None => {
+                            discard(body);
+                            Some(error_reply(request_id, ErrorCode::NotAllowed, "no settings"))
+                        }
+                    },
                     Step::Ignore => None,
                     Step::Close(why) => break why.to_owned(),
                 },
@@ -291,7 +308,11 @@ pub async fn serve(stream: Box<dyn Duplex>, ctx: ConnContext) {
                     None => std::future::pending().await,
                 }
             }, if watching => match (r, &settings) {
-                (Ok(()), Some(s)) => Some(auth_settings_msg(0, s, elevated)),
+                (Ok(()), Some(s)) => {
+                    let get = Body::GetAuthSettings(GetAuthSettings {});
+                    spawn_settings(s, &own_out, 0, get, elevated);
+                    None
+                }
                 _ => {
                     settings_changed = None;
                     None

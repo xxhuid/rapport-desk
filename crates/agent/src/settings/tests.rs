@@ -461,3 +461,100 @@ fn other_messages_are_refused() {
     let r = f.call(Body::GetStatus(rapport_protocol::v1::GetStatus {}), T);
     assert_eq!(code(&r), ErrorCode::UnexpectedMessage);
 }
+
+/// Collects everything logged while it is the default subscriber.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+
+/// Design §8: no password, TOTP secret, confirming code, recovery code or
+/// invite code reaches the log or a reply's `Debug`.
+#[test]
+fn secrets_never_reach_the_log() {
+    const WRONG: &str = "wrong password here";
+    const INVITE: &str = "6666-7777-8888-9999";
+    let logs = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(logs.clone())
+        .finish();
+    let mut secrets: Vec<String> = vec![PW.into(), PW2.into(), WRONG.into(), INVITE.into()];
+    let mut replies = String::new();
+    tracing::subscriber::with_default(subscriber, || {
+        let f = Fixture::new();
+        let mut log = |r: &Reply| replies.push_str(&format!("{r:?}\n"));
+        log(&f.set_pw("", PW, T));
+        log(&f.set_pw(WRONG, PW2, T));
+        log(&f.set_pw(PW, PW2, T));
+        let Ok(Body::TotpPending(p)) = f.begin(PW2, T) else {
+            panic!("TOTP setup did not start");
+        };
+        let good = code_at(&f.s.lock().pending.as_ref().unwrap().secret, T);
+        secrets.push(p.otpauth_uri.clone());
+        let secret_b32 = p
+            .otpauth_uri
+            .split("secret=")
+            .nth(1)
+            .and_then(|s| s.split('&').next())
+            .unwrap()
+            .to_owned();
+        secrets.push(secret_b32);
+        secrets.push(good.clone());
+        let id = p.pending_id.clone();
+        log(&Ok(Body::TotpPending(p)));
+        let confirmed = f.confirm(&id, &good, T);
+        let Ok(Body::RecoveryCodes(first)) = &confirmed else {
+            panic!("TOTP not confirmed");
+        };
+        secrets.extend(first.codes.iter().cloned());
+        log(&confirmed);
+        let regen = f.call(
+            Body::RegenerateRecoveryCodes(RegenerateRecoveryCodes {
+                current_password: PW2.into(),
+            }),
+            T,
+        );
+        let Ok(Body::RecoveryCodes(second)) = &regen else {
+            panic!("no new recovery codes");
+        };
+        secrets.extend(second.codes.iter().cloned());
+        log(&regen);
+        log(&f.call(
+            Body::SetInviteCode(SetInviteCode {
+                invite_code: INVITE.into(),
+            }),
+            T,
+        ));
+        log(&f.call(
+            Body::TotpDisable(TotpDisable {
+                current_password: WRONG.into(),
+            }),
+            T,
+        ));
+    });
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(logged.contains("settings:"), "nothing captured: {logged}");
+    for s in &secrets {
+        assert!(!logged.contains(s.as_str()), "logged a secret: {logged}");
+        assert!(!replies.contains(s.as_str()), "secret in Debug: {replies}");
+    }
+}

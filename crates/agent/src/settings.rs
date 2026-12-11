@@ -173,12 +173,6 @@ impl Settings {
         }
     }
 
-    /// The current settings as a client sees them.
-    pub fn snapshot(&self, elevated: bool) -> Reply {
-        let inner = self.lock();
-        self.auth_settings(&inner, elevated, now_s())
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
