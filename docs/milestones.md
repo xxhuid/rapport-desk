@@ -354,7 +354,7 @@
 
 #### 2.9 受信任设备与 DEVICE 认证
 
-> 详细设计：[`stage2-trusted-devices-design.md`](stage2-trusted-devices-design.md)（草案，待负责人确认）。
+> 详细设计：[`stage2-trusted-devices-design.md`](stage2-trusted-devices-design.md)（已确认，负责人 2026-12-12，全部按建议）。
 
 - DEVICE 认证（协议 6.3.3：SIGMA-I + 临时 X25519）。
 - 受信任列表：加入（已通过密码认证的会话中，默认要 A 端本机确认；无人值守时可开自助加入）、移除、90 天未用自动移除；列表用设备私钥签名，加载时验签（`security.md` 5.3）。
