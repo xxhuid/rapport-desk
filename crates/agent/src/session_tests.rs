@@ -168,7 +168,7 @@ impl Agent {
     }
 
     /// Waits for an audit record matching `pred`; returns all so far.
-    async fn audited(&self, pred: impl Fn(&AuditEvent) -> bool) -> Vec<AuditEvent> {
+    pub(crate) async fn audited(&self, pred: impl Fn(&AuditEvent) -> bool) -> Vec<AuditEvent> {
         let deadline = Instant::now() + WAIT;
         loop {
             let ev = self.audit.events();
@@ -719,6 +719,37 @@ async fn an_operating_controller_keeps_control() {
                 if controller.device_id == second.device_id)
         })
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_that_cannot_be_recorded_replaces_nobody() {
+    // Review L6: the old session keeps control, nothing is switched.
+    let (agent, url) = Agent::start(true).await;
+    let mut first = Controller::new(&url).await;
+    let mut a = first
+        .connect(&agent.id, PASSWORD, Offer::Honest)
+        .await
+        .unwrap();
+    a.start().await;
+    agent
+        .audited(|e| matches!(e, AuditEvent::SessionStarted { .. }))
+        .await;
+    agent.audit.fail.store(true, Ordering::SeqCst);
+    let mut second = Controller::new(&url).await;
+    let r = second.connect(&agent.id, PASSWORD, Offer::Honest).await;
+    assert_eq!(r.err(), Some(Refused::Hangup(ErrorCode::Internal)));
+    agent.audit.fail.store(false, Ordering::SeqCst);
+    // The first one still streams and can still type.
+    a.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+    let key = a.session.key(4, true, None);
+    a.send(key).await;
+    agent.injected(|j| matches!(j, InputJob::Cmd(_))).await;
+    let ev = agent.audit.events();
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, AuditEvent::ControlSwitched { .. })),
+        "{ev:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

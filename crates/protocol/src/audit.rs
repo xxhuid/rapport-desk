@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 
 /// No line is longer (the writer refuses longer ones).
 pub const MAX_LINE_BYTES: usize = 2048;
+/// No `seq` is larger; a line claiming more was altered (review L5).
+pub const SEQ_LIMIT: u64 = 1 << 53;
 /// `prev` of the first record ever written.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -403,8 +405,12 @@ impl ChainCheck {
     /// Feeds the next line (no newline).
     pub fn feed(&mut self, line: &[u8]) {
         let hash = hash_line(line);
-        match Record::parse(line) {
-            Ok(r) => {
+        // Longer than ever written, or numbered past the limit: altered.
+        let parsed = Record::parse(line)
+            .ok()
+            .filter(|r| line.len() <= MAX_LINE_BYTES && r.seq <= SEQ_LIMIT);
+        match parsed {
+            Some(r) => {
                 if let Some((seq, h)) = &self.last
                     && (r.seq != seq.saturating_add(1) || r.prev != *h)
                 {
@@ -413,7 +419,7 @@ impl ChainCheck {
                 self.max_seq = self.max_seq.max(r.seq);
                 self.last = Some((r.seq, hash));
             }
-            Err(_) => {
+            None => {
                 let at = self.last.as_ref().map_or(1, |(s, _)| s.saturating_add(1));
                 self.mark(at);
                 // Keep chaining from the line as it is, so later lines are

@@ -22,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rapport_protocol::audit::{
     ChainCheck, Event, GENESIS, MAX_LINE_BYTES, PolicySource, PruneReason, Record, Retention,
-    hash_line,
+    SEQ_LIMIT, hash_line,
 };
 use rapport_protocol::v1::AuditLogPage;
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,8 @@ pub const PAGE_LIMIT: u32 = 100;
 /// Bytes of lines per page: one IPC frame (65 792) with room for the
 /// message around them.
 pub const PAGE_BYTES: usize = 60 * 1024;
+/// After a failed open, writes try again this often (review M2).
+const RETRY_MS: u64 = 60_000;
 const MS_PER_DAY: u64 = 86_400_000;
 const MS_PER_MINUTE: u64 = 60_000;
 const PREFIX: &str = "audit-";
@@ -62,6 +64,10 @@ struct Head {
     seq: u64,
     #[serde(default)]
     broken_at: u64,
+    /// The first record kept: older files may only go by pruning (review
+    /// L3).
+    #[serde(default)]
+    oldest_seq: u64,
     #[serde(default)]
     keep_days: u32,
     #[serde(default)]
@@ -101,8 +107,15 @@ struct Inner {
     next_seq: u64,
     last_hash: String,
     broken_at: Option<u64>,
-    /// `false`: the directory could not be opened; every write fails.
+    /// `false`: the log could not be opened; writes fail and try opening
+    /// again every [`RETRY_MS`].
     usable: bool,
+    retry_at_ms: u64,
+    /// The last file could not be read or cut: the next record starts a
+    /// new one.
+    force_new: bool,
+    /// For `agent_started`, also after a late open.
+    version: String,
     throttle: Throttle,
 }
 
@@ -160,6 +173,7 @@ impl AuditLog {
     ) -> Self {
         let (tx, rx) = mpsc::channel(1);
         let retention = retention.clamped();
+        let now = clock();
         let mut inner = Inner {
             dir: dir.to_owned(),
             head_path: head.to_owned(),
@@ -172,67 +186,27 @@ impl AuditLog {
             last_hash: GENESIS.to_owned(),
             broken_at: None,
             usable: false,
+            retry_at_ms: 0,
+            force_new: false,
+            version: version.to_owned(),
             throttle: Throttle::default(),
         };
-        let log_start = match inner.load() {
-            Ok(s) => Some(s),
-            Err(e) => {
-                tracing::error!("audit log in {} unavailable: {e}", dir.display());
-                None
-            }
-        };
-        let log = Self {
+        inner.open(now);
+        Self {
             inner: Mutex::new(inner),
             clock,
             problems: tx,
             problems_rx: Mutex::new(Some(rx)),
-        };
-        if let Some(start) = log_start {
-            log.started(start, version);
         }
-        log
-    }
-
-    /// The records written once the log is open.
-    fn started(&self, start: Start, version: &str) {
-        let now = (self.clock)();
-        let mut inner = lock(&self.inner);
-        let mut events = vec![Event::AgentStarted {
-            version: version.to_owned(),
-            unclean: start.unclean,
-        }];
-        if let Some(at_seq) = inner.broken_at
-            && start.head.broken_at != at_seq
-        {
-            tracing::warn!("audit log: the chain does not hold from record {at_seq}");
-            events.push(Event::AuditChainBroken { at_seq });
-        }
-        let to = inner.retention;
-        if start.head.keep_days != 0
-            && (start.head.keep_days != to.keep_days || start.head.max_mb != to.max_mb)
-        {
-            events.push(Event::AuditPolicyChanged {
-                from: Retention {
-                    keep_days: start.head.keep_days,
-                    max_mb: start.head.max_mb,
-                },
-                to,
-                source: PolicySource::Config,
-            });
-        }
-        for e in events {
-            if let Err(err) = inner.write(e, now) {
-                tracing::error!("{err}");
-            }
-        }
-        inner.prune_and_record(now);
-        inner.save_head();
     }
 
     /// Writes one record (failed logins: see [`FAILURES_PER_MINUTE`]).
     pub fn record(&self, event: Event) -> Result<(), AuditError> {
         let now = (self.clock)();
         let mut inner = lock(&self.inner);
+        if !inner.usable && now >= inner.retry_at_ms {
+            inner.open(now);
+        }
         let result = inner.record(event, now);
         drop(inner);
         if let Err(e) = &result {
@@ -290,6 +264,11 @@ impl AuditLog {
                 }
             };
             for line in lines(&data).rev() {
+                // Never written so long: altered; skipped so the pages
+                // after it can still be read (review L4).
+                if line.len() > MAX_LINE_BYTES {
+                    continue;
+                }
                 let Ok(r) = Record::parse(line) else {
                     continue;
                 };
@@ -322,13 +301,71 @@ struct Start {
 }
 
 impl Inner {
+    /// Loads the log and writes the opening records; on failure, tries
+    /// again after [`RETRY_MS`] (review M2).
+    fn open(&mut self, now: u64) {
+        self.files.clear();
+        self.current = None;
+        self.force_new = false;
+        self.next_seq = 1;
+        self.last_hash = GENESIS.to_owned();
+        self.broken_at = None;
+        match self.load() {
+            Ok(start) => self.begin(start, now),
+            Err(e) => {
+                self.usable = false;
+                self.retry_at_ms = now.saturating_add(RETRY_MS);
+                tracing::error!("audit log in {} unavailable: {e}", self.dir.display());
+            }
+        }
+    }
+
+    /// The records written once the log is open.
+    fn begin(&mut self, start: Start, now: u64) {
+        let mut events = vec![Event::AgentStarted {
+            version: self.version.clone(),
+            unclean: start.unclean,
+        }];
+        if let Some(at_seq) = self.broken_at
+            && start.head.broken_at != at_seq
+        {
+            tracing::warn!("audit log: the chain does not hold from record {at_seq}");
+            events.push(Event::AuditChainBroken { at_seq });
+        }
+        let to = self.retention;
+        if start.head.keep_days != 0
+            && (start.head.keep_days != to.keep_days || start.head.max_mb != to.max_mb)
+        {
+            events.push(Event::AuditPolicyChanged {
+                from: Retention {
+                    keep_days: start.head.keep_days,
+                    max_mb: start.head.max_mb,
+                },
+                to,
+                source: PolicySource::Config,
+            });
+        }
+        for e in events {
+            if let Err(err) = self.write(e, now) {
+                tracing::error!("{err}");
+            }
+        }
+        self.prune_and_record(now);
+    }
+
     /// Reads and checks what is there (design §4.3).
     fn load(&mut self) -> Result<Start, AuditError> {
         fs::create_dir_all(&self.dir)?;
-        let head: Head = fs::read_to_string(&self.head_path)
-            .ok()
-            .and_then(|t| toml::from_str(&t).ok())
-            .unwrap_or_default();
+        // Missing: a new log. Unreadable or out of range: someone changed
+        // it, so the end cannot be checked (review M1).
+        let (head, head_bad) = match fs::read_to_string(&self.head_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Head::default(), false),
+            Err(_) => (Head::default(), true),
+            Ok(t) => match toml::from_str::<Head>(&t) {
+                Ok(h) if h.seq <= SEQ_LIMIT && h.oldest_seq <= SEQ_LIMIT => (h, false),
+                _ => (Head::default(), true),
+            },
+        };
         let mut found: Vec<(u64, PathBuf)> = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -340,16 +377,36 @@ impl Inner {
         let mut chain = ChainCheck::new();
         let mut unclean = false;
         let mut last_event_stopped = true;
+        // New records are numbered past any file that could not be read,
+        // so no new file takes its name.
+        let mut skipped_start = 0;
         let count = found.len();
         for (i, (start, path)) in found.into_iter().enumerate() {
-            let mut data = fs::read(&path)?;
+            let last = i + 1 == count;
+            // An unreadable file is a break, not a reason to refuse every
+            // session (review M2).
+            let mut data = match fs::read(&path) {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!("audit log: cannot read {}: {e}", path.display());
+                    chain.mark_broken(start);
+                    self.force_new |= last;
+                    skipped_start = skipped_start.max(start);
+                    continue;
+                }
+            };
             // A record cut off by a crash or power loss: dropped (§4.3).
-            if i + 1 == count && !data.is_empty() && data.last() != Some(&b'\n') {
+            if last && !data.is_empty() && data.last() != Some(&b'\n') {
                 let keep = data.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
-                OpenOptions::new()
+                let cut = OpenOptions::new()
                     .write(true)
-                    .open(&path)?
-                    .set_len(keep as u64)?;
+                    .open(&path)
+                    .and_then(|f| f.set_len(keep as u64));
+                if let Err(e) = cut {
+                    // Left as it is; written after, it reads as a break.
+                    tracing::warn!("audit log: cannot cut {}: {e}", path.display());
+                    self.force_new = true;
+                }
                 data.truncate(keep);
                 unclean = true;
                 tracing::warn!("audit log: dropped a half-written last record");
@@ -377,16 +434,31 @@ impl Inner {
             Some((s, h)) => (s, h.to_owned()),
             None => (0, GENESIS.to_owned()),
         };
+        if head_bad {
+            chain.mark_broken(last_seq.saturating_add(1));
+        }
+        if skipped_start > last_seq {
+            last_seq = skipped_start;
+        }
         if head.seq > last_seq {
-            // Records the last run wrote are gone (§4.2).
-            chain.mark_broken(last_seq + 1);
+            // Records written before are gone (§4.2). Reported at the
+            // first record after the gap, so it stays reported while that
+            // record is kept (review L2).
+            chain.mark_broken(head.seq.saturating_add(1));
             last_seq = head.seq;
         }
-        self.next_seq = last_seq + 1;
+        // Older files went without pruning (review L3).
+        if let Some(first) = self.files.first()
+            && head.oldest_seq != 0
+            && first.start_seq > head.oldest_seq
+        {
+            chain.mark_broken(first.start_seq);
+        }
+        self.next_seq = last_seq.min(SEQ_LIMIT).saturating_add(1);
         self.last_hash = last_hash;
         // A break found before stays reported while its records are kept,
         // even if they were rewritten to chain again since.
-        let oldest = self.files.first().map_or(u64::MAX, |f| f.start_seq);
+        let oldest = self.files.first().map_or(self.next_seq, |f| f.start_seq);
         self.broken_at = chain
             .broken_at()
             .or((head.broken_at != 0 && head.broken_at >= oldest).then_some(head.broken_at));
@@ -402,8 +474,9 @@ impl Inner {
             return;
         }
         let head = Head {
-            seq: self.next_seq - 1,
+            seq: self.next_seq.saturating_sub(1),
             broken_at: self.broken_at.unwrap_or(0),
+            oldest_seq: self.files.first().map_or(0, |f| f.start_seq),
             keep_days: self.retention.keep_days,
             max_mb: self.retention.max_mb,
         };
@@ -488,10 +561,11 @@ impl Inner {
         line.push(b'\n');
         let len = line.len() as u64;
         let mut rotated = false;
-        let needs_new = match self.files.last() {
-            None => true,
-            Some(f) => f.bytes > 0 && f.bytes + len > self.file_bytes,
-        };
+        let needs_new = self.force_new
+            || match self.files.last() {
+                None => true,
+                Some(f) => f.bytes > 0 && f.bytes + len > self.file_bytes,
+            };
         if needs_new {
             let path = self.dir.join(file_name(record.seq));
             let file = OpenOptions::new()
@@ -499,6 +573,7 @@ impl Inner {
                 .create_new(true)
                 .open(&path)?;
             self.current = Some(file);
+            self.force_new = false;
             rotated = !self.files.is_empty();
             self.files.push(FileInfo {
                 path,
@@ -533,8 +608,11 @@ impl Inner {
         if info.first_at_ms == 0 {
             info.first_at_ms = now;
         }
-        self.next_seq += 1;
+        self.next_seq = self.next_seq.saturating_add(1);
         self.last_hash = hash;
+        // Every record moves the end, so a cut-off tail is noticed even
+        // after a crash (review M1).
+        self.save_head();
         Ok(rotated)
     }
 

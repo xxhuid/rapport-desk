@@ -214,13 +214,14 @@ fn records_cut_off_while_the_agent_was_stopped_are_noticed() {
     let kept: Vec<&str> = text.lines().take(4).collect();
     fs::write(&file, format!("{}\n", kept.join("\n"))).unwrap();
     let log = f.open();
-    assert_eq!(log.page(0, 100).broken_at_seq, 5);
+    // Reported at the first record after the gap (review L2).
+    assert_eq!(log.page(0, 100).broken_at_seq, 8);
     // Numbering goes on after what the last run wrote.
     let r = f.records();
     assert_eq!(r[4].seq, 8);
     assert!(
         r.iter()
-            .any(|r| matches!(r.event, Event::AuditChainBroken { at_seq: 5 }))
+            .any(|r| matches!(r.event, Event::AuditChainBroken { at_seq: 8 }))
     );
 }
 
@@ -234,8 +235,150 @@ fn a_deleted_log_starts_over_but_is_noticed() {
     fs::remove_dir_all(&f.dir).unwrap();
     let log = f.open();
     let page = log.page(0, 100);
-    assert_eq!(page.broken_at_seq, 1);
+    assert_eq!(page.broken_at_seq, 4);
     assert_eq!(f.records()[0].seq, 4);
+    log.stop();
+    drop(log);
+    // Still said after the next restart (review L2).
+    let log = f.open();
+    assert_eq!(log.page(0, 100).broken_at_seq, 4);
+}
+
+#[test]
+fn a_tail_cut_after_a_crash_is_noticed() {
+    // Review M1: the head moves with every record, not only at a clean stop.
+    let f = Fixture::new();
+    let log = f.open();
+    for i in 0..4 {
+        log.record(started(i)).unwrap();
+    }
+    drop(log); // killed: no agent_stopped
+    let file = f.files().pop().unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    let kept: Vec<&str> = text.lines().take(3).collect();
+    fs::write(&file, format!("{}\n", kept.join("\n"))).unwrap();
+    let log = f.open();
+    assert_eq!(log.page(0, 100).broken_at_seq, 6);
+}
+
+#[test]
+fn an_unreadable_head_is_a_break() {
+    let f = Fixture::new();
+    let log = f.open();
+    log.record(started(1)).unwrap();
+    log.stop();
+    drop(log);
+    fs::write(&f.head, "seq = \"lots\"").unwrap();
+    let log = f.open();
+    assert_eq!(log.page(0, 100).broken_at_seq, 4);
+    // A head saying more than the limit is not believed either.
+    log.stop();
+    drop(log);
+    fs::write(&f.head, format!("seq = {}", u64::MAX)).unwrap();
+    let log = f.open();
+    assert_ne!(log.page(0, 100).broken_at_seq, 0);
+}
+
+#[test]
+fn the_oldest_file_deleted_by_hand_is_noticed() {
+    // Review L3: only pruning may remove old files.
+    let f = Fixture::new();
+    let log = f.open();
+    lock(&log.inner).file_bytes = 1_500;
+    for i in 0..10 {
+        log.record(started(i)).unwrap();
+    }
+    log.stop();
+    drop(log);
+    let files = f.files();
+    let second = start_seq(files[1].file_name().unwrap().to_str().unwrap()).unwrap();
+    fs::remove_file(&files[0]).unwrap();
+    let log = f.open();
+    assert_eq!(log.page(0, 100).broken_at_seq, second);
+}
+
+#[test]
+fn an_overlong_line_is_a_break_and_does_not_stop_paging() {
+    // Review L4.
+    let f = Fixture::new();
+    let log = f.open();
+    log.record(started(1)).unwrap();
+    log.record(started(2)).unwrap();
+    log.stop();
+    drop(log);
+    let file = f.files().pop().unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    lines[1] = lines[1].replace(
+        "\"grants\":[",
+        &format!("\"pad\":\"{}\",\"grants\":[", "x".repeat(70_000)),
+    );
+    fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
+    let log = f.open();
+    let page = log.page(0, 100);
+    assert_eq!(page.broken_at_seq, 2);
+    let seqs: Vec<u64> = page
+        .lines
+        .iter()
+        .map(|l| Record::parse(l).unwrap().seq)
+        .collect();
+    assert!(seqs.contains(&1) && !seqs.contains(&2), "{seqs:?}");
+}
+
+#[test]
+fn a_huge_seq_does_not_wrap_the_numbering() {
+    // Review L5.
+    let f = Fixture::new();
+    let log = f.open();
+    log.record(started(1)).unwrap();
+    log.stop();
+    drop(log);
+    let file = f.files().pop().unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        text.replacen("\"seq\":3,", &format!("\"seq\":{},", u64::MAX), 1),
+    )
+    .unwrap();
+    let log = f.open();
+    assert_ne!(log.page(0, 100).broken_at_seq, 0);
+    log.record(started(2)).unwrap();
+    let last = f.records().pop().unwrap();
+    assert!(last.seq > 3 && last.seq <= rapport_protocol::audit::SEQ_LIMIT + 1);
+}
+
+#[test]
+fn an_unreadable_file_is_a_break_not_a_refusal() {
+    // Review M2: a file that cannot be read is skipped and reported.
+    let f = Fixture::new();
+    let log = f.open();
+    log.record(started(1)).unwrap();
+    log.stop();
+    drop(log);
+    // A directory where the next file would be: it cannot be read.
+    fs::create_dir(f.dir.join(file_name(4))).unwrap();
+    let log = f.open();
+    assert_eq!(log.page(0, 100).broken_at_seq, 4);
+    log.record(started(2)).unwrap();
+}
+
+#[test]
+fn a_failed_open_is_tried_again() {
+    // Review M2: no restart needed once the directory is usable.
+    let f = Fixture::new();
+    fs::create_dir_all(f.dir.parent().unwrap()).unwrap();
+    fs::write(&f.dir, b"in the way").unwrap();
+    let log = f.open();
+    assert!(log.record(started(1)).is_err());
+    fs::remove_file(&f.dir).unwrap();
+    // Not before the retry interval...
+    assert!(log.record(started(1)).is_err());
+    f.advance(RETRY_MS);
+    // ...then it opens, writes agent_started, and this record.
+    log.record(started(2)).unwrap();
+    let ev = f.events();
+    assert!(matches!(ev[0], Event::AgentStarted { .. }));
+    assert_eq!(ev.last(), Some(&started(2)));
 }
 
 #[test]
