@@ -15,10 +15,11 @@ use rapport_protocol::v1::{Platform, VersionInfo, ipc_message};
 use rapport_protocol::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
 use tokio::sync::{mpsc, watch};
 
+use crate::audit::AuditLog;
 use crate::config::AgentConfig;
 use crate::ipc::{Accepted, Hub};
 use crate::paths::AgentPaths;
-use crate::sessions::hooks::{AllowAll, LogAudit};
+use crate::sessions::hooks::{AllowAll, AuditSink, lockout_event, note};
 use crate::sessions::host::Host;
 use crate::sessions::incoming::SessionOptions;
 use crate::sessions::limits::{AuthLimits, NoticeGate};
@@ -126,6 +127,12 @@ pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
         timing: Timing::default(),
         invite: invite.clone(),
     };
+    let audit: Arc<dyn AuditSink> = Arc::new(AuditLog::open(
+        &paths.audit_dir(),
+        &paths.audit_head_file(),
+        cfg.audit.retention(),
+        env!("CARGO_PKG_VERSION"),
+    ));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -136,17 +143,20 @@ pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
         host: platform_host(),
         access: Arc::new(AllowAll),
         limiter: Arc::new(AuthLimits::open(&paths.auth_limits_file())),
-        audit: Arc::new(LogAudit),
+        audit: audit.clone(),
         options: SessionOptions::default(),
     };
     let state = Arc::new(state);
-    let settings = Arc::new(crate::settings::Settings::new(
-        store,
-        key.public_key(),
-        state.clone(),
-        Some(invite),
-        paths.settings_file(),
-    ));
+    let settings = Arc::new(
+        crate::settings::Settings::new(
+            store,
+            key.public_key(),
+            state.clone(),
+            Some(invite),
+            paths.settings_file(),
+        )
+        .with_audit(audit),
+    );
     let stop = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -387,6 +397,8 @@ pub async fn serve(
     let version = deps.version.clone();
     let mut lockouts = deps.limiter.events();
     let audit = deps.audit.clone();
+    let mut audit_problems = audit.problems();
+    let mut audit_notice_at: Option<std::time::Instant> = None;
     let mut notice_gate = NoticeGate::default();
     let mut manager = Manager::new(deps, signal);
     let mut keeper = ViewKeeper {
@@ -439,7 +451,7 @@ pub async fn serve(
             }
             ev = ev_rx.recv() => match ev {
                 Some(ev) => {
-                    if let Some(n) = on_event(&mut manager, &mut hub, ev) {
+                    if let Some(n) = on_event(&mut manager, &mut hub, &*audit, ev) {
                         keeper.notice(n);
                     }
                 }
@@ -447,9 +459,20 @@ pub async fn serve(
             },
             Some(msg) = manager.next() => manager.on_session(msg),
             Some(l) = next_lockout(&mut lockouts) => {
-                audit.lockout(&l);
+                note(&*audit, lockout_event(&l));
                 if notice_gate.allow(&l.kind, std::time::Instant::now()) {
                     keeper.notice(Notice::from(&l));
+                }
+            }
+            Some(()) = next_problem(&mut audit_problems) => {
+                // A session may have been refused for it (audit design
+                // §3.2); said at most every 10 minutes.
+                let now = std::time::Instant::now();
+                if audit_notice_at.is_none_or(|t| {
+                    now.saturating_duration_since(t) >= crate::sessions::limits::NOTICE_INTERVAL
+                }) {
+                    audit_notice_at = Some(now);
+                    keeper.notice(Notice::AuditUnavailable);
                 }
             }
             ev = hub.next() => hub.handle(ev, &mut manager),
@@ -464,6 +487,7 @@ pub async fn serve(
     }
     tracing::info!("shutting down");
     manager.shutdown().await;
+    audit.stop();
     keeper.view.sessions.clear();
     keeper.publish();
 }
@@ -484,6 +508,20 @@ async fn next_lockout(
     }
 }
 
+/// The audit log's next failed write; never resolves without one.
+async fn next_problem(rx: &mut Option<mpsc::Receiver<()>>) -> Option<()> {
+    match rx {
+        Some(r) => match r.recv().await {
+            Some(()) => Some(()),
+            None => {
+                *rx = None;
+                std::future::pending().await
+            }
+        },
+        None => std::future::pending().await,
+    }
+}
+
 /// The shell's next command; never resolves without a shell.
 async fn next_command(link: &mut Option<ShellLink>) -> Option<ShellCommand> {
     match link {
@@ -494,7 +532,12 @@ async fn next_command(link: &mut Option<ShellLink>) -> Option<ShellCommand> {
 
 /// Handles a signaling event; returns a notice for the shell, if any.
 /// Messages for sessions the local controller started go to it.
-fn on_event(manager: &mut Manager, hub: &mut Hub, ev: SignalEvent) -> Option<Notice> {
+fn on_event(
+    manager: &mut Manager,
+    hub: &mut Hub,
+    audit: &dyn AuditSink,
+    ev: SignalEvent,
+) -> Option<Notice> {
     match ev {
         SignalEvent::Envelope(env) => {
             if let Some((owner, env)) = manager.on_envelope(env) {
@@ -523,13 +566,22 @@ fn on_event(manager: &mut Manager, hub: &mut Hub, ev: SignalEvent) -> Option<Not
         SignalEvent::DeviceIdAssigned {
             previous,
             device_id,
-        } => match previous {
-            Some(old) => {
-                tracing::warn!("device ID changed from {old} to {device_id}");
-                return Some(Notice::DeviceIdChanged { device_id });
+        } => {
+            note(
+                audit,
+                rapport_protocol::audit::Event::DeviceIdChanged {
+                    previous: previous.clone(),
+                    device_id: device_id.clone(),
+                },
+            );
+            match previous {
+                Some(old) => {
+                    tracing::warn!("device ID changed from {old} to {device_id}");
+                    return Some(Notice::DeviceIdChanged { device_id });
+                }
+                None => tracing::info!("registered as device {device_id}"),
             }
-            None => tracing::info!("registered as device {device_id}"),
-        },
+        }
     }
     None
 }

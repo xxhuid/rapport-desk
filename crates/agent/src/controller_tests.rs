@@ -146,8 +146,9 @@ async fn a_wrong_password_is_found_here() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_second_factor_is_inferred_and_single_use() {
+    use rapport_protocol::audit::{AuthMethod, Event as AuditEvent};
     let (agent, url) = Agent::start(true).await;
-    let (secret, _recovery) = crate::auth_store::enable_totp(&*agent.store).unwrap();
+    let (secret, recovery) = crate::auth_store::enable_totp(&*agent.store).unwrap();
     let local = Local::start(&url).await;
 
     let (r, _) = local.connect(&agent.id, PASSWORD, None, None).await;
@@ -165,6 +166,27 @@ async fn the_second_factor_is_inferred_and_single_use() {
     // The same code again (same 30 s step, or the next one already used).
     let (r, _) = local.connect(&agent.id, PASSWORD, Some(&code), None).await;
     assert_eq!(r.err(), Some(ConnectError::SecondFactorRejected));
+
+    // A recovery code works once and is recorded as such (review L6).
+    let (r, _) = local
+        .connect(&agent.id, PASSWORD, Some(recovery[0].as_str()), None)
+        .await;
+    let c = r.expect("connected with a recovery code");
+    let ev = agent
+        .audited(|e| matches!(e, AuditEvent::RecoveryCodeUsed { left: 9, .. }))
+        .await;
+    let methods: Vec<AuthMethod> = ev
+        .iter()
+        .filter_map(|e| match e {
+            AuditEvent::SessionStarted { auth, .. } => Some(*auth),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        vec![AuthMethod::PasswordTotp, AuthMethod::PasswordRecoveryCode]
+    );
+    let _ = c.peer.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::media::{Control, FrameSource, MediaPipeline, SourceOutput, VideoFrame};
 use crate::run::{ShellLink, version_info};
-use crate::sessions::hooks::{AllowAll, LogAudit};
+use crate::sessions::hooks::{AllowAll, MemoryAudit};
 use crate::sessions::host::{Host, InputJob};
 use crate::sessions::incoming::SessionOptions;
 use crate::sessions::limits::{AuthLimits, MAX_FAILURES};
@@ -30,6 +30,7 @@ use crate::sessions::manager::Deps;
 use crate::shell::{ShellCommand, View, ViewStatus};
 use crate::signal::{SignalEvent, SignalHandle, spawn};
 use crate::tests::{MemIds, WAIT, client_config, next_event, online, real_server};
+use rapport_protocol::audit::{self, Event as AuditEvent};
 
 pub(crate) const PASSWORD: &[u8] = b"correct horse battery";
 
@@ -66,6 +67,8 @@ pub(crate) struct Agent {
     pub(crate) id: String,
     pub(crate) pk: PublicKey,
     pub(crate) store: Arc<MemoryStore>,
+    /// What went to the audit log.
+    pub(crate) audit: Arc<MemoryAudit>,
     input: std::sync::mpsc::Receiver<InputJob>,
     captures: Arc<AtomicUsize>,
     /// What the tray and the indicator would show, and their commands.
@@ -82,6 +85,7 @@ impl Agent {
         if password {
             crate::auth_store::set_password(&*store, PASSWORD, &key.public_key()).unwrap();
         }
+        let audit = Arc::new(MemoryAudit::default());
         let captures = Arc::new(AtomicUsize::new(0));
         let c = captures.clone();
         let pipeline = MediaPipeline::new(move || Box::new(Frames { starts: c.clone() }));
@@ -108,7 +112,7 @@ impl Agent {
             host: Some(Arc::new(host)),
             access: Arc::new(AllowAll),
             limiter: Arc::new(AuthLimits::memory()),
-            audit: Arc::new(LogAudit),
+            audit: audit.clone(),
             options: SessionOptions {
                 ke1_timeout: Duration::from_millis(500),
                 udp_addrs: vec!["127.0.0.1:0".into()],
@@ -152,6 +156,7 @@ impl Agent {
                 id,
                 pk,
                 store,
+                audit,
                 input,
                 captures,
                 view,
@@ -160,6 +165,22 @@ impl Agent {
             },
             url,
         )
+    }
+
+    /// Waits for an audit record matching `pred`; returns all so far.
+    pub(crate) async fn audited(&self, pred: impl Fn(&AuditEvent) -> bool) -> Vec<AuditEvent> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let ev = self.audit.events();
+            if ev.iter().any(&pred) {
+                return ev;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no matching audit record: {ev:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Waits for an injected job matching `pred`.
@@ -538,6 +559,58 @@ async fn controller_connects_streams_and_sends_input() {
     let bye = c.session.hangup(ErrorCode::EndedByPeer.into());
     c.send(bye).await;
     agent.injected(|j| *j == InputJob::ReleaseAll).await;
+
+    // Audit design §2.1: who, how, for how long, what was used.
+    let ev = agent
+        .audited(|e| matches!(e, AuditEvent::SessionEnded { .. }))
+        .await;
+    let starts: Vec<&AuditEvent> = ev
+        .iter()
+        .filter(|e| matches!(e, AuditEvent::SessionStarted { .. }))
+        .collect();
+    let [
+        AuditEvent::SessionStarted {
+            controller,
+            auth,
+            grants,
+            ..
+        },
+    ] = starts.as_slice()
+    else {
+        panic!("{ev:?}");
+    };
+    assert_eq!(controller.device_id, ctl.device_id);
+    assert_eq!(controller.pk, audit::hex(&ctl.key.public_key().to_bytes()));
+    assert_eq!(*auth, audit::AuthMethod::Password);
+    assert_eq!(*grants, vec![audit::Grant::View, audit::Grant::Input]);
+    let Some(AuditEvent::SessionEnded { reason, used, .. }) = ev
+        .iter()
+        .find(|e| matches!(e, AuditEvent::SessionEnded { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(*reason, audit::EndReason::ControllerHangup);
+    assert_eq!(*used, vec![audit::Grant::View, audit::Grant::Input]);
+    // Never the password (AGENTS.md §6 rule 6).
+    assert!(!format!("{ev:?}").contains("correct horse"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_cannot_be_recorded_does_not_start() {
+    // Audit design §3.2.
+    let (agent, url) = Agent::start(true).await;
+    agent.audit.fail.store(true, Ordering::SeqCst);
+    let mut ctl = Controller::new(&url).await;
+    let r = ctl.connect(&agent.id, PASSWORD, Offer::Honest).await;
+    assert_eq!(r.err(), Some(Refused::Hangup(ErrorCode::Internal)));
+    assert_eq!(agent.captures.load(Ordering::SeqCst), 0);
+    // Once it can be written again, connecting works.
+    agent.audit.fail.store(false, Ordering::SeqCst);
+    assert!(
+        ctl.connect(&agent.id, PASSWORD, Offer::Honest)
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -555,6 +628,33 @@ async fn wrong_passwords_lock_the_controller_out() {
         Err(Refused::Reject(ErrorCode::RateLimited, retry)) => assert!(retry > 60),
         other => panic!("expected RATE_LIMITED, got {:?}", other.err()),
     }
+    // Each wrong password is recorded, then the lockout; the refused
+    // request only counts towards the minute's summary.
+    let ev = agent
+        .audited(|e| {
+            matches!(
+                e,
+                AuditEvent::Lockout {
+                    kind: audit::LockoutKind::Controller,
+                    ..
+                }
+            )
+        })
+        .await;
+    let wrong = ev
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                AuditEvent::AuthFailed {
+                    kind: audit::FailKind::Abandoned,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(wrong, MAX_FAILURES as usize);
+    assert!(!format!("{ev:?}").contains("wrong password"));
     // Another controller is not affected.
     let mut other = Controller::new(&url).await;
     assert!(
@@ -613,6 +713,43 @@ async fn an_operating_controller_keeps_control() {
     let mut second = Controller::new(&url).await;
     let r = second.connect(&agent.id, PASSWORD, Offer::Honest).await;
     assert_eq!(r.err(), Some(Refused::Hangup(ErrorCode::InUseByOther)));
+    agent
+        .audited(|e| {
+            matches!(e, AuditEvent::SessionRefused { controller, reason: audit::RefuseReason::InUseByOther, .. }
+                if controller.device_id == second.device_id)
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_that_cannot_be_recorded_replaces_nobody() {
+    // Review L6: the old session keeps control, nothing is switched.
+    let (agent, url) = Agent::start(true).await;
+    let mut first = Controller::new(&url).await;
+    let mut a = first
+        .connect(&agent.id, PASSWORD, Offer::Honest)
+        .await
+        .unwrap();
+    a.start().await;
+    agent
+        .audited(|e| matches!(e, AuditEvent::SessionStarted { .. }))
+        .await;
+    agent.audit.fail.store(true, Ordering::SeqCst);
+    let mut second = Controller::new(&url).await;
+    let r = second.connect(&agent.id, PASSWORD, Offer::Honest).await;
+    assert_eq!(r.err(), Some(Refused::Hangup(ErrorCode::Internal)));
+    agent.audit.fail.store(false, Ordering::SeqCst);
+    // The first one still streams and can still type.
+    a.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+    let key = a.session.key(4, true, None);
+    a.send(key).await;
+    agent.injected(|j| matches!(j, InputJob::Cmd(_))).await;
+    let ev = agent.audit.events();
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, AuditEvent::ControlSwitched { .. })),
+        "{ev:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -645,6 +782,12 @@ async fn an_idle_session_is_taken_over() {
     );
     b.start().await;
     b.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+    let ev = agent
+        .audited(|e| matches!(e, AuditEvent::ControlSwitched { .. }))
+        .await;
+    assert!(ev.iter().any(|e| matches!(e,
+        AuditEvent::ControlSwitched { old_controller, new_controller, why: audit::SwitchReason::Idle, .. }
+            if old_controller.device_id == first.device_id && new_controller.device_id == second.device_id)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

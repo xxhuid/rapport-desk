@@ -42,6 +42,8 @@ agent-notice-logins-paused-title = 连接尝试过多
 agent-notice-logins-paused = 短时间内有大量失败的连接尝试。{ $minutes } 分钟内只接受受信任设备。
 agent-notice-second-factor-locked-title = 连接密码可能已泄露
 agent-notice-second-factor-locked = 验证码多次输错，说明有人可能知道了连接密码。24 小时内只接受受信任设备。点击这里修改密码。
+agent-notice-audit-unavailable-title = 无法写入审计日志
+agent-notice-audit-unavailable = 这台电脑的活动记录无法保存（磁盘满了吗？）。在恢复之前，其他设备无法远程控制这台电脑。
 
 agent-already-running = { app-name }已在这台电脑上运行。
 agent-start-failed = { app-name }无法启动：{ $error }

@@ -18,20 +18,21 @@ use rapport_protocol::v1::{
     ConnectReject, ConnectRequest, ErrorCode, Hangup, IncomingSessionInfo, PeerEnvelope,
     TurnCredentials, VersionInfo, peer_envelope, signal_message,
 };
-use rapport_session::establish::{AgentEstablish, FailureKind, IncomingRequest};
+use rapport_session::establish::{AgentEstablish, IncomingRequest};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
-use super::hooks::{AccessPolicy, AuditSink, AuthLimiter, EndReason};
+use super::hooks::{AccessPolicy, AuditSink, AuthLimiter, EndReason, note, session_hex};
 use super::host::{Host, InputJob};
 use super::incoming::{
     Admission, CodeState, Command, FromSession, Incoming, SessionOptions, Shared, ToSession,
 };
 use super::limits::{AuthKind, Caller};
-use super::policy::{ActiveSession, Decision, decide};
+use super::policy::{ActiveSession, Decision, ReplaceReason, decide};
 use crate::auth_store::{self, StoredSecondFactor};
 use crate::router::{LocalId, Owner, Route, Router};
 use crate::signal::{SendError, SignalHandle, Status};
+use rapport_protocol::audit;
 
 type Pk = [u8; PUBLIC_KEY_LEN];
 /// A controller as the slot rules count it: device ID (signed login at the
@@ -94,6 +95,8 @@ struct Entry {
     abort: AbortHandle,
     device: String,
     controller_pk: Pk,
+    /// For the audit log.
+    peer: audit::Peer,
     phase: Phase,
     /// When it became active (UTC seconds); for the IPC status.
     active_since_s: Option<u64>,
@@ -294,10 +297,24 @@ impl Manager {
         };
         let pk = req.controller_pk.to_bytes();
         let device = env.from_device_id.clone();
+        // From the server, not verified (audit design §2.2).
+        let peer = audit::Peer::new(
+            &device,
+            &pk,
+            env.peer_context.as_ref().map(|c| c.controller_ip.as_str()),
+            env.peer_context
+                .as_ref()
+                .map(|c| c.controller_country.as_str()),
+        );
         if !self.deps.access.allows(&device, &pk) {
-            self.deps
-                .audit
-                .auth_failed(&req.session_id, &device, FailureKind::Protocol);
+            note(
+                &*self.deps.audit,
+                audit::Event::AuthFailed {
+                    session: session_hex(&req.session_id),
+                    controller: peer,
+                    kind: audit::FailKind::NotAllowed,
+                },
+            );
             self.reject(&env, ErrorCode::NotAllowed, 0);
             return;
         }
@@ -314,6 +331,7 @@ impl Manager {
             kind: AuthKind::Password,
         };
         if let Err(retry) = self.deps.limiter.admit(&caller, Instant::now()) {
+            self.deps.audit.refused();
             self.reject(&env, ErrorCode::RateLimited, retry);
             return;
         }
@@ -382,6 +400,7 @@ impl Manager {
         let task = Incoming {
             id,
             controller_device: device.clone(),
+            peer: peer.clone(),
             establish,
             record,
             second_factor,
@@ -409,6 +428,7 @@ impl Manager {
                 abort,
                 device,
                 controller_pk: pk,
+                peer,
                 phase: Phase::Establishing,
                 active_since_s: None,
             },
@@ -434,14 +454,30 @@ impl Manager {
             FromSession::Authenticated {
                 session,
                 controller_pk,
+                auth,
                 admit,
-            } => self.admit(session, controller_pk, admit),
+            } => self.admit(session, controller_pk, auth, admit),
             FromSession::Ended { session, reason } => {
-                // Failed authentications were logged as such already.
+                let used_input = self.shared.take_input(&session);
+                // Failed authentications were recorded as such already;
+                // only sessions that started end in the log.
                 if let Some(e) = self.sessions.remove(&session)
-                    && e.phase != Phase::Establishing
+                    && let Some(since) = e.active_since_s
                 {
-                    self.deps.audit.session_ended(&session, &e.device, reason);
+                    let mut used = vec![audit::Grant::View];
+                    if used_input {
+                        used.push(audit::Grant::Input);
+                    }
+                    note(
+                        &*self.deps.audit,
+                        audit::Event::SessionEnded {
+                            session: session_hex(&session),
+                            controller: e.peer,
+                            reason: reason.audit(),
+                            duration_s: now_s().saturating_sub(since),
+                            used,
+                        },
+                    );
                 }
                 self.router.remove_incoming(session.as_bytes());
             }
@@ -449,9 +485,19 @@ impl Manager {
     }
 
     /// Protocol §6.9 rule 3: who is in control once a session authenticated.
-    fn admit(&mut self, session: SessionId, controller_pk: Pk, admit: oneshot::Sender<Admission>) {
+    fn admit(
+        &mut self,
+        session: SessionId,
+        controller_pk: Pk,
+        auth: audit::AuthMethod,
+        admit: oneshot::Sender<Admission>,
+    ) {
         let now = Instant::now();
-        let Some(new_device) = self.sessions.get(&session).map(|e| e.device.clone()) else {
+        let Some((new_device, new_peer)) = self
+            .sessions
+            .get(&session)
+            .map(|e| (e.device.clone(), e.peer.clone()))
+        else {
             return;
         };
         let who = (new_device.clone(), controller_pk);
@@ -474,6 +520,25 @@ impl Manager {
                 })
                 .collect();
             let decision = decide(&controller_pk, &active);
+            // Recorded before anyone is replaced: a session that cannot be
+            // recorded does not start and replaces nobody (audit design
+            // §3.2). Under the arbiter lock, like the revocation.
+            if !matches!(decision, Decision::RejectInUse) {
+                let started = audit::Event::SessionStarted {
+                    session: session_hex(&session),
+                    controller: new_peer.clone(),
+                    auth,
+                    grants: vec![audit::Grant::View, audit::Grant::Input],
+                };
+                if self.deps.audit.record(started).is_err() {
+                    drop(a);
+                    if let Some(e) = self.sessions.get_mut(&session) {
+                        e.phase = Phase::Ending;
+                    }
+                    let _ = admit.send(Admission::RejectUnrecorded);
+                    return;
+                }
+            }
             let mut release = false;
             if let Decision::Replace(old) = &decision {
                 for (id, _) in old {
@@ -487,6 +552,14 @@ impl Manager {
         }
         match decision {
             Decision::RejectInUse => {
+                note(
+                    &*self.deps.audit,
+                    audit::Event::SessionRefused {
+                        session: session_hex(&session),
+                        controller: new_peer,
+                        reason: audit::RefuseReason::InUseByOther,
+                    },
+                );
                 if let Some(e) = self.sessions.get_mut(&session) {
                     e.phase = Phase::Ending;
                 }
@@ -505,14 +578,26 @@ impl Manager {
                     e.active_since_s = Some(now_s());
                 }
                 let mut waits = Vec::new();
-                for (id, _reason) in old {
+                for (id, why) in old {
                     let Some(e) = self.sessions.get_mut(&id) else {
                         continue;
                     };
                     e.phase = Phase::Ending;
-                    self.deps
-                        .audit
-                        .control_switched(&id, &e.device, &session, &new_device);
+                    note(
+                        &*self.deps.audit,
+                        audit::Event::ControlSwitched {
+                            old_session: session_hex(&id),
+                            old_controller: e.peer.clone(),
+                            new_session: session_hex(&session),
+                            new_controller: new_peer.clone(),
+                            why: match why {
+                                ReplaceReason::Idle => audit::SwitchReason::Idle,
+                                ReplaceReason::SameController => {
+                                    audit::SwitchReason::SameController
+                                }
+                            },
+                        },
+                    );
                     let (done, wait) = oneshot::channel();
                     // Unbounded: cannot be crowded out (review M2). If the
                     // task is gone or does not answer, it is stopped.

@@ -9,6 +9,7 @@ use rapport_protocol::v1::{
 
 use super::*;
 use crate::auth_store::tests::code_at;
+use crate::sessions::hooks::MemoryAudit;
 use crate::signal::InviteSource;
 use crate::tests::MemIds;
 use rapport_session::establish::SecondFactor;
@@ -24,6 +25,7 @@ struct Fixture {
     key: IdentityKey,
     ids: Arc<MemIds>,
     invite: Arc<InviteFile>,
+    audit: Arc<MemoryAudit>,
     s: Settings,
 }
 
@@ -36,7 +38,8 @@ impl Fixture {
         let ids = Arc::new(MemIds::default());
         ids.set_device_id(Some(ID.into())).unwrap();
         let invite = Arc::new(InviteFile::new(None, dir.path().join("agent.toml")));
-        let s = Self::open(&store, &key, &ids, &invite, &file);
+        let audit = Arc::new(MemoryAudit::default());
+        let s = Self::open(&store, &key, &ids, &invite, &file).with_audit(audit.clone());
         Self {
             _dir: dir,
             file,
@@ -44,6 +47,7 @@ impl Fixture {
             key,
             ids,
             invite,
+            audit,
             s,
         }
     }
@@ -66,7 +70,8 @@ impl Fixture {
 
     /// As after an agent restart.
     fn reopen(&mut self) {
-        self.s = Self::open(&self.store, &self.key, &self.ids, &self.invite, &self.file);
+        self.s = Self::open(&self.store, &self.key, &self.ids, &self.invite, &self.file)
+            .with_audit(self.audit.clone());
     }
 
     fn call(&self, body: Body, now: u64) -> Reply {
@@ -499,6 +504,7 @@ fn secrets_never_reach_the_log() {
         .finish();
     let mut secrets: Vec<String> = vec![PW.into(), PW2.into(), WRONG.into(), INVITE.into()];
     let mut replies = String::new();
+    let mut audited = String::new();
     tracing::subscriber::with_default(subscriber, || {
         let f = Fixture::new();
         let mut log = |r: &Reply| replies.push_str(&format!("{r:?}\n"));
@@ -550,12 +556,15 @@ fn secrets_never_reach_the_log() {
             }),
             T,
         ));
+        audited = format!("{:?}", f.audit.events());
     });
+    assert!(audited.contains("InviteCodeSet"), "{audited}");
     let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     assert!(logged.contains("settings:"), "nothing captured: {logged}");
     for s in &secrets {
         assert!(!logged.contains(s.as_str()), "logged a secret: {logged}");
         assert!(!replies.contains(s.as_str()), "secret in Debug: {replies}");
+        assert!(!audited.contains(s.as_str()), "secret audited: {audited}");
     }
 }
 
@@ -572,4 +581,112 @@ async fn the_no_password_notice_is_due_once() {
     f.reopen();
     ok(&f.set_pw("", PW, T));
     assert!(!open(&f).no_password_notice_due().await);
+}
+
+/// Audit design §2.1: every change is recorded, without its secrets.
+#[test]
+fn changes_are_recorded() {
+    use rapport_protocol::audit::{Event, PasswordHow};
+    let f = Fixture::new();
+    ok(&f.set_pw("", PW, T));
+    ok(&f.set_pw(PW, PW2, T));
+    ok(&f.s.handle(
+        Body::SetPassword(SetPassword {
+            current_password: String::new(),
+            new_password: PW.into(),
+        }),
+        true,
+        T,
+    ));
+    let (id, good) = f.begin_ok(T);
+    assert!(matches!(
+        f.confirm(&id, &good, T),
+        Ok(Body::RecoveryCodes(_))
+    ));
+    assert!(matches!(
+        f.call(
+            Body::RegenerateRecoveryCodes(RegenerateRecoveryCodes {
+                current_password: PW.into(),
+            }),
+            T,
+        ),
+        Ok(Body::RecoveryCodes(_))
+    ));
+    ok(&f.call(
+        Body::TotpDisable(TotpDisable {
+            current_password: PW.into(),
+        }),
+        T,
+    ));
+    ok(&f.call(
+        Body::SetInviteCode(SetInviteCode {
+            invite_code: "6666-7777-8888-9999".into(),
+        }),
+        T,
+    ));
+    for _ in 0..MAX_FAILURES {
+        let _ = f.set_pw("wrong password here", PW2, T);
+    }
+    assert_eq!(
+        f.audit.events(),
+        vec![
+            Event::PasswordSet {
+                how: PasswordHow::First
+            },
+            Event::PasswordSet {
+                how: PasswordHow::Change
+            },
+            Event::PasswordSet {
+                how: PasswordHow::ElevatedReset
+            },
+            Event::TotpEnabled {},
+            Event::RecoveryCodesRegenerated { count: 10 },
+            Event::TotpDisabled {},
+            Event::InviteCodeSet {},
+            Event::SettingsLocked { duration_s: LOCK_S },
+        ]
+    );
+}
+
+/// `GetAuditLog` reads the log and is not a change (audit design §5.2).
+#[test]
+fn the_audit_log_is_read_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(crate::audit::AuditLog::open(
+        &dir.path().join("audit"),
+        &dir.path().join("audit-head.toml"),
+        rapport_protocol::audit::Retention::DEFAULT,
+        "test",
+    ));
+    let f = Fixture::new();
+    let s = Fixture::open(&f.store, &f.key, &f.ids, &f.invite, &f.file).with_audit(log);
+    ok(&s.handle(
+        Body::SetPassword(SetPassword {
+            current_password: String::new(),
+            new_password: PW.into(),
+        }),
+        false,
+        T,
+    ));
+    let watch = s.subscribe();
+    let r = s.handle(
+        Body::GetAuditLog(rapport_protocol::v1::GetAuditLog {
+            before_seq: 0,
+            limit: 10,
+        }),
+        false,
+        T,
+    );
+    let Ok(Body::AuditLogPage(page)) = r else {
+        panic!("{r:?}");
+    };
+    // agent_started, password_set: newest first.
+    assert_eq!(page.lines.len(), 2);
+    let newest = rapport_protocol::audit::Record::parse(&page.lines[0]).unwrap();
+    assert!(matches!(
+        newest.event,
+        rapport_protocol::audit::Event::PasswordSet { .. }
+    ));
+    assert!(!String::from_utf8_lossy(&page.lines[0]).contains(PW));
+    assert!(!watch.has_changed().unwrap());
 }
