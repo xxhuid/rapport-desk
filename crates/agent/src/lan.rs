@@ -387,6 +387,22 @@ impl LanSession<'_> {
                     ));
                     println!("  session started, streaming display #{display_id}");
                 }
+                // The LAN test has no signaling, so no ICE restart: the
+                // session waits up to 30 s for the path to come back by itself.
+                AgentAction::Interrupted => {
+                    self.media = None;
+                    println!("  connection interrupted, waiting (up to 30 s)");
+                }
+                AgentAction::Resumed => {
+                    let m = self.pipeline.subscribe(
+                        self.session.active_display(),
+                        self.limits,
+                        Instant::now(),
+                    );
+                    m.request_keyframe();
+                    self.media = Some(m);
+                    println!("  connection back, streaming again");
+                }
                 AgentAction::SelectDisplay(id) => {
                     if let Some(m) = &self.media {
                         m.select_display(id);
