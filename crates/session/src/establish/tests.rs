@@ -889,3 +889,460 @@ fn debug_output_has_no_secrets() {
     assert!(!text.contains("654321"));
     assert!(!text.contains("horse"));
 }
+
+// ---------------------------------------------------------------------------
+// DEVICE (docs/stage2-trusted-devices-design.md §2, §10)
+// ---------------------------------------------------------------------------
+
+const TRUSTED: &[AuthMethod] = &[AuthMethod::AuthDevice, AuthMethod::AuthOpaque];
+
+struct DevicePair {
+    now: Instant,
+    agent: AgentEstablish,
+    ctl: ControllerEstablish,
+    ctl_key: IdentityKey,
+    counter: Counter,
+}
+
+/// Request (C offers `preferred`) → A accepts with `method` → C has the
+/// accept, with the agent key pinned.
+fn device_connect_with(
+    ctl_key: IdentityKey,
+    claimed_pk: &PublicKey,
+    preferred: &[AuthMethod],
+    method: AuthMethod,
+    totp: bool,
+) -> DevicePair {
+    let now = Instant::now();
+    let sid = SessionId::random().unwrap();
+    let (mut ctl, req) =
+        ControllerEstablish::with_preferred_auth(sid, claimed_pk, DEVICE_ID, version(), preferred);
+    let incoming = IncomingRequest::parse(sid.as_bytes(), &req, PROTOCOL_MAJOR, DEVICE_ID).unwrap();
+    let (agent, accept) = AgentEstablish::accept_with(
+        now,
+        &incoming,
+        &agent_key().public_key(),
+        version(),
+        method,
+        totp,
+    )
+    .unwrap();
+    assert_eq!(agent.method(), method);
+    let accepted = ctl
+        .on_accept(&accept, Some(&agent_key().public_key()), PROTOCOL_MAJOR)
+        .unwrap();
+    assert_eq!(accepted.method, method);
+    DevicePair {
+        now,
+        agent,
+        ctl,
+        ctl_key,
+        counter: Counter::default(),
+    }
+}
+
+fn device_connect() -> DevicePair {
+    let key = IdentityKey::generate().unwrap();
+    let pk = key.public_key();
+    device_connect_with(key, &pk, TRUSTED, AuthMethod::AuthDevice, false)
+}
+
+impl DevicePair {
+    /// DeviceAuth1 → DeviceAuth2 → C's result.
+    fn run_until_auth3(&mut self) -> DeviceAuthenticated {
+        let d1 = self.ctl.start_device().unwrap();
+        let d2 = self
+            .agent
+            .on_device_auth1(self.now, &agent_key(), &d1, self.counter.begin())
+            .unwrap();
+        self.ctl
+            .on_device_auth2(&d2, &self.ctl_key, offer())
+            .unwrap()
+    }
+
+    /// Feeds DeviceAuth3 and the sealed offer to A, checked against
+    /// `trusted`.
+    fn finish(
+        &mut self,
+        trusted: &PublicKey,
+        auth3: &[u8],
+        sealed: &[Sealed],
+    ) -> Result<AgentProgress> {
+        self.agent.on_device_auth3(self.now, trusted, auth3)?;
+        let mut last = Ok(AgentProgress::NeedMore);
+        for s in sealed {
+            last = self.agent.on_sealed(self.now, NOW_S, s, None);
+            if last.is_err() {
+                break;
+            }
+        }
+        last
+    }
+}
+
+#[test]
+fn device_handshake_succeeds_without_password_or_proof() {
+    let mut p = device_connect();
+    let c = p.run_until_auth3();
+    assert_eq!(c.agent_pk, agent_key().public_key());
+    assert_eq!(
+        c.sealed.len(),
+        1,
+        "only the Offer: no ControllerProof, no TOTP"
+    );
+    let trusted = p.ctl_key.public_key();
+    let mut a = authenticated(p.finish(&trusted, &c.device_auth3, &c.sealed));
+    assert_eq!(a.method, AuthMethod::AuthDevice);
+    assert_eq!(a.controller_pk, trusted);
+    assert_eq!(a.offer, offer());
+    assert_eq!(p.counter.get(), (1, 1), "counted, then withdrawn");
+
+    // The sealed channel works both ways.
+    let answer = a
+        .channel
+        .seal(sealed_payload::Body::Answer(offer()))
+        .unwrap();
+    let mut ctl_channel = c.channel;
+    assert_eq!(
+        ctl_channel.open(&answer).unwrap(),
+        sealed_payload::Body::Answer(offer())
+    );
+}
+
+#[test]
+fn device_takes_no_second_factor_even_with_totp_on() {
+    let key = IdentityKey::generate().unwrap();
+    let pk = key.public_key();
+    let mut p = device_connect_with(key, &pk, TRUSTED, AuthMethod::AuthDevice, true);
+    let c = p.run_until_auth3();
+    authenticated(p.finish(&pk, &c.device_auth3, &c.sealed));
+}
+
+#[test]
+fn agent_rejects_tampered_device_auth3() {
+    for field in 0..2 {
+        let mut p = device_connect();
+        let c = p.run_until_auth3();
+        let mut m = DeviceAuth3::decode(c.device_auth3.as_slice()).unwrap();
+        if field == 0 {
+            m.signature[5] ^= 1;
+        } else {
+            m.confirm_mac[0] ^= 1;
+        }
+        let trusted = p.ctl_key.public_key();
+        failed_as(
+            p.finish(&trusted, &m.encode_to_vec(), &c.sealed),
+            FailureKind::Proof,
+        );
+        assert_eq!(p.counter.get(), (1, 0), "the failure stays counted");
+        // Nothing is accepted afterwards.
+        failed_as(
+            p.agent.on_sealed(p.now, NOW_S, &c.sealed[0], None),
+            FailureKind::Proof,
+        );
+    }
+}
+
+#[test]
+fn relay_using_the_owners_key_cannot_sign() {
+    // The relay names the trusted controller's key but holds another one.
+    let owner = IdentityKey::generate().unwrap();
+    let attacker = IdentityKey::generate().unwrap();
+    let mut p = device_connect_with(
+        attacker,
+        &owner.public_key(),
+        TRUSTED,
+        AuthMethod::AuthDevice,
+        false,
+    );
+    let c = p.run_until_auth3();
+    failed_as(
+        p.finish(&owner.public_key(), &c.device_auth3, &c.sealed),
+        FailureKind::Proof,
+    );
+    assert_eq!(p.counter.get(), (1, 0));
+}
+
+#[test]
+fn replayed_device_auth3_from_another_session_fails() {
+    let key = IdentityKey::generate().unwrap();
+    let pk = key.public_key();
+    let mut first = device_connect_with(
+        IdentityKey::from_secret_bytes(key.to_secret_bytes().as_slice()).unwrap(),
+        &pk,
+        TRUSTED,
+        AuthMethod::AuthDevice,
+        false,
+    );
+    let old = first.run_until_auth3();
+    authenticated(first.finish(&pk, &old.device_auth3, &old.sealed));
+
+    let mut second = device_connect_with(key, &pk, TRUSTED, AuthMethod::AuthDevice, false);
+    let _ = second.run_until_auth3();
+    failed_as(
+        second
+            .agent
+            .on_device_auth3(second.now, &pk, &old.device_auth3),
+        FailureKind::Proof,
+    );
+}
+
+#[test]
+fn controller_rejects_tampered_or_impostor_device_auth2() {
+    for case in 0..4 {
+        let mut p = device_connect();
+        let d1 = p.ctl.start_device().unwrap();
+        let d2 = p
+            .agent
+            .on_device_auth1(p.now, &agent_key(), &d1, p.counter.begin())
+            .unwrap();
+        let mut m = DeviceAuth2::decode(d2.as_slice()).unwrap();
+        match case {
+            0 => m.signature[0] ^= 1,
+            1 => m.confirm_mac[3] ^= 1,
+            2 => m.ephemeral_pk[1] ^= 1,
+            _ => {
+                // Signed by an agent key other than the pinned one.
+                let other = IdentityKey::generate().unwrap();
+                m.signature = rapport_crypto::identity::sign_transcript(
+                    &other,
+                    TranscriptSignature::DeviceAuthAgent,
+                    &rapport_crypto::Transcript::new(p.ctl.session_id(), b"x", b"y")
+                        .unwrap()
+                        .hash(),
+                )
+                .to_bytes()
+                .to_vec();
+            }
+        }
+        failed_as(
+            p.ctl
+                .on_device_auth2(&m.encode_to_vec(), &p.ctl_key, offer()),
+            FailureKind::Proof,
+        );
+    }
+    // Malformed bytes.
+    let mut p = device_connect();
+    p.ctl.start_device().unwrap();
+    let r = p.ctl.on_device_auth2(&[0xff, 0xff], &p.ctl_key, offer());
+    assert!(matches!(r, Err(f) if f.code == ErrorCode::MalformedMessage));
+}
+
+#[test]
+fn bad_controller_ephemeral_key_fails_and_stays_counted() {
+    for e in [vec![0u8; 32], vec![1u8; 31], Vec::new()] {
+        let mut p = device_connect();
+        let d1 = DeviceAuth1 { ephemeral_pk: e }.encode_to_vec();
+        failed_as(
+            p.agent
+                .on_device_auth1(p.now, &agent_key(), &d1, p.counter.begin()),
+            FailureKind::Protocol,
+        );
+        assert_eq!(p.counter.get(), (1, 0));
+    }
+}
+
+#[test]
+fn relay_switching_the_method_fails() {
+    // A chose DEVICE; the relay rewrites ConnectAccept to OPAQUE. C asks
+    // for a password, but A expects DeviceAuth1 and the transcripts differ.
+    let key = IdentityKey::generate().unwrap();
+    let pk = key.public_key();
+    let now = Instant::now();
+    let sid = SessionId::random().unwrap();
+    let (mut ctl, req) =
+        ControllerEstablish::with_preferred_auth(sid, &pk, DEVICE_ID, version(), TRUSTED);
+    let incoming = IncomingRequest::parse(sid.as_bytes(), &req, PROTOCOL_MAJOR, DEVICE_ID).unwrap();
+    let (mut agent, accept) = AgentEstablish::accept_with(
+        now,
+        &incoming,
+        &agent_key().public_key(),
+        version(),
+        AuthMethod::AuthDevice,
+        false,
+    )
+    .unwrap();
+    let mut forged = ConnectAccept::decode(accept.as_slice()).unwrap();
+    forged.auth_method = AuthMethod::AuthOpaque.into();
+    ctl.on_accept(
+        &forged.encode_to_vec(),
+        Some(&agent_key().public_key()),
+        PROTOCOL_MAJOR,
+    )
+    .unwrap();
+    let ke1 = ctl.start_password(PASSWORD).unwrap();
+    failed_as(
+        agent.on_ke1(now, &record(), &ke1, Counter::default().begin()),
+        FailureKind::Protocol,
+    );
+
+    // A chose OPAQUE; the relay rewrites it to DEVICE.
+    let (mut ctl, req) =
+        ControllerEstablish::with_preferred_auth(sid, &pk, DEVICE_ID, version(), TRUSTED);
+    let incoming = IncomingRequest::parse(sid.as_bytes(), &req, PROTOCOL_MAJOR, DEVICE_ID).unwrap();
+    let (mut agent, accept) =
+        AgentEstablish::accept(now, &incoming, &agent_key().public_key(), version(), false)
+            .unwrap();
+    let mut forged = ConnectAccept::decode(accept.as_slice()).unwrap();
+    forged.auth_method = AuthMethod::AuthDevice.into();
+    ctl.on_accept(
+        &forged.encode_to_vec(),
+        Some(&agent_key().public_key()),
+        PROTOCOL_MAJOR,
+    )
+    .unwrap();
+    let d1 = ctl.start_device().unwrap();
+    failed_as(
+        agent.on_device_auth1(now, &agent_key(), &d1, Counter::default().begin()),
+        FailureKind::Protocol,
+    );
+}
+
+#[test]
+fn controller_refuses_methods_it_did_not_offer_or_cannot_check() {
+    let key = IdentityKey::generate().unwrap();
+    let accept = |method: AuthMethod| {
+        ConnectAccept {
+            agent_pk: agent_key().public_key().to_bytes().to_vec(),
+            version: Some(version()),
+            auth_method: method.into(),
+        }
+        .encode_to_vec()
+    };
+    let pinned = agent_key().public_key();
+    // Offered OPAQUE only; the agent picks DEVICE.
+    let (mut ctl, _) = ControllerEstablish::new(&key.public_key(), DEVICE_ID, version()).unwrap();
+    let r = ctl.on_accept(
+        &accept(AuthMethod::AuthDevice),
+        Some(&pinned),
+        PROTOCOL_MAJOR,
+    );
+    assert!(
+        matches!(r, Err(ControllerFailure::Other(f)) if f.code == ErrorCode::AuthMethodUnavailable)
+    );
+    // DEVICE offered, but nothing pinned to check the agent's signature.
+    let sid = SessionId::random().unwrap();
+    let (mut ctl, _) = ControllerEstablish::with_preferred_auth(
+        sid,
+        &key.public_key(),
+        DEVICE_ID,
+        version(),
+        TRUSTED,
+    );
+    let r = ctl.on_accept(&accept(AuthMethod::AuthDevice), None, PROTOCOL_MAJOR);
+    assert!(
+        matches!(r, Err(ControllerFailure::Other(f)) if f.code == ErrorCode::AuthMethodUnavailable)
+    );
+    // SPAKE2 is not implemented.
+    let (mut ctl, _) = ControllerEstablish::with_preferred_auth(
+        sid,
+        &key.public_key(),
+        DEVICE_ID,
+        version(),
+        TRUSTED,
+    );
+    let r = ctl.on_accept(
+        &accept(AuthMethod::AuthSpake2),
+        Some(&pinned),
+        PROTOCOL_MAJOR,
+    );
+    assert!(
+        matches!(r, Err(ControllerFailure::Other(f)) if f.code == ErrorCode::AuthMethodUnavailable)
+    );
+}
+
+#[test]
+fn agent_refuses_device_to_a_controller_that_did_not_offer_it() {
+    let key = IdentityKey::generate().unwrap();
+    let (ctl, req) = ControllerEstablish::new(&key.public_key(), DEVICE_ID, version()).unwrap();
+    let incoming =
+        IncomingRequest::parse(ctl.session_id().as_bytes(), &req, PROTOCOL_MAJOR, DEVICE_ID)
+            .unwrap();
+    let r = AgentEstablish::accept_with(
+        Instant::now(),
+        &incoming,
+        &agent_key().public_key(),
+        version(),
+        AuthMethod::AuthDevice,
+        false,
+    );
+    assert!(matches!(r, Err(f) if f.code == ErrorCode::AuthMethodUnavailable));
+    // SPAKE2 is not implemented on A either: a local error.
+    let r = AgentEstablish::accept_with(
+        Instant::now(),
+        &incoming,
+        &agent_key().public_key(),
+        version(),
+        AuthMethod::AuthSpake2,
+        false,
+    );
+    assert!(matches!(r, Err(f) if f.kind == FailureKind::Local));
+}
+
+#[test]
+fn device_messages_out_of_order_fail() {
+    // DeviceAuth3 before DeviceAuth1.
+    let mut p = device_connect();
+    let pk = p.ctl_key.public_key();
+    failed_as(
+        p.agent.on_device_auth3(p.now, &pk, &[]),
+        FailureKind::Protocol,
+    );
+
+    // Sealed before DeviceAuth3; DeviceAuth1 twice.
+    let mut p = device_connect();
+    let c = p.run_until_auth3();
+    failed_as(
+        p.agent.on_sealed(p.now, NOW_S, &c.sealed[0], None),
+        FailureKind::Protocol,
+    );
+    let mut p = device_connect();
+    let d1 = p.ctl.start_device().unwrap();
+    p.agent
+        .on_device_auth1(p.now, &agent_key(), &d1, p.counter.begin())
+        .unwrap();
+    failed_as(
+        p.agent
+            .on_device_auth1(p.now, &agent_key(), &d1, p.counter.begin()),
+        FailureKind::Protocol,
+    );
+
+    // C: password when DEVICE was accepted, DEVICE when OPAQUE was.
+    let mut p = device_connect();
+    auth_failed(p.ctl.start_password(PASSWORD));
+    let mut p = connect(false);
+    auth_failed(p.ctl.start_device());
+}
+
+#[test]
+fn device_times_out() {
+    let mut p = device_connect();
+    let d1 = p.ctl.start_device().unwrap();
+    failed_as(
+        p.agent
+            .on_device_auth1(p.now + AUTH_TIMEOUT, &agent_key(), &d1, p.counter.begin()),
+        FailureKind::Timeout,
+    );
+}
+
+#[test]
+fn local_key_mismatches_are_local_faults() {
+    // A passes a device key other than the one in ConnectAccept.
+    let mut p = device_connect();
+    let d1 = p.ctl.start_device().unwrap();
+    let other = IdentityKey::generate().unwrap();
+    let f = p
+        .agent
+        .on_device_auth1(p.now, &other, &d1, p.counter.begin())
+        .unwrap_err();
+    assert_eq!((f.code, f.kind), (ErrorCode::Internal, FailureKind::Local));
+
+    // A passes a trusted key other than the request's.
+    let mut p = device_connect();
+    let c = p.run_until_auth3();
+    let f = p
+        .agent
+        .on_device_auth3(p.now, &other.public_key(), &c.device_auth3)
+        .unwrap_err();
+    assert_eq!((f.code, f.kind), (ErrorCode::Internal, FailureKind::Local));
+}
