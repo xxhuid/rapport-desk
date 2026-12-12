@@ -247,6 +247,16 @@ impl Ui {
         }
     }
 
+    /// The settings live in the client: say so when it cannot be started,
+    /// rather than leave the click without effect.
+    fn no_client(&mut self) {
+        let l = &self.ctx.localizer;
+        let title = l.format("agent-notice-no-client-title", None);
+        let text = l.format("agent-notice-no-client", None);
+        self.balloon_opens_settings = false;
+        self.balloon(&title, &text, true);
+    }
+
     fn end_sessions(&self) {
         for (id, _) in &self.view.sessions {
             let _ = self.ctx.commands.send(ShellCommand::EndSession(*id));
@@ -298,7 +308,11 @@ impl Ui {
                 }
             }
             ID_DISCONNECT | ID_BUTTON => self.end_sessions(),
-            ID_SETTINGS => open_settings(self.hwnd),
+            ID_SETTINGS => {
+                if !open_settings(self.hwnd) {
+                    self.no_client();
+                }
+            }
             ID_LOGS => {
                 let _ = std::fs::create_dir_all(&self.ctx.logs_dir);
                 let (op, path) = (wide("open"), wide(&self.ctx.logs_dir.to_string_lossy()));
@@ -343,17 +357,18 @@ impl Ui {
 
 /// Starts the client on its remote access settings page; a client already
 /// running switches to that page instead (unattended design §2.1).
-fn open_settings(hwnd: HWND) {
+/// `false` if the client is missing or would not start.
+fn open_settings(hwnd: HWND) -> bool {
     let client = match std::env::current_exe() {
         Ok(exe) => exe.with_file_name(CLIENT_EXE),
         Err(e) => {
             tracing::warn!("cannot find the client: {e}");
-            return;
+            return false;
         }
     };
     if !client.is_file() {
         tracing::warn!("no {CLIENT_EXE} next to the agent");
-        return;
+        return false;
     }
     let (op, file, args) = (
         wide("open"),
@@ -374,7 +389,9 @@ fn open_settings(hwnd: HWND) {
     // Values above 32 mean success.
     if r as usize <= 32 {
         tracing::warn!("cannot start the client ({})", r as usize);
+        return false;
     }
+    true
 }
 
 fn copy_text(hwnd: HWND, text: &str) {
@@ -431,8 +448,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_TRAY if lp as u32 == NIN_BALLOONUSERCLICK => {
-            if let Some((true, main)) = with_ui(|ui| (ui.balloon_opens_settings, ui.hwnd)) {
-                open_settings(main);
+            if let Some((true, main)) = with_ui(|ui| (ui.balloon_opens_settings, ui.hwnd))
+                && !open_settings(main)
+            {
+                with_ui(|ui| ui.no_client());
             }
             0
         }
