@@ -347,3 +347,54 @@ fn long_text_is_split_below_the_size_limit() {
             .all(|p| p.data.len() < rapport_protocol::MAX_MESSAGE_BYTES)
     );
 }
+
+#[test]
+fn path_reports_flow_both_ways_and_bad_ones_are_dropped() {
+    use rapport_protocol::v1::{PathReport, PathType};
+    let now = Instant::now();
+    let (mut c, mut a, _) = handshake(now, vec![Permission::View]);
+    let report = |path: PathType, region: &str| PathReport {
+        path: path as i32,
+        relay_region: region.into(),
+        rtt_ms: 120,
+        loss_permille: 3,
+        bitrate_kbps: 5000,
+    };
+    // Due right away, then every interval.
+    assert!(a.path_report_due(now));
+    assert!(!a.path_report_due(now + Duration::from_secs(1)));
+    assert!(c.path_report_due(now));
+    let sent = a.path_report(report(PathType::PathRelayTls, "usw"));
+    let ev = to_controller(&mut c, now, &[AgentAction::Send(sent)]);
+    assert_eq!(
+        ev,
+        vec![ControllerEvent::PeerPath(report(
+            PathType::PathRelayTls,
+            "usw"
+        ))]
+    );
+    assert_eq!(
+        c.peer_path().map(|r| r.path),
+        Some(PathType::PathRelayTls as i32)
+    );
+    // A bad region is dropped without ending anything; the last good one stays.
+    let bad = a.path_report(report(PathType::PathRelayUdp, "US-West"));
+    assert!(to_controller(&mut c, now, &[AgentAction::Send(bad)]).is_empty());
+    assert_eq!(c.peer_path().map(|r| r.relay_region.as_str()), Some("usw"));
+    // The other way.
+    let o = c.path_report(report(PathType::PathDirectV4, ""));
+    assert!(a.on_control(now, &o.data).unwrap().is_empty());
+    assert_eq!(
+        a.peer_path().map(|r| r.path),
+        Some(PathType::PathDirectV4 as i32)
+    );
+}
+
+#[test]
+fn no_path_report_before_the_session_starts() {
+    let now = Instant::now();
+    let mut c = ControllerSession::new(now, vec![Permission::View], 1);
+    let mut a = agent(now, vec![Permission::View]);
+    assert!(!c.path_report_due(now));
+    assert!(!a.path_report_due(now));
+}

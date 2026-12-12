@@ -30,14 +30,16 @@ registration = "invite"
 # section 4), mode 0400, owner 65532; never committed.
 secret_files = ["/run/secrets/turn_secret"]
 
-# coturn is a later step of milestones 2.13; until then no relay servers are
-# offered. Add them then, for example:
+# Relay servers handed to both sides of a session (deploy/README.md section
+# 13.5). Without any, computers on different networks cannot connect.
+# `region`: 1-16 lowercase letters and digits, shown in the client.
 # [[turn.servers]]
 # region = "usw"
 # urls = [
+#     "stun:turn.example.com:3478",
 #     "turn:turn.example.com:3478?transport=udp",
 #     "turn:turn.example.com:3478?transport=tcp",
-#     "turns:turn.example.com:443?transport=tcp",
+#     "turns:turn.example.com:5349?transport=tcp",
 # ]
 
 # Limits: defaults (docs/protocol.md §11, docs/security.md §6.1).

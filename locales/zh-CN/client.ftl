@@ -62,11 +62,33 @@ toolbar-quality = { $mode ->
 stats-summary = { $width } × { $height } · { $fps } 帧/秒 · { $rtt ->
         [none] 往返 –
        *[other] 往返 { $rtt } 毫秒
+    }{ $loss ->
+        [none] {""}
+       *[other] {" · "}丢包 { NUMBER($loss, maximumFractionDigits: 1) }%
     } · { $decoder ->
         [hw] 硬件解码
        *[sw] 软件解码
     }
 notice-secure-desktop = 被控端正在显示 UAC 提示或登录界面，暂时无法远程查看或操作，请在被控端本机处理。处理完画面会自动恢复。
+path-lan = 局域网
+path-direct-v6 = 直连 · IPv6
+path-direct-v4 = 直连 · IPv4
+path-relay = 中继 · { $region } · { $transport ->
+        [tcp] TCP
+        [tls] TLS
+       *[udp] UDP
+    }
+path-relay-no-region = 中继 · { $transport ->
+        [tcp] TCP
+        [tls] TLS
+       *[udp] UDP
+    }
+# 中继地域代码（信令配置 `[[turn.servers]] region`）对应的名称；没有列出的代码直接显示代码本身。
+region-usw = 美国西部
+region-use = 美国东部
+region-hk = 香港
+region-eu = 欧洲
+
 stats-waiting = 正在等待画面…
 
 connect-failed-title = 无法连接

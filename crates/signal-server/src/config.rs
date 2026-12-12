@@ -295,6 +295,8 @@ pub enum ConfigError {
     NoServerId,
     #[error("TURN server {0} lists no URLs")]
     NoTurnUrls(String),
+    #[error("TURN server region {0:?}: use 1 to 16 lowercase letters and digits")]
+    BadTurnRegion(String),
     #[error("limits.{0}: {1}")]
     BadLimit(&'static str, &'static str),
 }
@@ -340,6 +342,16 @@ impl Config {
         }
         if let Some(s) = file.turn.servers.iter().find(|s| s.urls.is_empty()) {
             return Err(ConfigError::NoTurnUrls(s.region.clone()));
+        }
+        // Clients drop path reports whose region is not such a code
+        // (`docs/stage2-ice-recovery-design.md` §4.3).
+        let region_ok = |r: &str| {
+            (1..=16).contains(&r.len())
+                && r.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        };
+        if let Some(s) = file.turn.servers.iter().find(|s| !region_ok(&s.region)) {
+            return Err(ConfigError::BadTurnRegion(s.region.clone()));
         }
         file.limits.validate()?;
         Ok(Self {
@@ -447,6 +459,33 @@ mod tests {
         assert_eq!(cfg.registration, RegistrationMode::Invite);
         assert_eq!(cfg.turn_servers.len(), 1);
         assert!(!format!("{cfg:?}").contains("\"k\""));
+    }
+
+    #[test]
+    fn turn_regions_must_be_short_lowercase_codes() {
+        let load = |region: &str| {
+            let file: FileConfig = toml::from_str(&format!(
+                r#"
+                database = "signal.db"
+                server_id = "s1"
+                [turn]
+                secret_files = ["/run/secrets/turn"]
+                [[turn.servers]]
+                region = "{region}"
+                urls = ["stun:turn.example.com:3478"]
+                "#
+            ))
+            .expect("valid TOML");
+            Config::from_file(file, TurnSecret::new(b"k".to_vec()))
+        };
+        assert!(load("usw").is_ok());
+        assert!(load("hk2").is_ok());
+        for bad in ["", "USW", "us-west", "abcdefghijklmnopq"] {
+            assert!(
+                matches!(load(bad), Err(ConfigError::BadTurnRegion(_))),
+                "{bad:?}"
+            );
+        }
     }
 
     /// The shipped files must stay loadable as the configuration evolves.

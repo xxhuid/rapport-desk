@@ -62,11 +62,33 @@ toolbar-quality = { $mode ->
 stats-summary = { $width } × { $height } · { $fps } fps · { $rtt ->
         [none] RTT –
        *[other] RTT { $rtt } ms
+    }{ $loss ->
+        [none] {""}
+       *[other] {" · "}loss { NUMBER($loss, maximumFractionDigits: 1) }%
     } · { $decoder ->
         [hw] hardware decoding
        *[sw] software decoding
     }
 notice-secure-desktop = The remote computer is showing a UAC prompt or the sign-in screen, which cannot be viewed or controlled remotely yet. Someone at that computer has to handle it; the picture comes back on its own afterwards.
+path-lan = LAN
+path-direct-v6 = Direct · IPv6
+path-direct-v4 = Direct · IPv4
+path-relay = Relay · { $region } · { $transport ->
+        [tcp] TCP
+        [tls] TLS
+       *[udp] UDP
+    }
+path-relay-no-region = Relay · { $transport ->
+        [tcp] TCP
+        [tls] TLS
+       *[udp] UDP
+    }
+# Names of relay region codes (signaling `[[turn.servers]] region`); codes not listed are shown as they are.
+region-usw = US West
+region-use = US East
+region-hk = Hong Kong
+region-eu = Europe
+
 stats-waiting = Waiting for video…
 
 connect-failed-title = Could not connect

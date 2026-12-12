@@ -13,7 +13,8 @@ use rapport_controller::LocalSession;
 use rapport_crypto::SessionId;
 use rapport_input::MouseButton;
 use rapport_protocol::Channel;
-use rapport_protocol::v1::{ErrorCode, NoticeKind, Permission, QualityMode};
+use rapport_protocol::v1::{ErrorCode, NoticeKind, PathReport, PathType, Permission, QualityMode};
+use rapport_session::path::{PathLog, Rates, combined_path};
 use rapport_session::{ControllerEvent, ControllerSession};
 use rapport_transport::{Event, Peer};
 use serde::Serialize;
@@ -64,6 +65,41 @@ pub enum ToRender {
     Video(Vec<u8>),
     StreamHint(u32, u32),
     Rtt(Option<Duration>),
+    Path(PathView),
+}
+
+/// The path as the window shows it (design §4.4): the slower of ours and
+/// the agent's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathView {
+    /// `lan`, `direct-v6`, `direct-v4` or `relay`.
+    pub kind: &'static str,
+    /// For `relay`: `udp`, `tcp` or `tls`.
+    pub transport: Option<&'static str>,
+    /// `TurnServer.region` of the relay, empty when unknown.
+    pub region: String,
+    pub loss_permille: u32,
+}
+
+impl PathView {
+    pub fn new(path: PathType, region: String, loss_permille: u32) -> Option<Self> {
+        let (kind, transport) = match path {
+            PathType::Unspecified => return None,
+            PathType::PathLan => ("lan", None),
+            PathType::PathDirectV6 => ("direct-v6", None),
+            PathType::PathDirectV4 => ("direct-v4", None),
+            PathType::PathRelayUdp => ("relay", Some("udp")),
+            PathType::PathRelayTcp => ("relay", Some("tcp")),
+            PathType::PathRelayTls => ("relay", Some("tls")),
+        };
+        Some(Self {
+            kind,
+            transport,
+            region,
+            loss_permille,
+        })
+    }
 }
 
 /// Remote video size packed as `width << 32 | height`, shared with the
@@ -96,6 +132,7 @@ pub struct Stats {
     pub fps: f64,
     pub rtt_ms: Option<u64>,
     pub hardware_decode: bool,
+    pub path: Option<PathView>,
 }
 
 /// Handle kept in the client's session table while a session runs.
@@ -314,6 +351,8 @@ async fn net_loop(
     let mut sent_shapes: HashSet<u32> = HashSet::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut last_rtt = Instant::now();
+    let mut rates = Rates::default();
+    let mut path_log = PathLog::new(Instant::now());
     loop {
         tokio::select! {
             ev = events.recv() => {
@@ -447,6 +486,37 @@ async fn net_loop(
                 if last_rtt.elapsed() >= Duration::from_secs(1) {
                     last_rtt = Instant::now();
                     let _ = to_render.send(ToRender::Rtt(session.rtt()));
+                }
+                let now = Instant::now();
+                if session.path_report_due(now) {
+                    let s = peer.link_stats().await;
+                    let r = rates.update(
+                        now,
+                        s.bytes_received,
+                        s.video_packets_received,
+                        s.video_packets_lost,
+                    );
+                    if let (Some(path), Some((kbps, loss))) = (s.path, r) {
+                        let rtt = session.rtt().map(|d| d.as_millis()).or(path.rtt_ms.map(u128::from));
+                        let report = PathReport {
+                            path: path.path as i32,
+                            relay_region: path.relay_region,
+                            rtt_ms: rtt.map_or(0, |ms| u32::try_from(ms).unwrap_or(u32::MAX)),
+                            loss_permille: loss,
+                            bitrate_kbps: kbps,
+                        };
+                        let (shown, region) = combined_path(&report, session.peer_path());
+                        let mut logged = report.clone();
+                        (logged.path, logged.relay_region) = (shown as i32, region.clone());
+                        for line in path_log.record(now, &logged) {
+                            tracing::info!("{line}");
+                        }
+                        if let Some(v) = PathView::new(shown, region, loss) {
+                            let _ = to_render.send(ToRender::Path(v));
+                        }
+                        let o = session.path_report(report);
+                        let _ = peer.send(o.channel, &o.data).await;
+                    }
                 }
             }
         }

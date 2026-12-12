@@ -1,0 +1,22 @@
+# coturn on the optimized-route VPS (deploy/README.md section 13).
+services:
+  turn:
+    image: coturn/coturn:4.7
+    container_name: rapport-turn
+    restart: unless-stopped
+    # Host networking: the relay port range would otherwise need 200
+    # published ports, and coturn must see the real client addresses.
+    network_mode: host
+    command: ["-c", "/etc/coturn/turnserver.conf"]
+    volumes:
+      - /srv/rapport-turn/turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - /srv/rapport-turn/certs:/certs:ro
+    read_only: true
+    tmpfs:
+      - /var/tmp
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
