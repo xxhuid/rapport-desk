@@ -635,3 +635,63 @@ async fn an_ice_restart_naming_another_certificate_ends_the_session() {
         rapport_protocol::audit::EndReason::FingerprintMismatch
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_survives_a_lost_and_a_forged_signaling_message() {
+    // Review of PR #68, finding 1 and 3: once connected, signaling may
+    // lose a sealed message (a gap in `seq`), and a forged one is dropped
+    // instead of ending the session.
+    let (agent, url) = Agent::start(true).await;
+    let local = Local::start(&url).await;
+    let (mut s, mut signal, mut recovery) = recoverable(&local, &agent).await;
+
+    // Lost on the way: sealed, never delivered.
+    let lost = recovery
+        .seal_for_tests(sealed_payload::Body::IceEnd(Default::default()))
+        .unwrap();
+    // Forged: a later seq the agent has not seen, garbage inside.
+    let forged = rapport_protocol::v1::Sealed {
+        seq: lost.seq + 5,
+        ciphertext: vec![0; 64],
+    };
+    signal
+        .send(peer_envelope::Body::Sealed(forged), Vec::new())
+        .await
+        .unwrap();
+
+    recovery.begin(Instant::now());
+    assert!(
+        recovery
+            .tick(Instant::now(), &s.peer, &mut signal)
+            .await
+            .unwrap()
+    );
+    let msg = tokio::time::timeout(Duration::from_secs(10), signal.recv())
+        .await
+        .expect("answer in time")
+        .expect("session open");
+    assert!(
+        matches!(&msg, rapport_controller::Inbound::Envelope(e)
+            if matches!(e.body, Some(peer_envelope::Body::Sealed(_)))),
+        "{msg:?}"
+    );
+    recovery
+        .on_inbound(&s.peer, msg)
+        .await
+        .expect("answer accepted");
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.seen.clear();
+    while s.events.try_recv().is_ok() {}
+    let o = s
+        .session
+        .quality(rapport_protocol::v1::QualityMode::QualityAuto);
+    s.peer.send(o.channel, &o.data).await.unwrap();
+    s.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+    let ev = agent.audit.events();
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, rapport_protocol::audit::Event::SessionEnded { .. })),
+        "{ev:?}"
+    );
+}

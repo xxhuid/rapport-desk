@@ -503,7 +503,13 @@ async fn net_loop(
                     // decides (design §5.1).
                     Event::Disconnected => tracing::debug!("ICE disconnected"),
                     Event::Failed => {
-                        for e in session.interrupt(Instant::now()) {
+                        let evs = session.interrupt(Instant::now());
+                        if evs.is_empty() && session.recovering_since().is_none() {
+                            // Not started yet: nothing to recover (review of
+                            // PR #68, finding 4).
+                            return Some(Failure::with(Reason::ConnectionLost, "Failed"));
+                        }
+                        for e in evs {
                             ctx.on_liveness(&e, recovery).await;
                         }
                     }

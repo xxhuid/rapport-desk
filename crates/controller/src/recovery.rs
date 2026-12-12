@@ -40,11 +40,6 @@ pub struct Restarter {
     /// The agent's, from the sealed answer the session started with.
     agent_fp: [u8; 32],
     attempts: Option<Attempts>,
-    /// Offers sent and answers received in this recovery: the agent answers
-    /// each offer once, in order, so only the answer to the latest offer is
-    /// applied (an earlier one would carry the wrong ICE credentials).
-    offers: u32,
-    answers: u32,
 }
 
 impl std::fmt::Debug for Restarter {
@@ -56,21 +51,22 @@ impl std::fmt::Debug for Restarter {
 }
 
 impl Restarter {
-    pub fn new(channel: SealedChannel, own_fp: [u8; 32], agent_fp: [u8; 32]) -> Self {
+    /// `channel` once the agent's DTLS certificate was verified: from here
+    /// on signaling may lose messages, so gaps are accepted (`seq` never
+    /// goes back) and a message that does not open is dropped.
+    pub fn new(mut channel: SealedChannel, own_fp: [u8; 32], agent_fp: [u8; 32]) -> Self {
+        channel.tolerate_loss();
         Self {
             channel,
             own_fp,
             agent_fp,
             attempts: None,
-            offers: 0,
-            answers: 0,
         }
     }
 
     /// The session layer reported an interruption.
     pub fn begin(&mut self, now: Instant) {
         self.attempts = Some(Attempts::new(now));
-        (self.offers, self.answers) = (0, 0);
     }
 
     /// The connection is back.
@@ -106,7 +102,6 @@ impl Restarter {
             dtls_fingerprint_sha256: self.own_fp.to_vec(),
         });
         let sealed = self.seal(body)?;
-        self.offers += 1;
         // A failed send is like a lost one: the next attempt tries again.
         if signal
             .send(peer_envelope::Body::Sealed(sealed), Vec::new())
@@ -181,10 +176,17 @@ impl Restarter {
     }
 
     async fn on_sealed(&mut self, peer: &Peer, sealed: &Sealed) -> Result<(), RecoveryError> {
-        let body = self
-            .channel
-            .open(sealed)
-            .map_err(|f| RecoveryError::Remote(f.code))?;
+        let body = match self.channel.open(sealed) {
+            Ok(b) => b,
+            // Forged, replayed or damaged on the way: signaling can do that,
+            // and it must not end a working session (review of PR #68,
+            // finding 3). The channel stays usable for genuine messages.
+            Err(f) if self.channel.tolerates_loss() => {
+                tracing::warn!("security: sealed message from signaling dropped: {f}");
+                return Ok(());
+            }
+            Err(f) => return Err(RecoveryError::Remote(f.code)),
+        };
         match body {
             sealed_payload::Body::Answer(a) => {
                 if check_description(&a).is_err() {
@@ -202,19 +204,18 @@ impl Restarter {
                         "ICE restart answer names another certificate",
                     ));
                 }
-                if self.attempts.is_none() {
-                    tracing::debug!("ICE restart answer after recovery ignored");
-                    return Ok(());
-                }
-                self.answers += 1;
-                if self.answers != self.offers {
-                    tracing::debug!("answer to an earlier ICE restart offer ignored");
-                    return Ok(());
-                }
+                // Applied whenever an offer of ours is pending, also after
+                // the connection came back on its own (finding 5): the agent
+                // already uses the ICE credentials it names.
                 if peer.accept_answer(&a.sdp).await.is_err() {
-                    // Not the error text: it may quote the SDP. A stale
-                    // answer (an earlier attempt's) ends up here.
+                    // Not the error text: it may quote the SDP. No offer
+                    // pending: an earlier answer, perhaps a late one, was
+                    // applied to the latest offer, whose own answer cannot be
+                    // applied now. The next attempt goes out at once.
                     tracing::debug!("ICE restart answer not applied");
+                    if let Some(a) = self.attempts.as_mut() {
+                        a.retry_now();
+                    }
                 }
                 Ok(())
             }

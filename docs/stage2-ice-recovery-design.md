@@ -203,6 +203,9 @@ turns:<turn 域名>:443?transport=tcp
 6. 重启次数有上限（C 每 30 秒 3 次，A 每分钟接受 6 次）。
 7. C 只接受与会话开始时相同的 A 证书指纹（密封字段和 SDP 里的都比，常量时间），不一致立即结束；同一次恢复里发了几次 offer，只用最后一次的 answer（A 按顺序每个 offer 回一个），早到的旧 answer 丢弃。
 8. 恢复中 C 不发键鼠（界面上的操作直接丢弃，不补发）。
+9. **密封层在连上之后容忍丢消息**（协议 7.3 的放宽，PR #68 审查发现 1 和 3）：DTLS 验证通过后，`seq` 允许跳号但不能倒退；打不开的密封消息丢弃并写 `security:` 警告，不结束会话。
+10. C 不再按"第几个 offer"配对 answer（审查发现 2、5）：只要 C 有待回答的 offer，任何指纹正确的 answer 都会应用（包括恢复已结束之后到达的）；如果早到的旧 answer 被用在了新 offer 上，新 offer 自己的 answer 会因为状态不对而应用失败，这时立即发下一次重启（若还有次数）。
+11. DTLS 验过但会话还没开始（`SessionHello` 之前）时 ICE 失败：直接结束，不进恢复（审查发现 4）。
 
 **审查**：第 10 节第 1 步（TURN 桥，含 TLS）和第 3 步（恢复流程，含 `ice_restart` 处理）在单独会话里做安全审查后再合并（AGENTS.md 第 6 节第 8 条）。
 
@@ -216,6 +219,7 @@ turns:<turn 域名>:443?transport=tcp
 - agent 端到端（`session_tests.rs`）：在 `transport` 里加一个**仅测试可用**的开关，让一端丢弃所有进出的包，模拟断网：恢复中 A 不推流、`ReleaseAll` 已执行；打开开关后 C 发起重启、画面恢复；超过 30 秒结束且审计记 `lost`；指纹不一致的 `ice_restart` 结束会话；重启次数上限。
 - controller 端到端（`controller_tests.rs`）：断网后恢复、`TurnRefresh` 在凭证快过期时被调用。
 - **实现情况**（第 3 步）：
+  - 审查后补充：端到端测试"丢一条密封消息、再收到一条伪造的之后仍能恢复"（去掉修复时测试失败）；`crypto` 单元测试覆盖跳号、重放、伪造、已失效的通道。
   - `transport`（`tests/restart.rs`）：连接中重启两次，指纹不变，数据通道照常；角色错误时拒绝；换 ICE 服务器不影响已有连接。
   - 会话层：心跳超时进入"恢复中"、只释放一次按键、下一条 `control` 消息恢复、30 秒结束、ICE `Failed` 立即进入恢复。
   - 端到端（`controller_tests.rs`，真实信令 + 真实被控端）：C 经信令发重启，A 回密封 answer，A 停止推流，C 的下一条 `control` 消息后画面恢复，会话没有结束；指纹不一致的 `ice_restart` 结束会话，审计记 `fingerprint_mismatch`。

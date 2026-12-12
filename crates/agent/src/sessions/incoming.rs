@@ -795,6 +795,15 @@ impl Incoming {
                 tracing::warn!("session {:?}: unexpected sealed message", self.id);
                 Err(End::new(EndReason::Error, ErrorCode::UnexpectedMessage))
             }
+            // Once connected, signaling cannot end the session this way
+            // (review of PR #68, finding 3): dropped, genuine ones still open.
+            Err(f) if live.channel.tolerates_loss() => {
+                tracing::warn!(
+                    "security: session {:?}: sealed message dropped: {f}",
+                    self.id
+                );
+                Ok(())
+            }
             Err(f) => {
                 tracing::warn!("session {:?}: {f}", self.id);
                 Err(End::new(EndReason::Error, f.code))
@@ -1051,6 +1060,9 @@ impl Incoming {
                 match live.peer.verify_remote_fingerprint(&live.claimed).await {
                     Ok(()) => {
                         live.verified = true;
+                        // Signaling may lose messages from now on
+                        // (recovery design §5, review of PR #68).
+                        live.channel.tolerate_loss();
                         tracing::info!(
                             "session {:?}: connected to {}, DTLS fingerprint verified",
                             self.id,
@@ -1085,7 +1097,8 @@ impl Incoming {
             }
             // A connected session waits for the controller's ICE restart
             // (design §5.1); one that never connected is over.
-            Event::Failed if live.verified => {
+            // Not started yet: nothing to recover (finding 4).
+            Event::Failed if live.verified && live.session.is_started() => {
                 let actions = live.session.interrupt(Instant::now());
                 self.run_actions(live, actions).await
             }

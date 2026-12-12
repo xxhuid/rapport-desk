@@ -11,6 +11,14 @@
 //! `seq` (replay, reordering, or a message dropped in between) means tampering.
 //! After any failure the opener refuses all further messages: the caller must
 //! end the session (`SEALED_DECRYPT_FAILED`).
+//!
+//! Once the session is up and its DTLS certificate verified, signaling may
+//! lose messages for real (a dead connection not noticed yet, `PEER_OFFLINE`,
+//! a reconnecting local IPC link), and recovery (`docs/stage2-ice-recovery-design.md`
+//! §5) must survive that. [`Opener::tolerate_loss`] then switches to: any
+//! `seq` above the last accepted one is fine (gaps allowed, never backwards,
+//! so a replay is still refused), and a rejected message is just dropped:
+//! it no longer poisons the opener.
 
 use std::fmt;
 
@@ -140,6 +148,8 @@ pub struct Opener {
     dir: Direction,
     next_seq: u64,
     poisoned: bool,
+    /// See [`Opener::tolerate_loss`].
+    lossy: bool,
 }
 
 impl Opener {
@@ -154,7 +164,20 @@ impl Opener {
             dir,
             next_seq: 0,
             poisoned: false,
+            lossy: false,
         }
+    }
+
+    /// From now on, accepts gaps in `seq` and drops rejected messages
+    /// instead of failing for good (module docs). Only for after the DTLS
+    /// certificate was verified: before that, a lost message means the
+    /// handshake was tampered with. A poisoned opener stays poisoned.
+    pub fn tolerate_loss(&mut self) {
+        self.lossy = true;
+    }
+
+    pub fn tolerates_loss(&self) -> bool {
+        self.lossy
     }
 
     /// Decrypts one sealed message. Any error poisons the opener; every later
@@ -165,16 +188,24 @@ impl Opener {
         }
         let result = self.try_open(seq, ciphertext);
         match &result {
-            // `seq == next_seq < u64::MAX` here, so this cannot overflow.
+            // `next_seq <= seq < u64::MAX` here, so this cannot overflow.
             Ok(_) => self.next_seq = seq + 1,
+            // Dropped: `next_seq` is unchanged, so only an authentic
+            // message ever moves it.
+            Err(_) if self.lossy => {}
             Err(_) => self.poisoned = true,
         }
         result
     }
 
     fn try_open(&self, seq: u64, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let in_order = if self.lossy {
+            seq >= self.next_seq
+        } else {
+            seq == self.next_seq
+        };
         // The sealer never uses u64::MAX, so it is never a valid sequence.
-        if seq != self.next_seq || seq == u64::MAX {
+        if !in_order || seq == u64::MAX {
             return Err(CryptoError::UnexpectedSeq {
                 expected: self.next_seq,
                 actual: seq,
@@ -308,6 +339,60 @@ mod tests {
                 expected: 1,
                 actual: 2
             })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn once_tolerant_gaps_pass_but_replays_and_forgeries_do_not() -> Result<()> {
+        let ((mut c_seal, _), (_, mut a_open)) = pair(1);
+        let m0 = c_seal.seal(b"zero")?;
+        a_open.open(m0.seq, &m0.ciphertext)?;
+        a_open.tolerate_loss();
+        assert!(a_open.tolerates_loss());
+
+        // Lost on the way: the next one still opens.
+        let _lost = c_seal.seal(b"one")?;
+        let _lost = c_seal.seal(b"two")?;
+        let m3 = c_seal.seal(b"three")?;
+        assert_eq!(a_open.open(m3.seq, &m3.ciphertext)?.as_slice(), b"three");
+
+        // A replay, of the last or an older one, is refused ...
+        assert_eq!(
+            a_open.open(m3.seq, &m3.ciphertext),
+            Err(CryptoError::UnexpectedSeq {
+                expected: 4,
+                actual: 3
+            })
+        );
+        assert!(a_open.open(m0.seq, &m0.ciphertext).is_err());
+        // ... as is a forgery at a future seq, and neither moves the
+        // window: the genuine next message still opens.
+        let m4 = c_seal.seal(b"four")?;
+        let mut forged = m4.ciphertext.clone();
+        forged[0] ^= 1;
+        assert_eq!(a_open.open(100, &forged), Err(CryptoError::DecryptFailed));
+        assert_eq!(
+            a_open.open(m4.seq, &forged),
+            Err(CryptoError::DecryptFailed)
+        );
+        assert_eq!(a_open.open(m4.seq, &m4.ciphertext)?.as_slice(), b"four");
+        // u64::MAX stays invalid.
+        assert!(a_open.open(u64::MAX, &m4.ciphertext).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_poisoned_opener_stays_poisoned_when_made_tolerant() -> Result<()> {
+        let ((mut c_seal, _), (_, mut a_open)) = pair(1);
+        let _lost = c_seal.seal(b"zero")?;
+        let m1 = c_seal.seal(b"one")?;
+        assert!(a_open.open(m1.seq, &m1.ciphertext).is_err());
+        a_open.tolerate_loss();
+        let m2 = c_seal.seal(b"two")?;
+        assert_eq!(
+            a_open.open(m2.seq, &m2.ciphertext),
+            Err(CryptoError::ChannelPoisoned)
         );
         Ok(())
     }

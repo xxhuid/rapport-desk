@@ -53,6 +53,12 @@ impl Attempts {
         true
     }
 
+    /// The last attempt cannot succeed (its answer came too late to be
+    /// applied): the next one, if any is left, is due at once.
+    pub fn retry_now(&mut self) {
+        self.last = None;
+    }
+
     pub fn made(&self) -> u32 {
         self.made
     }

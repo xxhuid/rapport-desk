@@ -172,8 +172,22 @@ impl SealedChannel {
         })
     }
 
-    /// Opens the next sealed message. Any error is final: the channel
-    /// accepts nothing afterwards (`docs/protocol.md` §7.3).
+    /// Call once the session's DTLS certificate is verified: from then on a
+    /// lost sealed message (a gap in `seq`) is accepted, and a message that
+    /// does not open is an error the caller drops instead of ending the
+    /// session (`rapport_crypto::sealed`, recovery design §5).
+    pub fn tolerate_loss(&mut self) {
+        self.opener.tolerate_loss();
+    }
+
+    /// Whether an error from [`Self::open`] leaves the channel usable.
+    pub fn tolerates_loss(&self) -> bool {
+        self.opener.tolerates_loss() && !self.dead
+    }
+
+    /// Opens the next sealed message. Before [`Self::tolerate_loss`], any
+    /// error is final: the channel accepts nothing afterwards
+    /// (`docs/protocol.md` §7.3).
     pub fn open(&mut self, sealed: &Sealed) -> Result<sealed_payload::Body> {
         if self.dead {
             return Err(Failure::protocol(
@@ -182,7 +196,7 @@ impl SealedChannel {
             ));
         }
         let result = self.try_open(sealed);
-        if result.is_err() {
+        if result.is_err() && !self.opener.tolerates_loss() {
             self.dead = true;
         }
         result
