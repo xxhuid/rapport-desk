@@ -231,7 +231,7 @@ message AuditLogPage {
 
 ## 9. 实现顺序（每步一个 PR）
 
-1. **agent 侧**：`rapport-protocol::audit`、`AuditLog`、所有现有事件接入、启动核对、IPC `GetAuditLog`、`proto/` 改动、测试。第 10 节决定 5：建议做安全审查。**已实现**（2026-12-11），待安全审查。
+1. **agent 侧**：`rapport-protocol::audit`、`AuditLog`、所有现有事件接入、启动核对、IPC `GetAuditLog`、`proto/` 改动、测试。第 10 节决定 5：建议做安全审查。**已实现**（2026-12-11），已通过安全审查（#62）。
 2. **控制端界面**："活动记录"分区、导出、中英文文案。
 3. 2.9 实现受信任设备时补 `trusted_device_*`；2.14 实现选路时补 `path`。
 
