@@ -316,6 +316,11 @@ button.secondary {
   border-color: #a63a3a;
 }
 
+.toolbar .path {
+  color: #dfe3ea;
+  white-space: nowrap;
+}
+
 .toolbar .stats {
   color: #b8bec8;
   font-variant-numeric: tabular-nums;

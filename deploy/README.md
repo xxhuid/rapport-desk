@@ -15,7 +15,7 @@ coturn（中继，以后部署）：优化线路 VPS（第 13 节）
 - 大陆经**优化线路 VPS 上的 nginx 入口**转发到核心（大陆到优化线路实测晚高峰约 145 ms、1% 丢包；到普通线路 16–20%）。入口不保存任何状态，第 11 节**必做**。
 - 两台 VPS 不要搞反：第 1–7 节在**普通线路 VPS** 上做，第 11 节在**优化线路 VPS** 上做。
 
-**不在本次范围**（2.13 其余部分，测试通过后再做）：coturn 中继、完整的主机加固自动化（fail2ban、自动安全更新、chrony、SSH 只用密钥）、TURN 的 TLS 443。见第 13 节。
+**不在本次范围**（2.13 其余部分，以后再做）：完整的主机加固自动化（fail2ban、自动安全更新、chrony、SSH 只用密钥）、TURN 的 TLS 443（先用 5349）。见第 13.6 节。coturn 中继见第 13 节。
 
 ## 目录
 
@@ -30,6 +30,9 @@ coturn（中继，以后部署）：优化线路 VPS（第 13 节）
 | `signal/.env.example` | 域名、证书通知邮箱、状态目录、信令镜像标签 |
 | `signal/backup.sh` | 可选，以后再配：信令数据库每日备份（本机保留 + 复制到另一台机器） |
 | `entry/nginx-entry.conf.example` | 优化线路 VPS 上的入口反向代理（第 11 节，大陆电脑经它连核心） |
+| `turn/turnserver.conf.example` | coturn 配置模板（第 13 节）：共享密钥认证、配额、禁止中继到内网 |
+| `turn/docker-compose.yml` | coturn 容器（优化线路 VPS，主机网络、只读根文件系统、去掉全部 capability） |
+| `turn/sync-cert.sh` | 每日把入口的证书复制给 coturn，有变化时让它重新加载 |
 | `tools/agent-log-stats.ps1` | 在 Windows 上统计被控端日志：能否连上、成功率、断线次数和每次时长 |
 | `tools/Test-AgentLogStats.ps1`、`tools/testdata/` | 统计脚本的自测和样例日志 |
 
@@ -462,11 +465,117 @@ sudo docker compose up -d
 
 已建立的远程会话不经过信令，更新或重启信令只影响这段时间内发起新连接；被控端会自动重连。
 
-## 13. 后续步骤（2.13 其余部分，本次不做）
+## 13. 中继（coturn，优化线路 VPS 上）
 
-测试通过后再做：
+**为什么要它**：两台电脑在不同网络时，要靠 STUN 打洞才能直连；打洞不成功（对称 NAT、公司网络），或者 UDP 被掐断（大陆约 9% 的时段一开始 UDP 就不通，ADR 0003），就只能经中继转发。中继只转发加密后的数据，看不到画面和键盘内容（ADR 0003 第 5 条）。
 
-- coturn 部署在**优化线路 VPS**（普通线路到大陆丢包太高，不能做中继；ADR 0003 第 7 条），与信令核心不在同一台机器：核心的 `signal.toml` 补上 `[[turn.servers]]`（地址写优化线路 VPS），两台机器用同一个 TURN 密钥文件（`security.md` 6.2：`use-auth-secret`、`denied-peer-ip`、`user-quota` / `total-quota` / `max-bps`、`no-cli`、关闭旧 TLS），UDP/TCP 3478 和 TLS 443。优化线路 VPS 的 443 已被入口 nginx 占用，TURN 的 TLS 443 与它怎么共存（nginx `stream` 按 SNI 分流，或另一个 IP）到时再定。
+**放在哪里**：优化线路 VPS（普通线路到大陆丢包太高，不能做中继；ADR 0003 第 7 条），和入口在同一台机器，与信令核心不在一台。客户端用三种方式连它，都会收集、由 ICE 自己选：UDP 3478、TCP 3478、TLS 5349（TCP 和 TLS 由客户端的本机 TURN 桥转换，`docs/stage2-ice-recovery-design.md` 3.2）。
+
+以前按聊天里的说明起过一个只做 STUN 的容器（`rapport-stun`）的话，先停掉删掉，coturn 同时提供 STUN：
+
+```bash
+sudo docker rm -f rapport-stun 2>/dev/null || true
+```
+
+### 13.1 防火墙
+
+服务商控制台的安全组和 ufw 都要放行：
+
+```bash
+sudo ufw allow 3478/udp
+sudo ufw allow 3478/tcp
+sudo ufw allow 5349/tcp
+sudo ufw allow 49160:49359/udp      # 中继端口段，与配置里 min-port/max-port 一致
+```
+
+### 13.2 TURN 密钥（机密，与核心同一把）
+
+coturn 用信令核心第 4 节生成的**同一个** `turn_secret` 校验凭证。从普通线路 VPS 复制过来（不经第三方、不贴进聊天）：
+
+```bash
+# 在优化线路 VPS 上
+sudo mkdir -p /srv/rapport-turn/certs && sudo chmod 0700 /srv/rapport-turn
+sudo scp <你的用户>@<普通线路 VPS IP>:/srv/rapport/secrets/turn_secret /tmp/turn_secret
+```
+
+（`scp` 读不了 `0400` 的文件时，先在普通线路 VPS 上 `sudo cat /srv/rapport/secrets/turn_secret`，在优化线路 VPS 上用 `sudo sh -c 'umask 077; cat > /tmp/turn_secret'` 粘贴后按 Ctrl+D。）
+
+生成配置（把 `<VPS 公网 IP>` 和 `<入口域名>` 换成实际值；配置里含密钥，所以权限 `0400`）：
+
+```bash
+cd /opt/rapport/src && sudo git pull
+sudo sh -c 'umask 077; sed -e "s/PUBLIC_IP/<VPS 公网 IP>/g" -e "s/TURN_DOMAIN/<入口域名>/g" \
+    deploy/turn/turnserver.conf.example > /srv/rapport-turn/turnserver.conf;
+    printf "static-auth-secret=%s\n" "$(cat /tmp/turn_secret)" >> /srv/rapport-turn/turnserver.conf'
+sudo shred -u /tmp/turn_secret
+sudo chown 65534:65534 /srv/rapport-turn/turnserver.conf && sudo chmod 0400 /srv/rapport-turn/turnserver.conf
+```
+
+（优化线路 VPS 上还没有代码的话，先 `sudo git clone https://github.com/xxhuid/rapport-desk.git /opt/rapport/src`。）
+
+### 13.3 证书（TLS 5349 用）
+
+coturn 直接用入口域名已有的证书，`sync-cert.sh` 把它复制成 coturn 能读的文件，每天检查一次、续期后自动重新加载：
+
+- 入口是 nginx + certbot（第 11 节）：证书在 `/etc/letsencrypt/live/<入口域名>/fullchain.pem` 和 `privkey.pem`。
+- 入口是 Docker 里的 Caddy：证书在 Caddy 数据卷里，先找到路径：
+
+  ```bash
+  sudo find / -path '*certificates*' -name '<入口域名>.crt' 2>/dev/null
+  ```
+
+  同一目录下的 `<入口域名>.crt` 和 `<入口域名>.key` 就是证书和私钥。
+
+```bash
+sudo /opt/rapport/src/deploy/turn/sync-cert.sh <证书路径> <私钥路径>
+sudo ls -l /srv/rapport-turn/certs      # 应显示两个 -r-------- 65534 65534 文件
+sudo crontab -e                          # 加一行（换成实际路径）：
+# 17 4 * * * /opt/rapport/src/deploy/turn/sync-cert.sh <证书路径> <私钥路径>
+```
+
+### 13.4 启动并检查
+
+```bash
+cd /opt/rapport/src/deploy/turn
+sudo docker compose up -d
+sudo docker compose logs --tail 30 turn
+```
+
+日志里应能看到监听 3478 和 5349、没有 `cannot read` 或证书错误。
+
+在**一台 Windows 电脑上**检查 TCP 和 TLS 端口能连上（UDP 无法这样测，第 13.5 节连接后看路径即可）：
+
+```powershell
+Test-NetConnection <入口域名> -Port 3478
+Test-NetConnection <入口域名> -Port 5349
+```
+
+两项都应 `TcpTestSucceeded : True`。欧洲电脑也测一次：欧洲到优化线路 VPS 的 UDP 已知被掐，TCP / TLS 一直没测过（设计 3.5），结果请记下告诉我。
+
+### 13.5 让信令下发中继地址
+
+在**普通线路 VPS（核心）**上编辑 `/srv/rapport/signal.toml`，把 `[turn]` 段里注释掉的示例换成（`region` 只能是小写字母和数字，最长 16 个字符，界面会显示成地域名，如 `usw` 显示"美国西部"）：
+
+```toml
+[[turn.servers]]
+region = "usw"
+urls = [
+    "stun:<入口域名>:3478",
+    "turn:<入口域名>:3478?transport=udp",
+    "turn:<入口域名>:3478?transport=tcp",
+    "turns:<入口域名>:5349?transport=tcp",
+]
+```
+
+```bash
+cd /opt/rapport/src/deploy/signal && sudo docker compose restart signal
+```
+
+然后两台电脑重新连接一次：控制端视频窗口的工具栏会显示当前路径（"直连 · IPv4""中继 · 美国西部 · TLS"等），两边日志里每次路径变化有一行 `path ... -> ...`，每分钟一行 `path summary`。
+
+### 13.6 以后再做
+
+- TURN 的 TLS 改用 443：443 已被入口占用，需要在前面加一个按 SNI 分流的四层代理（nginx `stream`），或者给 TURN 另一个 IP。先用 5349，被干扰再改（设计 3.5）。
 - 主机加固（`security.md` 6.3）：SSH 只用密钥、禁止 root 密码登录、`fail2ban`、`unattended-upgrades`、chrony。
 - 信令日志保留 30 天（目前 Docker 按大小轮转，约 200 MB）。
 

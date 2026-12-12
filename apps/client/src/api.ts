@@ -51,6 +51,17 @@ export interface KnownDevice {
  * stage 2 shows one session at a time, but nothing here assumes it. */
 export type SessionId = string;
 
+/** The connection path (docs/stage2-ice-recovery-design.md 4.4): the slower
+ * of this computer's and the other computer's. */
+export interface PathView {
+  kind: "lan" | "direct-v6" | "direct-v4" | "relay";
+  /** For a relay: how it is reached. */
+  transport: "udp" | "tcp" | "tls" | null;
+  /** Relay region code such as "usw"; empty when unknown. */
+  region: string;
+  lossPermille: number;
+}
+
 export interface Stats {
   session: SessionId;
   width: number;
@@ -59,6 +70,8 @@ export interface Stats {
   /** Round-trip time in milliseconds, null until measured. */
   rttMs: number | null;
   hardwareDecode: boolean;
+  /** Null until the first path report (a few seconds into the session). */
+  path: PathView | null;
 }
 
 /** A rectangle in physical pixels, relative to the window's client area. */

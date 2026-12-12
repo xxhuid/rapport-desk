@@ -2,13 +2,14 @@
 //! and notices, and encoding of the user's keyboard and mouse input.
 
 use crate::cursor::ShapeCache;
+use crate::path::{ReportTimer, check_path_report, report_message};
 use crate::{HeartbeatMonitor, Outgoing, Pinger, SessionError, decode};
 use rapport_protocol::Channel;
 use rapport_protocol::v1::{
     ControlMessage, CursorMessage, CursorShape, DisplayInfo, Hangup, InputMessage, KeyEvent,
-    LockState, MouseButton as PButton, MouseButtonEvent, MouseMove, MouseWheel, Permission, Pong,
-    QualityMode, QualitySettings, ReleaseAll, SelectDisplay, SessionHello, TextInput,
-    control_message, cursor_message, input_message,
+    LockState, MouseButton as PButton, MouseButtonEvent, MouseMove, MouseWheel, PathReport,
+    Permission, Pong, QualityMode, QualitySettings, ReleaseAll, SelectDisplay, SessionHello,
+    TextInput, control_message, cursor_message, input_message,
 };
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,8 @@ pub enum ControllerEvent {
     Notice {
         kind: i32,
     },
+    /// The agent's latest path report, already checked.
+    PeerPath(PathReport),
     SessionLost,
     Hangup {
         reason: i32,
@@ -54,6 +57,8 @@ pub struct ControllerSession {
     heartbeat: HeartbeatMonitor,
     pinger: Pinger,
     shapes: ShapeCache,
+    path_timer: ReportTimer,
+    peer_path: Option<PathReport>,
 }
 
 /// Text input is split so every message stays well under the size limit.
@@ -69,6 +74,8 @@ impl ControllerSession {
             heartbeat: HeartbeatMonitor::new(now),
             pinger: Pinger::new(now),
             shapes: ShapeCache::default(),
+            path_timer: ReportTimer::new(now),
+            peer_path: None,
         }
     }
 
@@ -86,6 +93,21 @@ impl ControllerSession {
 
     pub fn rtt(&self) -> Option<Duration> {
         self.pinger.rtt
+    }
+
+    /// True when our next `PathReport` is due (every
+    /// [`PATH_REPORT_INTERVAL`](crate::path::PATH_REPORT_INTERVAL), once the
+    /// session has started).
+    pub fn path_report_due(&mut self, now: Instant) -> bool {
+        self.started && !self.lost && self.path_timer.due(now)
+    }
+
+    pub fn path_report(&self, r: PathReport) -> Outgoing {
+        report_message(r)
+    }
+
+    pub fn peer_path(&self) -> Option<&PathReport> {
+        self.peer_path.as_ref()
     }
 
     pub fn cursor_shape(&self, id: u32) -> Option<&CursorShape> {
@@ -126,6 +148,12 @@ impl ControllerSession {
                 out.push(ControllerEvent::PermissionsChanged(permissions(&p.granted)))
             }
             Some(Body::Notice(n)) => out.push(ControllerEvent::Notice { kind: n.kind }),
+            Some(Body::PathReport(r)) if self.started => {
+                if let Some(r) = check_path_report(r) {
+                    self.peer_path = Some(r.clone());
+                    out.push(ControllerEvent::PeerPath(r));
+                }
+            }
             Some(Body::Hangup(h)) => out.push(ControllerEvent::Hangup { reason: h.reason }),
             _ => {}
         }

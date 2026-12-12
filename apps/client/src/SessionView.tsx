@@ -1,4 +1,4 @@
-import { Localized } from "@fluent/react";
+import { Localized, useLocalization } from "@fluent/react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
@@ -10,6 +10,7 @@ import {
   setOverlay,
   setQuality,
   type Failure,
+  type PathView,
   type QualityMode,
   type SessionId,
   type Stats,
@@ -26,6 +27,28 @@ interface Props {
 // The remote screen is a native child window drawn by Rust on top of this
 // page (ADR 0002). Only the toolbar's rectangle is cut out of it, so the
 // toolbar must report where it is whenever it moves or changes size.
+/** "LAN", "Direct · IPv4", "Relay · US West · TLS". */
+function PathLabel({ path }: { path: PathView }) {
+  const { l10n } = useLocalization();
+  if (path.kind !== "relay") {
+    return (
+      <Localized id={`path-${path.kind}`}>
+        <span className="path" />
+      </Localized>
+    );
+  }
+  // An unknown region code is shown as it is.
+  const region = path.region ? l10n.getString(`region-${path.region}`, null, path.region) : "";
+  return (
+    <Localized
+      id={region ? "path-relay" : "path-relay-no-region"}
+      vars={{ region, transport: path.transport ?? "udp" }}
+    >
+      <span className="path" />
+    </Localized>
+  );
+}
+
 export function SessionView({ session, host, viewOnly, onEnded: ended, onClosed }: Props) {
   const toolbar = useRef<HTMLDivElement>(null);
   const [stats, setStats] = useState<Stats | null>(null);
@@ -124,6 +147,7 @@ export function SessionView({ session, host, viewOnly, onEnded: ended, onClosed 
             <span className="hint" />
           </Localized>
         )}
+        {stats?.path && <PathLabel path={stats.path} />}
         {showStats &&
           (stats ? (
             <Localized
@@ -134,6 +158,7 @@ export function SessionView({ session, host, viewOnly, onEnded: ended, onClosed 
                 height: String(stats.height),
                 fps: Math.round(stats.fps),
                 rtt: stats.rttMs ?? "none",
+                loss: stats.path ? stats.path.lossPermille / 10 : "none",
                 decoder: stats.hardwareDecode ? "hw" : "sw",
               }}
             >

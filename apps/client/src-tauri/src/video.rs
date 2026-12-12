@@ -467,6 +467,7 @@ fn render(
     let mut frame_id = 0u64;
     let mut frames = 0u32;
     let mut rtt = None;
+    let mut path = None;
     let mut last_stats = Instant::now();
     let mut last_kf_request = Instant::now() - Duration::from_secs(1);
     let mut waiting_key = true;
@@ -508,6 +509,7 @@ fn render(
                 size.set(hint);
             }
             Ok(ToRender::Rtt(r)) => rtt = r,
+            Ok(ToRender::Path(p)) => path = Some(p),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         }
@@ -522,6 +524,7 @@ fn render(
                     fps: f64::from(frames) / last_stats.elapsed().as_secs_f64(),
                     rtt_ms: rtt.map(|r: Duration| r.as_millis() as u64),
                     hardware_decode: decoder.as_ref().is_some_and(MfDecoder::is_hardware),
+                    path: path.clone(),
                 },
             );
             frames = 0;

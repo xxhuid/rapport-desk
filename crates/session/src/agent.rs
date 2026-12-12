@@ -66,6 +66,8 @@ pub struct AgentSession {
     shapes: ShapeSender,
     last_notice: Option<Instant>,
     last_secure_desktop: Option<Instant>,
+    path_timer: crate::path::ReportTimer,
+    peer_path: Option<rapport_protocol::v1::PathReport>,
 }
 
 impl AgentSession {
@@ -88,6 +90,8 @@ impl AgentSession {
             shapes: ShapeSender::default(),
             last_notice: None,
             last_secure_desktop: None,
+            path_timer: crate::path::ReportTimer::new(now),
+            peer_path: None,
         }
     }
 
@@ -101,6 +105,20 @@ impl AgentSession {
 
     pub fn rtt(&self) -> Option<Duration> {
         self.pinger.rtt
+    }
+
+    /// True when our next `PathReport` is due (once the session started).
+    pub fn path_report_due(&mut self, now: Instant) -> bool {
+        self.started && !self.lost && self.path_timer.due(now)
+    }
+
+    pub fn path_report(&self, r: rapport_protocol::v1::PathReport) -> Outgoing {
+        crate::path::report_message(r)
+    }
+
+    /// The controller's latest path report, already checked.
+    pub fn peer_path(&self) -> Option<&rapport_protocol::v1::PathReport> {
+        self.peer_path.as_ref()
     }
 
     /// Handles a message from the `control` channel.
@@ -145,6 +163,11 @@ impl AgentSession {
                 }
             }
             Some(Body::Quality(q)) if self.started => out.push(AgentAction::Quality(q)),
+            Some(Body::PathReport(r)) if self.started => {
+                if let Some(r) = crate::path::check_path_report(r) {
+                    self.peer_path = Some(r);
+                }
+            }
             Some(Body::Hangup(h)) => {
                 out.push(AgentAction::ReleaseAll);
                 out.push(AgentAction::Hangup { reason: h.reason });

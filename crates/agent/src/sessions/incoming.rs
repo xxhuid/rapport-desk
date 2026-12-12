@@ -23,6 +23,7 @@ use rapport_crypto::identity::PUBLIC_KEY_LEN;
 use rapport_crypto::{PasswordRecord, SessionId};
 use rapport_keystore::SecretStore;
 use rapport_protocol::Channel;
+use rapport_protocol::v1::PathReport;
 use rapport_protocol::v1::{
     ControlMessage, ErrorCode, Hangup, IceCandidate as SealedCandidate, IceEndOfCandidates, Notice,
     NoticeKind, NoticeLevel, PeerEnvelope, Permission, QualityMode, Sealed, SessionDescription,
@@ -33,6 +34,7 @@ use rapport_session::establish::{
     AgentEstablish, AgentProgress, Failure, FailureKind, SealedChannel, SecondFactor,
     SecondFactorError,
 };
+use rapport_session::path::{PathLog, combined_path};
 use rapport_session::{AgentAction, AgentSession, Outgoing};
 use rapport_transport::{
     Event, IceCandidate, IceServer, Peer, Role, TransportConfig, sdp_fingerprint,
@@ -705,6 +707,7 @@ impl Incoming {
             secure_desktop: false,
             early: Vec::new(),
             early_bytes: 0,
+            path_log: PathLog::new(Instant::now()),
         };
         for s in pending {
             if let Err(end) = self.on_live_sealed(&mut live, &s).await {
@@ -1055,6 +1058,10 @@ impl Incoming {
             let bwe = live.peer.bandwidth_estimate_bps() / 1000;
             m.update_bandwidth(now, u32::try_from(bwe).unwrap_or(u32::MAX));
         }
+        if live.verified && live.session.path_report_due(now) {
+            let id = format!("{:?}", self.id);
+            report_path(&id, live, now).await;
+        }
         None
     }
 
@@ -1129,6 +1136,34 @@ impl Incoming {
 }
 
 /// A session once WebRTC is being set up.
+/// Design §4.3: our path, the session RTT, the loss the controller reports
+/// and our send-rate estimate. A free function: the task must stay `Send`.
+async fn report_path(id: &str, live: &mut Live, now: Instant) {
+    let stats = live.peer.link_stats().await;
+    let Some(path) = stats.path else {
+        return;
+    };
+    let rtt = live
+        .session
+        .rtt()
+        .or(path.rtt_ms.map(|ms| Duration::from_millis(ms.into())));
+    let report = PathReport {
+        path: path.path as i32,
+        relay_region: path.relay_region,
+        rtt_ms: rtt.map_or(0, |d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX)),
+        loss_permille: stats.remote_loss_permille.unwrap_or(0),
+        bitrate_kbps: u32::try_from(live.peer.bandwidth_estimate_bps() / 1000).unwrap_or(u32::MAX),
+    };
+    let shown = combined_path(&report, live.session.peer_path());
+    let mut logged = report.clone();
+    (logged.path, logged.relay_region) = (shown.0 as i32, shown.1);
+    for line in live.path_log.record(now, &logged) {
+        tracing::info!("session {id}: {line}");
+    }
+    let o = live.session.path_report(report);
+    let _ = live.peer.send(o.channel, &o.data).await;
+}
+
 struct Live {
     peer: Arc<Peer>,
     channel: SealedChannel,
@@ -1144,6 +1179,7 @@ struct Live {
     /// Data-channel messages received before `verified`.
     early: Vec<(Channel, Vec<u8>)>,
     early_bytes: usize,
+    path_log: PathLog,
 }
 
 const EARLY_MAX_MESSAGES: usize = 16;
