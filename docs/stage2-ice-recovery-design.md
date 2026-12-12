@@ -179,7 +179,7 @@ turns:<turn 域名>:443?transport=tcp
 
 | 位置 | 改动 |
 |---|---|
-| `crates/transport` | 新增 `turn_bridge`（第 3.3 节）；`Peer::new` 把 TCP/TLS 的 TURN 地址换成本机桥地址；新增 `Peer::path()`（第 4.2 节，返回 `PathType`、本端的中继方式和地域、ICE 往返时间）、`Peer::link_stats()`（字节数、C 收到和丢失的视频包、A 收到的丢包率）；`IceServer` 加 `region`。**第 1 步已实现**（2026-12-12，安全审查后修复见 3.3 节）。第 3 步注意：桥依赖 ICE 重启时继续用原来的本机端口，库的 `discard_local_candidates_during_ice_restart` 必须保持关闭。`Peer::set_ice_servers()`（包一层 `set_configuration`）和 A 侧 `Peer::accept_ice_restart(offer) -> answer` 放到第 3 步，和用到它们的恢复流程一起测试 |
+| `crates/transport` | 新增 `turn_bridge`（第 3.3 节）；`Peer::new` 把 TCP/TLS 的 TURN 地址换成本机桥地址；新增 `Peer::path()`（第 4.2 节，返回 `PathType`、本端的中继方式和地域、ICE 往返时间）、`Peer::link_stats()`（字节数、C 收到和丢失的视频包、A 收到的丢包率）；`IceServer` 加 `region`。**第 1 步已实现**（2026-12-12，安全审查后修复见 3.3 节）。复审（2026-12-12）留下、不阻塞合并的事项：本机别的程序可能抢先占满桥的 4 个来源名额，只会让这次会话用不了 TCP/TLS 中继（低危 A，可在名额用尽或空闲后回收）；"服务器不读时 5 秒断开""销毁桥时关闭卡住的连接"还没有专门测试；UDP 的 `turn:`、`stun:` 地址仍原样交给库，以后可套用同样的地址过滤。第 3 步注意：桥依赖 ICE 重启时继续用原来的本机端口，库的 `discard_local_candidates_during_ice_restart` 必须保持关闭。`Peer::set_ice_servers()`（包一层 `set_configuration`）和 A 侧 `Peer::accept_ice_restart(offer) -> answer` 放到第 3 步，和用到它们的恢复流程一起测试 |
 | `crates/session` | `AgentSession` / `ControllerSession` 加"恢复中"状态：心跳超时不再直接结束，改为通知上层；`PathReport` 的发送（每 5 秒）、接收与校验 |
 | `crates/agent`（`sessions/incoming.rs`） | 第 5.3 节：恢复中暂停推流、处理 `ice_restart`、30 秒上限、浮窗文案；`Event::Failed` 不再直接结束 |
 | `crates/controller` 和 `apps/client` | 第 5.2 节：恢复流程、`TurnRefresh`、遮罩和秒数、路径显示（第 4.4 节）；`session.rs` 里 `Disconnected` 不再直接结束 |
@@ -224,6 +224,8 @@ turns:<turn 域名>:443?transport=tcp
 | R-5 | 会话中拔网线 40 秒 | 30 秒左右结束，提示"连接已中断"；被控端审计日志有 `session_ended{reason: lost}` | 截图、日志 |
 | R-6 | 欧洲电脑做 R-2（只在欧洲那台） | 记录能否经 TCP/TLS 连上优化线路的中继（结果用于阶段 4，失败不卡验收） | 日志 |
 | R-7 | 会话中被控端从有线切到手机热点 | 自动恢复 | 秒数、日志 |
+
+R-1 到 R-3 时顺带看：配了 TCP/TLS 中继后，候选收集和连接用时是否明显变长（桥额外的回环端口会让库发一些注定失败的包；复审 B），日志里是否有大量库的发送失败报错。
 
 ## 10. 实现顺序（每步一个 PR）
 
