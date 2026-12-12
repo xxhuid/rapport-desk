@@ -12,6 +12,8 @@ agent-status-invite-required = 需要邀请码才能上线
 agent-status-invite-invalid = 邀请码无效、已过期或已用完
 agent-status-controlled = { $peer } 正在远程控制
 
+agent-banner-recovering = { $peer } 正在远程控制这台电脑（连接中断，正在等待重新连接）
+
 agent-menu-device-id = 设备 ID：{ $id }（点击复制）
 agent-menu-device-id-none = 设备 ID：尚未分配
 agent-menu-disconnect = 结束远程控制

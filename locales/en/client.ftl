@@ -69,6 +69,7 @@ stats-summary = { $width } × { $height } · { $fps } fps · { $rtt ->
         [hw] hardware decoding
        *[sw] software decoding
     }
+notice-recovering = Connection lost, reconnecting… ({ $seconds } s so far). Keyboard and mouse input is paused.
 notice-secure-desktop = The remote computer is showing a UAC prompt or the sign-in screen, which cannot be viewed or controlled remotely yet. Someone at that computer has to handle it; the picture comes back on its own afterwards.
 path-lan = LAN
 path-direct-v6 = Direct · IPv6

@@ -100,6 +100,8 @@ struct Entry {
     phase: Phase,
     /// When it became active (UTC seconds); for the IPC status.
     active_since_s: Option<u64>,
+    /// Waiting for the controller's ICE restart (design §5.3).
+    recovering: bool,
 }
 
 pub struct Manager {
@@ -431,6 +433,7 @@ impl Manager {
                 peer,
                 phase: Phase::Establishing,
                 active_since_s: None,
+                recovering: false,
             },
         );
     }
@@ -457,6 +460,11 @@ impl Manager {
                 auth,
                 admit,
             } => self.admit(session, controller_pk, auth, admit),
+            FromSession::Recovering { session, on } => {
+                if let Some(e) = self.sessions.get_mut(&session) {
+                    e.recovering = on;
+                }
+            }
             FromSession::Ended { session, reason } => {
                 let used_input = self.shared.take_input(&session);
                 // Failed authentications were recorded as such already;
@@ -657,6 +665,14 @@ impl Manager {
                 has_input: holder == Some(id),
             })
             .collect()
+    }
+
+    /// Whether an active session is waiting to reconnect: the banner says
+    /// so (design §5.3 step 2).
+    pub fn recovering(&self) -> bool {
+        self.sessions
+            .values()
+            .any(|e| e.phase == Phase::Active && e.recovering)
     }
 
     pub fn active(&self) -> Vec<(SessionId, String)> {

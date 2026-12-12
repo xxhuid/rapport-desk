@@ -299,7 +299,8 @@ pub struct Peer {
     pc: Arc<dyn PeerConnection>,
     routes: SharedRoutes,
     /// Kept for the connection's lifetime; dropping one stops it.
-    _bridges: Vec<TurnBridge>,
+    bridges: tokio::sync::Mutex<Vec<Bridged>>,
+    allow_loopback_turn: bool,
     channels: ChannelMap,
     gathered: Arc<Notify>,
     events: mpsc::Sender<Event>,
@@ -355,8 +356,15 @@ impl Peer {
                     .build(),
             );
         let mut routes = Routes::default();
-        let (ice_servers, bridges) =
-            ice_servers(&cfg.ice_servers, &mut routes, cfg.allow_loopback_turn).await;
+        let mut bridges = Vec::new();
+        let ice_servers = ice_servers(
+            &cfg.ice_servers,
+            &mut routes,
+            cfg.allow_loopback_turn,
+            &mut bridges,
+            true,
+        )
+        .await;
         let routes: SharedRoutes = Arc::new(Mutex::new(routes));
         // The library binds a wildcard to each interface but never to
         // loopback, and a socket on another interface cannot (Windows) or
@@ -400,7 +408,8 @@ impl Peer {
                 role: cfg.role,
                 pc,
                 routes,
-                _bridges: bridges,
+                bridges: tokio::sync::Mutex::new(bridges),
+                allow_loopback_turn: cfg.allow_loopback_turn,
                 channels,
                 gathered,
                 events: tx,
@@ -659,6 +668,54 @@ impl Peer {
         Ok(sdp)
     }
 
+    /// Agent: answers the controller's ICE restart offer (design §5.3). The
+    /// DTLS session, tracks and data channels stay as they are.
+    pub async fn accept_ice_restart(&self, offer_sdp: &str) -> Result<String, TransportError> {
+        self.require(Role::Agent)?;
+        self.pc
+            .set_remote_description(RTCSessionDescription::offer(offer_sdp.to_owned())?)
+            .await?;
+        let answer = self.pc.create_answer(None).await?;
+        let sdp = answer.sdp.clone();
+        self.pc.set_local_description(answer).await?;
+        Ok(sdp)
+    }
+
+    /// New ICE servers, e.g. refreshed TURN credentials (design §5.2 step
+    /// 3): used for allocations from the next ICE restart on. The
+    /// certificate and everything negotiated stay.
+    pub async fn set_ice_servers(&self, servers: &[IceServer]) -> Result<(), TransportError> {
+        let mut bridges = self.bridges.lock().await;
+        let mut routes = Routes::default();
+        let ice = ice_servers(
+            servers,
+            &mut routes,
+            self.allow_loopback_turn,
+            &mut bridges,
+            false,
+        )
+        .await;
+        lock(&self.routes).merge_servers(routes);
+        // Everything else as it is: the certificate in particular, which
+        // the library refuses to change.
+        let old = self.pc.get_configuration().await;
+        let config = RTCConfigurationBuilder::new()
+            .with_ice_servers(ice)
+            .with_ice_transport_policy(old.ice_transport_policy())
+            .with_bundle_policy(old.bundle_policy())
+            .with_rtcp_mux_policy(old.rtcp_mux_policy())
+            .with_certificates(old.certificates().to_vec())
+            .with_ice_candidate_pool_size(old.ice_candidate_pool_size());
+        let config = if old.peer_identity().is_empty() {
+            config
+        } else {
+            config.with_peer_identitys(old.peer_identity().to_owned())
+        }
+        .build();
+        self.pc.set_configuration(config).await?;
+        Ok(())
+    }
+
     /// The path in use now (design §4.2); `None` before ICE has selected a
     /// candidate pair.
     pub async fn path(&self) -> Option<PathInfo> {
@@ -797,12 +854,16 @@ const MAX_BRIDGES: usize = 8;
 /// The ICE servers as the library gets them: `turn:` over TCP and `turns:`
 /// replaced by a local bridge each (design §3.2), every TURN server noted
 /// in `routes` with its region.
+/// `start: false` reuses existing bridges only (a TCP/TLS server without
+/// one is left out): a bridge started later would have no loopback socket
+/// of the library's to serve.
 async fn ice_servers(
     servers: &[IceServer],
     routes: &mut Routes,
     allow_loopback: bool,
-) -> (Vec<RTCIceServer>, Vec<TurnBridge>) {
-    let mut bridges: Vec<(crate::turn_bridge::TurnUrl, TurnBridge)> = Vec::new();
+    bridges: &mut Vec<Bridged>,
+    start: bool,
+) -> Vec<RTCIceServer> {
     let mut out = Vec::new();
     for s in servers {
         let mut urls = Vec::new();
@@ -818,6 +879,10 @@ async fn ice_servers(
             }
             if let Some((_, b)) = bridges.iter().find(|(k, _)| *k == t) {
                 urls.push(b.url());
+                continue;
+            }
+            if !start {
+                tracing::warn!("a new TCP/TLS TURN server is used from the next connection on");
                 continue;
             }
             if bridges.len() >= MAX_BRIDGES {
@@ -853,8 +918,10 @@ async fn ice_servers(
             credential: s.credential.clone(),
         });
     }
-    (out, bridges.into_iter().map(|(_, b)| b).collect())
+    out
 }
+
+type Bridged = (crate::turn_bridge::TurnUrl, TurnBridge);
 
 /// SSRCs only need to be unique per session; derive one from the clock and
 /// the process id without adding an RNG dependency here.

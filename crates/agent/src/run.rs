@@ -478,6 +478,7 @@ pub async fn serve(
             ev = hub.next() => hub.handle(ev, &mut manager),
         }
         keeper.view.sessions = manager.active();
+        keeper.view.recovering = manager.recovering();
         keeper.publish();
         hub.set_status(crate::ipc::agent_status(
             &status.borrow(),

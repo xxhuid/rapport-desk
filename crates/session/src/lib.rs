@@ -13,6 +13,7 @@ pub mod cursor;
 pub mod dev_lan;
 pub mod establish;
 pub mod path;
+pub mod recovery;
 
 pub use agent::{AgentAction, AgentSession};
 pub use controller::{ControllerEvent, ControllerSession};

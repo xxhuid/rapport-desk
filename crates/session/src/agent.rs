@@ -9,6 +9,7 @@
 //!   peer hangs up, or input permission is revoked.
 
 use crate::cursor::ShapeSender;
+use crate::recovery::{Liveness, RECOVERY_LIMIT};
 use crate::{HeartbeatMonitor, Outgoing, Pinger, SessionError, decode};
 use rapport_input::{LockState, MouseButton, MouseEvent};
 use rapport_protocol::Channel;
@@ -32,7 +33,13 @@ pub enum AgentAction {
     },
     SelectDisplay(u32),
     Quality(QualitySettings),
-    /// No control message for `HEARTBEAT_TIMEOUT`: the path is broken.
+    /// No control message for `HEARTBEAT_TIMEOUT` (or ICE failed): stop
+    /// streaming and wait for the controller's ICE restart (design §5.3).
+    Interrupted,
+    /// A control message arrived again: force a keyframe and stream again.
+    Resumed,
+    /// Not recovered within [`RECOVERY_LIMIT`](crate::recovery::RECOVERY_LIMIT):
+    /// the session is over.
     SessionLost,
     /// The controller ended the session (authoritative: it came over DTLS).
     Hangup {
@@ -60,7 +67,7 @@ pub struct AgentSession {
     active_display: u32,
     granted: Vec<Permission>,
     started: bool,
-    lost: bool,
+    liveness: Liveness,
     heartbeat: HeartbeatMonitor,
     pinger: Pinger,
     shapes: ShapeSender,
@@ -84,7 +91,7 @@ impl AgentSession {
             active_display,
             granted,
             started: false,
-            lost: false,
+            liveness: Liveness::Active,
             heartbeat: HeartbeatMonitor::new(now),
             pinger: Pinger::new(now),
             shapes: ShapeSender::default(),
@@ -93,6 +100,11 @@ impl AgentSession {
             path_timer: crate::path::ReportTimer::new(now),
             peer_path: None,
         }
+    }
+
+    /// The display being streamed (the controller may have switched).
+    pub fn active_display(&self) -> u32 {
+        self.active_display
     }
 
     pub fn is_started(&self) -> bool {
@@ -109,7 +121,7 @@ impl AgentSession {
 
     /// True when our next `PathReport` is due (once the session started).
     pub fn path_report_due(&mut self, now: Instant) -> bool {
-        self.started && !self.lost && self.path_timer.due(now)
+        self.started && self.liveness == Liveness::Active && self.path_timer.due(now)
     }
 
     pub fn path_report(&self, r: rapport_protocol::v1::PathReport) -> Outgoing {
@@ -130,6 +142,10 @@ impl AgentSession {
         let msg: ControlMessage = decode(bytes)?;
         self.heartbeat.on_message(now);
         let mut out = Vec::new();
+        if self.started && matches!(self.liveness, Liveness::Recovering(_)) {
+            self.liveness = Liveness::Active;
+            out.push(AgentAction::Resumed);
+        }
         use control_message::Body;
         match msg.body {
             Some(Body::SessionHello(hello)) if !self.started => {
@@ -188,6 +204,10 @@ impl AgentSession {
             return Err(SessionError::NotStarted);
         }
         let msg: InputMessage = decode(bytes)?;
+        // Nothing is injected until the session is back (design §8 item 2).
+        if self.liveness != Liveness::Active {
+            return Ok(Vec::new());
+        }
         if !self.has(Permission::Input) {
             return Ok(self.deny(now).into_iter().collect());
         }
@@ -239,18 +259,38 @@ impl AgentSession {
     /// Call periodically (e.g. every 100 ms).
     pub fn tick(&mut self, now: Instant) -> Vec<AgentAction> {
         let mut out = Vec::new();
-        if !self.started || self.lost {
+        if !self.started || self.liveness == Liveness::Lost {
             return out;
         }
+        // Pings go on while recovering: the first answer ends the recovery.
         if let Some(p) = self.pinger.due(now) {
             out.push(control(control_message::Body::Ping(p)));
         }
-        if !self.heartbeat.is_alive(now) {
-            self.lost = true;
-            out.push(AgentAction::ReleaseAll);
-            out.push(AgentAction::SessionLost);
+        match self.liveness {
+            Liveness::Active if !self.heartbeat.is_alive(now) => out.extend(self.interrupt(now)),
+            Liveness::Recovering(since)
+                if now.saturating_duration_since(since) >= RECOVERY_LIMIT =>
+            {
+                self.liveness = Liveness::Lost;
+                out.push(AgentAction::SessionLost);
+            }
+            _ => {}
         }
         out
+    }
+
+    /// The connection broke (ICE failed, or the controller's ICE restart
+    /// arrived first): start recovering now (design §5.3 steps 1 and 6).
+    pub fn interrupt(&mut self, now: Instant) -> Vec<AgentAction> {
+        if !self.started || self.liveness != Liveness::Active {
+            return Vec::new();
+        }
+        self.liveness = Liveness::Recovering(now);
+        vec![AgentAction::ReleaseAll, AgentAction::Interrupted]
+    }
+
+    pub fn is_recovering(&self) -> bool {
+        matches!(self.liveness, Liveness::Recovering(_))
     }
 
     /// The local user changed what the controller may do.

@@ -20,6 +20,8 @@ pub struct View {
     pub sessions: Vec<(SessionId, String)>,
     /// The latest notice and a counter, so each one is shown once.
     pub notice: Option<(u64, Notice)>,
+    /// A session's connection broke and it waits to reconnect.
+    pub recovering: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -183,7 +185,14 @@ pub fn texts(l: &Localizer, v: &View) -> Texts {
         open_logs: l.format("agent-menu-open-logs", None),
         autostart: l.format("agent-menu-autostart", None),
         quit: l.format("agent-menu-quit", None),
-        indicator: peer.map(|p| l.format("being-controlled-banner", Some(&one("peer", p)))),
+        indicator: peer.map(|p| {
+            let id = if v.recovering {
+                "agent-banner-recovering"
+            } else {
+                "being-controlled-banner"
+            };
+            l.format(id, Some(&one("peer", p)))
+        }),
         indicator_button: l.format("disconnect-button", None),
     }
 }
@@ -377,5 +386,27 @@ mod tests {
         assert!(t.status.contains(&shown));
         assert!(t.disconnect.is_some());
         resolved(&t.indicator_button);
+    }
+
+    #[test]
+    fn a_broken_connection_is_shown_with_the_disconnect_button_kept() {
+        for lang in ["en", "zh-CN"] {
+            let l = Localizer::new(lang);
+            let peer = DeviceId::from_body("9876543210").unwrap();
+            let mut v = View {
+                status: ViewStatus::Online,
+                sessions: vec![(sid(1), peer.as_str().to_owned())],
+                ..Default::default()
+            };
+            let normal = texts(&l, &v).indicator.unwrap();
+            v.recovering = true;
+            let t = texts(&l, &v);
+            let shown = t.indicator.unwrap();
+            assert_ne!(shown, normal);
+            assert!(shown.contains(&peer.to_string()));
+            resolved(&shown);
+            // Security rule 5: the button stays.
+            assert!(t.disconnect.is_some());
+        }
     }
 }

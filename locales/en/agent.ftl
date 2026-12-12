@@ -12,6 +12,8 @@ agent-status-invite-required = An invite code is needed to go online
 agent-status-invite-invalid = The invite code is not valid, expired or used up
 agent-status-controlled = Being controlled by { $peer }
 
+agent-banner-recovering = { $peer } is controlling this computer (connection lost, waiting to reconnect)
+
 agent-menu-device-id = Device ID: { $id } (click to copy)
 agent-menu-device-id-none = Device ID: not assigned yet
 agent-menu-disconnect = End the remote session

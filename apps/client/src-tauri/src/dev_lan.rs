@@ -59,6 +59,7 @@ pub async fn connect(
         Vec::new(),
         Some(expected_fp),
         None,
+        None,
         view_only,
     )
     .await?;

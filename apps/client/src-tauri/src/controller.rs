@@ -510,6 +510,7 @@ async fn start_session(
         conn.early,
         None,
         Some(conn.session),
+        Some(conn.recovery),
         view_only,
     )
     .await?;
