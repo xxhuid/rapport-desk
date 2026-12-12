@@ -15,8 +15,18 @@ async-trait = "0.1.92"
 bytes = "1.12.2"
 rapport-protocol = { version = "0.2.0", path = "../protocol" }
 rtc = "0.21.2"
+# TURN over TLS through the local bridge (turn_bridge.rs); the same TLS stack
+# and trust store as the agent's signaling client, already in the tree.
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-platform-verifier = "0.6"
 sha2 = "0.10"
 subtle = "2.6.1"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+tracing = "0.1.44"
 webrtc = "0.21.2"
+
+[dev-dependencies]
+# Test certificates for the TLS bridge tests (already in the tree via webrtc).
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }

@@ -397,6 +397,8 @@
 
 #### 2.14 ICE 与选路
 
+- **进度**：第 1 步（`transport`：TURN 桥、路径判断、统计接口）已实现，已通过安全审查和复审（#65，1 个高危、1 个中危、3 个低危已修，1 个新低危留待以后）；第 2 步（2.14 其余）、第 3 步（2.15）未开始。
+
 > 详细设计（与 2.15 合写）：[`stage2-ice-recovery-design.md`](stage2-ice-recovery-design.md)（已确认，负责人 2026-12-12，全部按建议）。查代码发现：现在没有 STUN，跨网络打不了洞；webrtc-rs 只支持经 UDP 连中继，TCP / TLS 中继要在 `transport` 里补一个本机 TURN 桥（设计 3.2）。
 
 - TURN 凭证接入 ICE 配置（UDP 3478、TCP 3478、TLS 443）；Trickle ICE：密钥就绪前缓存候选，就绪后密封发送（协议 6.6）。
