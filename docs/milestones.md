@@ -397,11 +397,15 @@
 
 #### 2.14 ICE 与选路
 
+> 详细设计（与 2.15 合写）：[`stage2-ice-recovery-design.md`](stage2-ice-recovery-design.md)（草案，待负责人确认）。查代码发现：现在没有 STUN，跨网络打不了洞；webrtc-rs 只支持经 UDP 连中继，TCP / TLS 中继要在 `transport` 里补一个本机 TURN 桥（设计 3.2）。
+
 - TURN 凭证接入 ICE 配置（UDP 3478、TCP 3478、TLS 443）；Trickle ICE：密钥就绪前缓存候选，就绪后密封发送（协议 6.6）。
 - 选路策略：阶段 2 只用 `PATH_DIRECT_FIRST`（ICE 默认，直连失败走中继），**始终收集 TURN UDP、TCP、TLS 443 三种中继候选**。选路接口留好，`PATH_BEST_MEASURED`（按实测择优）在阶段 4 做。`PathReport` 周期上报，阶段 2 先用于统计和日志。
 - 界面显示当前路径："直连 · IPv6""直连 · IPv4""中继 · 美国"，中继时标明 UDP 或 TCP。
 
 #### 2.15 断线恢复（等级 2）
+
+> 详细设计见 2.14 的设计文档第 5 节。
 
 - 会话心跳超时（3 秒）→ 经信令查询对方在线 → **立即 ICE 重启**（协议 9.1），不等 ICE 自身的连通性检测超时（约 30 秒）；凭证过期时先 `TurnRefresh`。
 - 重点场景（ADR 0003）：netprobe 显示约 9% 的时段大陆出境 UDP 会被整段切断。此时 ICE 重启应由 TCP / TLS 443 中继接上，**目标 10 秒内恢复画面**。实现时评估能否让 TCP 中继候选对保持存活、直接切换而不必完整重启。
