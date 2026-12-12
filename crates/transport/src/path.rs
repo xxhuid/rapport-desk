@@ -3,7 +3,7 @@
 
 use crate::RelayTransport;
 use rapport_protocol::v1::PathType;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 
 /// The current path, for the status bar and `PathReport`.
@@ -93,6 +93,9 @@ pub(crate) struct Routes {
     servers: HashMap<(String, u16), (RelayTransport, String)>,
     /// `"<relay ip>:<port>"` of our relay candidates → server key.
     candidates: HashMap<String, (String, u16)>,
+    /// Insertion order: the oldest is forgotten first (ICE restarts bring
+    /// new candidates; the selected one is among the latest).
+    order: VecDeque<String>,
 }
 
 impl Routes {
@@ -111,11 +114,22 @@ impl Routes {
         let Some(t) = crate::turn_bridge::parse_turn_url(url) else {
             return;
         };
-        if self.candidates.len() >= MAX_RELAY_CANDIDATES {
-            return;
+        let key = format!("{address}:{port}");
+        if self
+            .candidates
+            .insert(key.clone(), (t.host, t.port))
+            .is_none()
+        {
+            self.order.push_back(key);
         }
-        self.candidates
-            .insert(format!("{address}:{port}"), (t.host, t.port));
+        while self.candidates.len() > MAX_RELAY_CANDIDATES {
+            match self.order.pop_front() {
+                Some(old) => {
+                    self.candidates.remove(&old);
+                }
+                None => break,
+            }
+        }
     }
 
     /// Transport and region of one of our relay candidates.
@@ -200,5 +214,9 @@ mod tests {
             r.add_candidate("198.51.100.7", 1000 + p, "turn:127.0.0.1:50000");
         }
         assert_eq!(r.candidates.len(), MAX_RELAY_CANDIDATES);
+        // The newest are kept.
+        let newest = 1000 + MAX_RELAY_CANDIDATES as u16 + 9;
+        assert!(r.candidates.contains_key(&format!("198.51.100.7:{newest}")));
+        assert!(!r.candidates.contains_key("198.51.100.7:1000"));
     }
 }

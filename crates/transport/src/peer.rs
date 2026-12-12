@@ -118,6 +118,9 @@ struct Handler {
     gathered: Arc<Notify>,
     remote_video: RemoteVideo,
     routes: SharedRoutes,
+    /// The loopback socket was added for the bridges: its host candidate
+    /// is of no use to the peer and is not sent.
+    hide_loopback: bool,
 }
 
 fn emit(tx: &mpsc::Sender<Event>, e: Event) {
@@ -128,6 +131,16 @@ fn emit(tx: &mpsc::Sender<Event>, e: Event) {
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Handler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        if self.hide_loopback
+            && event.candidate.typ == RTCIceCandidateType::Host
+            && event
+                .candidate
+                .address
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        {
+            return;
+        }
         if event.candidate.typ == RTCIceCandidateType::Relay {
             lock(&self.routes).add_candidate(
                 &event.candidate.address,
@@ -342,8 +355,22 @@ impl Peer {
                     .build(),
             );
         let mut routes = Routes::default();
-        let (ice_servers, bridges) = ice_servers(&cfg.ice_servers, &mut routes).await;
+        let (ice_servers, bridges) =
+            ice_servers(&cfg.ice_servers, &mut routes, cfg.allow_loopback_turn).await;
         let routes: SharedRoutes = Arc::new(Mutex::new(routes));
+        // The library binds a wildcard to each interface but never to
+        // loopback, and a socket on another interface cannot (Windows) or
+        // may not (the bridge's rule) reach 127.0.0.1: the bridges need a
+        // loopback socket of their own for the TURN client to use.
+        let mut udp_addrs = cfg.udp_addrs.clone();
+        let has_loopback = udp_addrs.iter().any(|a| {
+            a.parse::<std::net::SocketAddr>()
+                .is_ok_and(|s| s.ip().is_loopback() && s.is_ipv4())
+        });
+        let hide_loopback = !bridges.is_empty() && !has_loopback;
+        if hide_loopback {
+            udp_addrs.push("127.0.0.1:0".into());
+        }
         let config = RTCConfigurationBuilder::new()
             .with_ice_servers(ice_servers)
             .build();
@@ -356,6 +383,7 @@ impl Peer {
             gathered: gathered.clone(),
             remote_video: remote_video.clone(),
             routes: routes.clone(),
+            hide_loopback,
         };
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
@@ -363,7 +391,7 @@ impl Peer {
                 .with_media_engine(me)
                 .with_interceptor_registry(registry)
                 .with_handler(Arc::new(handler))
-                .with_udp_addrs(cfg.udp_addrs.clone())
+                .with_udp_addrs(udp_addrs)
                 .build()
                 .await?,
         );
@@ -763,12 +791,16 @@ fn cand(c: &RTCIceCandidate) -> Cand {
     }
 }
 
+/// TCP/TLS TURN servers bridged per connection; more are ignored.
+const MAX_BRIDGES: usize = 8;
+
 /// The ICE servers as the library gets them: `turn:` over TCP and `turns:`
 /// replaced by a local bridge each (design §3.2), every TURN server noted
 /// in `routes` with its region.
 async fn ice_servers(
     servers: &[IceServer],
     routes: &mut Routes,
+    allow_loopback: bool,
 ) -> (Vec<RTCIceServer>, Vec<TurnBridge>) {
     let mut bridges: Vec<(crate::turn_bridge::TurnUrl, TurnBridge)> = Vec::new();
     let mut out = Vec::new();
@@ -788,6 +820,10 @@ async fn ice_servers(
                 urls.push(b.url());
                 continue;
             }
+            if bridges.len() >= MAX_BRIDGES {
+                tracing::warn!("too many TCP/TLS TURN servers; ignoring the rest");
+                continue;
+            }
             let tls = match t.transport {
                 RelayTransport::Tls => match platform_tls() {
                     Some(c) => Some(c),
@@ -800,6 +836,7 @@ async fn ice_servers(
                 port: t.port,
                 tls,
                 reconnect_interval: crate::turn_bridge::RECONNECT_INTERVAL,
+                allow_loopback,
             };
             match TurnBridge::start(dial).await {
                 Ok(b) => {

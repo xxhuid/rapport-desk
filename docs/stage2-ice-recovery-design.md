@@ -53,8 +53,11 @@ turns:<turn 域名>:443?transport=tcp
 
 ### 3.3 TURN 桥的规则
 
-- **只监听 `127.0.0.1`**，每个 TCP/TLS 地址一个 UDP 端口；**只接受第一个发来数据的本机地址**（就是 webrtc-rs 的 TURN 客户端：它和主机候选共用连接自己的 UDP 端口，ICE 重启时也不换，所以一个桥只有一个来源），其他来源的包丢弃，防止本机别的程序往中继里塞数据。
-- 每个桥同一时间一条到 coturn 的连接（一个分配对应一条连接是 TURN over TCP 的规定）。连接断开后，下一个包触发重新连接，**每 5 秒最多一次，一个桥一生最多 10 条连接**；分配随旧连接失效，由库的 TURN 客户端或 ICE 重启（第 5 节）重新分配。
+- **只监听 `127.0.0.1`**，每个 TCP/TLS 地址一个 UDP 端口，只接受本机回环地址发来的包。
+- **库要有一个回环端口**：webrtc-rs 的 TURN 客户端和主机候选共用连接自己的 UDP 端口；配置成 `0.0.0.0:0` 时，库给每块网卡各开一个端口，**唯独不开回环**，而网卡上的端口发不到 `127.0.0.1`（Windows 直接报错，其他系统源地址不是回环、会被桥丢掉）。所以只要有桥，`Peer` 就额外给库一个 `127.0.0.1:0`；这个端口的主机候选对对方没用，不发出去（安全审查高危 1，2026-12-12）。
+- **每个本机来源一条到 coturn 的连接**（一个分配对应一条连接是 TURN over TCP 的规定，RFC 6062 §2），一个桥最多 4 个来源，再多的忽略。来源之间互不相通：本机别的程序发来的包走它自己的连接，碰不到我们的分配，也收不到我们的回包。
+- 连接断开后，同一来源的下一个包触发重新连接，**每 5 秒最多一次，每个来源一生最多 10 条连接**；分配随旧连接失效，由库的 TURN 客户端或 ICE 重启（第 5 节）重新分配。写入超过 5 秒没完成（服务器不读）就关掉这条连接。连接任务归桥所有，桥随 `Peer` 销毁时一起结束。
+- **只连公网能用的地址**：TURN 地址来自信令服务器（不可信），先解析域名，拒绝回环、未指定、组播、广播、链路本地（含 `169.254.169.254` 这类云主机元数据地址）地址，防止被拿来连本机或链路本地的服务。局域网地址允许（coturn 可能就在局域网里）。每个 `Peer` 最多 8 个桥。
 - **TLS**：校验证书和域名，用系统根证书（`rustls-platform-verifier`，与 agent 的信令客户端相同）；SNI 用 URL 里的域名。校验失败就不建立这条中继，不降级为不校验。
 - 帧长度上限 65 535 + 4 字节；拆帧出错（长度不合法）就关掉这条连接。连接建立期间收到的 UDP 包最多缓存 32 个，多的丢弃。
 - 日志：只记 coturn 的域名、端口、连接建立和断开、错误；**不记**凭证和包内容。
@@ -176,7 +179,7 @@ turns:<turn 域名>:443?transport=tcp
 
 | 位置 | 改动 |
 |---|---|
-| `crates/transport` | 新增 `turn_bridge`（第 3.3 节）；`Peer::new` 把 TCP/TLS 的 TURN 地址换成本机桥地址；新增 `Peer::path()`（第 4.2 节，返回 `PathType`、本端的中继方式和地域、ICE 往返时间）、`Peer::link_stats()`（字节数、C 收到和丢失的视频包、A 收到的丢包率）；`IceServer` 加 `region`。**第 1 步已实现**（2026-12-12）。`Peer::set_ice_servers()`（包一层 `set_configuration`）和 A 侧 `Peer::accept_ice_restart(offer) -> answer` 放到第 3 步，和用到它们的恢复流程一起测试 |
+| `crates/transport` | 新增 `turn_bridge`（第 3.3 节）；`Peer::new` 把 TCP/TLS 的 TURN 地址换成本机桥地址；新增 `Peer::path()`（第 4.2 节，返回 `PathType`、本端的中继方式和地域、ICE 往返时间）、`Peer::link_stats()`（字节数、C 收到和丢失的视频包、A 收到的丢包率）；`IceServer` 加 `region`。**第 1 步已实现**（2026-12-12，安全审查后修复见 3.3 节）。第 3 步注意：桥依赖 ICE 重启时继续用原来的本机端口，库的 `discard_local_candidates_during_ice_restart` 必须保持关闭。`Peer::set_ice_servers()`（包一层 `set_configuration`）和 A 侧 `Peer::accept_ice_restart(offer) -> answer` 放到第 3 步，和用到它们的恢复流程一起测试 |
 | `crates/session` | `AgentSession` / `ControllerSession` 加"恢复中"状态：心跳超时不再直接结束，改为通知上层；`PathReport` 的发送（每 5 秒）、接收与校验 |
 | `crates/agent`（`sessions/incoming.rs`） | 第 5.3 节：恢复中暂停推流、处理 `ice_restart`、30 秒上限、浮窗文案；`Event::Failed` 不再直接结束 |
 | `crates/controller` 和 `apps/client` | 第 5.2 节：恢复流程、`TurnRefresh`、遮罩和秒数、路径显示（第 4.4 节）；`session.rs` 里 `Disconnected` 不再直接结束 |

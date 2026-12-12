@@ -13,14 +13,15 @@
 //! never logs message contents or credentials.
 
 use bytes::{Buf, BytesMut};
+use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 /// How the library reaches a TURN server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,12 +35,18 @@ pub enum RelayTransport {
 /// more are dropped, as UDP would.
 const QUEUE: usize = 32;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// After a connection ends, the next datagram opens a new one at most this
-/// often.
+/// A server that stops reading ends its connection after this long.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// After a connection ends, the next datagram from the same sender opens a
+/// new one at most this often.
 pub(crate) const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
-/// Connections one bridge opens in its lifetime (one per TURN allocation;
-/// reconnects included).
+/// Connections one sender may open in the bridge's lifetime (one per TURN
+/// allocation; reconnects included).
 const MAX_CONNECTIONS: u32 = 10;
+/// Local senders one bridge serves, each on its own connection: TURN over
+/// TCP ties an allocation to its connection (RFC 6062 §2), so senders never
+/// share one. Later senders are ignored.
+const MAX_SENDERS: usize = 4;
 const STUN_HEADER: usize = 20;
 const CHANNEL_HEADER: usize = 4;
 /// Largest message either kind can describe in its 16-bit length.
@@ -181,6 +188,25 @@ pub(crate) struct Dial {
     /// `Some` for TLS.
     pub tls: Option<Arc<rustls::ClientConfig>>,
     pub reconnect_interval: Duration,
+    /// Tests only: allow a server on this computer.
+    pub allow_loopback: bool,
+}
+
+/// Addresses a TURN server may not have: the URL comes from the signaling
+/// server, which must not be able to point this computer's connections at
+/// itself or at link-local services (`docs/security.md` 2.2).
+fn dialable(ip: IpAddr, allow_loopback: bool) -> bool {
+    let ip = ip.to_canonical();
+    if ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    if ip.is_loopback() {
+        return allow_loopback;
+    }
+    match ip {
+        IpAddr::V4(v4) => !(v4.is_link_local() || v4.is_broadcast()),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+    }
 }
 
 /// TLS settings for `turns:`: the operating system's trust store, as the
@@ -237,19 +263,26 @@ impl TurnBridge {
 
 impl Drop for TurnBridge {
     fn drop(&mut self) {
-        // Ends the connections too: their queues close.
+        // Ends the connections too: `run` owns their tasks.
         self.task.abort();
     }
 }
 
+/// One local sender's connection.
+struct Sender {
+    conn: Option<mpsc::Sender<Vec<u8>>>,
+    last_dial: Option<Instant>,
+    dials: u32,
+}
+
 async fn run(sock: Arc<UdpSocket>, dial: Dial) {
-    let mut owner: Option<SocketAddr> = None;
-    let mut warned_stranger = false;
-    let mut conn: Option<mpsc::Sender<Vec<u8>>> = None;
-    let mut last_dial: Option<Instant> = None;
-    let mut dials = 0u32;
+    let mut senders: HashMap<SocketAddr, Sender> = HashMap::new();
+    let mut warned_full = false;
+    // Owned here, so stopping the bridge stops every connection.
+    let mut tasks = JoinSet::new();
     let mut buf = vec![0u8; MAX_MESSAGE + 4];
     loop {
+        while tasks.try_join_next().is_some() {}
         let (n, from) = match sock.recv_from(&mut buf).await {
             Ok(r) => r,
             // Windows reports an earlier send to a closed port this way.
@@ -259,44 +292,78 @@ async fn run(sock: Arc<UdpSocket>, dial: Dial) {
                 return;
             }
         };
-        // Only the library's socket, the first local sender (design §3.3).
+        // Only programs on this computer (design §3.3).
         if !from.ip().is_loopback() {
             continue;
-        }
-        match owner {
-            None => owner = Some(from),
-            Some(o) if o != from => {
-                if !warned_stranger {
-                    warned_stranger = true;
-                    tracing::warn!("TURN bridge: ignoring datagrams from a second local sender");
-                }
-                continue;
-            }
-            Some(_) => {}
         }
         let Some(frame) = outgoing_frame(&buf[..n]) else {
             continue;
         };
-        if conn.as_ref().is_some_and(mpsc::Sender::is_closed) {
-            conn = None;
+        if !senders.contains_key(&from) {
+            if senders.len() >= MAX_SENDERS {
+                if !warned_full {
+                    warned_full = true;
+                    tracing::warn!("TURN bridge: ignoring further local senders");
+                }
+                continue;
+            }
+            senders.insert(
+                from,
+                Sender {
+                    conn: None,
+                    last_dial: None,
+                    dials: 0,
+                },
+            );
         }
-        if conn.is_none() {
-            let allowed = dials < MAX_CONNECTIONS
-                && last_dial.is_none_or(|t| t.elapsed() >= dial.reconnect_interval);
+        let Some(s) = senders.get_mut(&from) else {
+            continue;
+        };
+        if s.conn.as_ref().is_some_and(mpsc::Sender::is_closed) {
+            s.conn = None;
+        }
+        if s.conn.is_none() {
+            let allowed = s.dials < MAX_CONNECTIONS
+                && s.last_dial
+                    .is_none_or(|t| t.elapsed() >= dial.reconnect_interval);
             if !allowed {
                 continue;
             }
-            dials += 1;
-            last_dial = Some(Instant::now());
+            s.dials += 1;
+            s.last_dial = Some(Instant::now());
             let (tx, rx) = mpsc::channel(QUEUE);
-            tokio::spawn(connection(dial.clone(), rx, sock.clone(), from));
-            conn = Some(tx);
+            tasks.spawn(connection(dial.clone(), rx, sock.clone(), from));
+            s.conn = Some(tx);
         }
-        if let Some(c) = &conn {
+        if let Some(c) = &s.conn {
             // Full: dropped, as on a congested UDP path.
             let _ = c.try_send(frame);
         }
     }
+}
+
+/// The server's address, refusing those `dialable` rules out.
+async fn resolve(dial: &Dial) -> Option<SocketAddr> {
+    let target = (dial.host.as_str(), dial.port);
+    let addrs = match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host(target)).await {
+        Ok(Ok(a)) => a.collect::<Vec<_>>(),
+        Ok(Err(e)) => {
+            tracing::warn!("TURN bridge: cannot resolve {}: {e}", dial.host);
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!("TURN bridge: resolving {} timed out", dial.host);
+            return None;
+        }
+    };
+    let found = addrs
+        .iter()
+        .copied()
+        .find(|a| dialable(a.ip(), dial.allow_loopback));
+    if found.is_none() && !addrs.is_empty() {
+        tracing::warn!("TURN bridge: {} has no address a relay may have", dial.host);
+    }
+    found
 }
 
 async fn connection(
@@ -306,7 +373,10 @@ async fn connection(
     owner: SocketAddr,
 ) {
     let target = format!("{}:{}", dial.host, dial.port);
-    let tcp = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target)).await {
+    let Some(addr) = resolve(&dial).await else {
+        return;
+    };
+    let tcp = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             tracing::warn!("TURN bridge: cannot reach {target}: {e}");
@@ -324,6 +394,8 @@ async fn connection(
             pump(tcp, rx, &sock, owner).await;
         }
         Some(cfg) => {
+            // The name in the URL, not the address: the certificate is
+            // checked against what the signaling server named.
             let Ok(name) = rustls::pki_types::ServerName::try_from(dial.host.clone()) else {
                 tracing::warn!("TURN bridge: {} is not a TLS server name", dial.host);
                 return;
@@ -362,7 +434,8 @@ async fn pump<S: AsyncRead + AsyncWrite>(
             m = rx.recv() => match m {
                 None => return,
                 Some(frame) => {
-                    if w.write_all(&frame).await.is_err() {
+                    let write = tokio::time::timeout(WRITE_TIMEOUT, w.write_all(&frame));
+                    if !matches!(write.await, Ok(Ok(()))) {
                         return;
                     }
                 }

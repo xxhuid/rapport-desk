@@ -138,6 +138,7 @@ fn tcp_dial(port: u16) -> Dial {
         port,
         tls: None,
         reconnect_interval: Duration::ZERO,
+        allow_loopback: true,
     }
 }
 
@@ -197,7 +198,7 @@ async fn relays_both_ways_over_tcp() {
 }
 
 #[tokio::test]
-async fn only_the_first_local_sender_is_served() {
+async fn each_local_sender_has_its_own_connection() {
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bridge = TurnBridge::start(tcp_dial(server.local_addr().unwrap().port()))
         .await
@@ -206,15 +207,86 @@ async fn only_the_first_local_sender_is_served() {
     let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let first = stun(0);
     lib.send_to(&first, bridge.local).await.unwrap();
-    let (mut conn, _) = server.accept().await.unwrap();
-    assert_eq!(read_exact(&mut conn, first.len()).await, first);
-    // A second program on this computer: ignored.
-    other.send_to(&stun(4), bridge.local).await.unwrap();
-    // Not even malformed datagrams from the owner get through.
+    let (mut a, _) = server.accept().await.unwrap();
+    assert_eq!(read_exact(&mut a, first.len()).await, first);
+    // A second sender never reaches the first one's connection (and so
+    // its allocation), nor hears its replies.
+    let theirs = stun(4);
+    other.send_to(&theirs, bridge.local).await.unwrap();
+    let (mut b, _) = tokio::time::timeout(Duration::from_secs(5), server.accept())
+        .await
+        .expect("its own connection")
+        .unwrap();
+    assert_eq!(read_exact(&mut b, theirs.len()).await, theirs);
+    // Malformed datagrams get nowhere.
     lib.send_to(&[0x80, 0, 0, 0], bridge.local).await.unwrap();
     let next = stun(8);
     lib.send_to(&next, bridge.local).await.unwrap();
-    assert_eq!(read_exact(&mut conn, next.len()).await, next);
+    assert_eq!(read_exact(&mut a, next.len()).await, next);
+    let reply = stun(12);
+    a.write_all(&reply).await.unwrap();
+    assert_eq!(recv(&lib).await, reply);
+    let mut buf = [0u8; 64];
+    let stray = tokio::time::timeout(Duration::from_millis(200), other.recv_from(&mut buf)).await;
+    assert!(stray.is_err(), "the other sender hears nothing");
+}
+
+#[tokio::test]
+async fn senders_beyond_the_limit_are_ignored() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bridge = TurnBridge::start(tcp_dial(server.local_addr().unwrap().port()))
+        .await
+        .unwrap();
+    let mut socks = Vec::new();
+    for _ in 0..MAX_SENDERS {
+        let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        s.send_to(&stun(0), bridge.local).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), server.accept())
+            .await
+            .expect("a connection per sender")
+            .unwrap();
+        socks.push(s);
+    }
+    let late = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    late.send_to(&stun(0), bridge.local).await.unwrap();
+    let again = tokio::time::timeout(Duration::from_millis(500), server.accept()).await;
+    assert!(again.is_err(), "no connection for a fifth sender");
+}
+
+#[test]
+fn relay_addresses_the_signaling_server_may_not_name() {
+    let ok = |s: &str| dialable(s.parse().unwrap(), false);
+    for bad in [
+        "127.0.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "0.0.0.0",
+        "::",
+        "169.254.169.254",
+        "fe80::1",
+        "224.0.0.1",
+        "ff02::1",
+        "255.255.255.255",
+    ] {
+        assert!(!ok(bad), "{bad}");
+    }
+    for good in ["203.0.113.5", "192.168.1.10", "2001:db8::1", "100.64.0.1"] {
+        assert!(ok(good), "{good}");
+    }
+    assert!(dialable("127.0.0.1".parse().unwrap(), true));
+    assert!(!dialable("169.254.1.1".parse().unwrap(), true));
+}
+
+#[tokio::test]
+async fn a_server_on_this_computer_is_refused() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut dial = tcp_dial(server.local_addr().unwrap().port());
+    dial.allow_loopback = false;
+    let bridge = TurnBridge::start(dial).await.unwrap();
+    let lib = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    lib.send_to(&stun(0), bridge.local).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_millis(500), server.accept()).await;
+    assert!(got.is_err(), "never dialed");
 }
 
 #[tokio::test]
@@ -313,6 +385,7 @@ async fn tls_bridge(port: u16, client: Arc<rustls::ClientConfig>) -> TurnBridge 
         port,
         tls: Some(client),
         reconnect_interval: Duration::ZERO,
+        allow_loopback: true,
     })
     .await
     .unwrap()
