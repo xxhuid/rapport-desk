@@ -397,7 +397,7 @@
 
 #### 2.14 ICE 与选路
 
-> 详细设计（与 2.15 合写）：[`stage2-ice-recovery-design.md`](stage2-ice-recovery-design.md)（草案，待负责人确认）。查代码发现：现在没有 STUN，跨网络打不了洞；webrtc-rs 只支持经 UDP 连中继，TCP / TLS 中继要在 `transport` 里补一个本机 TURN 桥（设计 3.2）。
+> 详细设计（与 2.15 合写）：[`stage2-ice-recovery-design.md`](stage2-ice-recovery-design.md)（已确认，负责人 2026-12-12，全部按建议）。查代码发现：现在没有 STUN，跨网络打不了洞；webrtc-rs 只支持经 UDP 连中继，TCP / TLS 中继要在 `transport` 里补一个本机 TURN 桥（设计 3.2）。
 
 - TURN 凭证接入 ICE 配置（UDP 3478、TCP 3478、TLS 443）；Trickle ICE：密钥就绪前缓存候选，就绪后密封发送（协议 6.6）。
 - 选路策略：阶段 2 只用 `PATH_DIRECT_FIRST`（ICE 默认，直连失败走中继），**始终收集 TURN UDP、TCP、TLS 443 三种中继候选**。选路接口留好，`PATH_BEST_MEASURED`（按实测择优）在阶段 4 做。`PathReport` 周期上报，阶段 2 先用于统计和日志。
@@ -427,7 +427,7 @@
 
 #### 2.18 安全审查
 
-- 2.1、2.2、2.4（认证相关的 PR）、2.5、2.6（`rapport-controller` 的 PR）、2.7（第 1 步）、2.8、2.9、2.10（第 1 步）的每个 PR 单独开会话审查，按 `security.md` 10.1 的清单；审查意见和处理结果写在 PR 里。
+- 2.1、2.2、2.4（认证相关的 PR）、2.5、2.6（`rapport-controller` 的 PR）、2.7（第 1 步）、2.8、2.9、2.10（第 1 步）、2.14（第 1 步：TURN 桥）、2.15（恢复流程）的每个 PR 单独开会话审查，按 `security.md` 10.1 的清单；审查意见和处理结果写在 PR 里。
 
 #### 2.19 删除 `dev-lan`
 
