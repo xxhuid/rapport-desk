@@ -27,14 +27,15 @@ use rapport_protocol::v1::PathReport;
 use rapport_protocol::v1::{
     ControlMessage, ErrorCode, Hangup, IceCandidate as SealedCandidate, IceEndOfCandidates, Notice,
     NoticeKind, NoticeLevel, PeerEnvelope, Permission, QualityMode, Sealed, SessionDescription,
-    SessionEstablished, TurnCredentials, control_message, peer_envelope, sealed_payload,
-    signal_message,
+    SessionEstablished, TurnCredentials, TurnRefresh, control_message, peer_envelope,
+    sealed_payload, signal_message,
 };
 use rapport_session::establish::{
     AgentEstablish, AgentProgress, Failure, FailureKind, SealedChannel, SecondFactor,
-    SecondFactorError,
+    SecondFactorError, check_description,
 };
 use rapport_session::path::{PathLog, combined_path};
+use rapport_session::recovery::{RestartGate, TURN_REFRESH_MARGIN};
 use rapport_session::{AgentAction, AgentSession, Outgoing};
 use rapport_transport::{
     Event, IceCandidate, IceServer, Peer, Role, TransportConfig, sdp_fingerprint,
@@ -165,6 +166,9 @@ pub enum FromSession {
         session: SessionId,
         reason: EndReason,
     },
+    /// The connection broke and the session waits for the controller's ICE
+    /// restart (`true`), or is back (`false`); the banner says so.
+    Recovering { session: SessionId, on: bool },
 }
 
 /// The stored second factor, with every code counted as wrong before it
@@ -635,8 +639,11 @@ impl Incoming {
         let mut cfg = TransportConfig::new(Role::Agent);
         cfg.udp_addrs = self.options.udp_addrs.clone();
         cfg.max_bitrate_bps = u64::from(self.options.max_kbps) * 1000;
+        let mut turn_expires_at_s = None;
         if self.options.use_relay {
-            cfg.ice_servers = self.latest_turn().map(ice_servers).unwrap_or_default();
+            let latest = self.latest_turn();
+            turn_expires_at_s = latest.as_ref().map(|t| t.expires_at_s);
+            cfg.ice_servers = latest.map(ice_servers).unwrap_or_default();
         }
         let start_kbps = u32::try_from(cfg.initial_bitrate_bps / 1000).unwrap_or(1000);
         let (peer, events) = match Peer::new(cfg).await {
@@ -708,6 +715,11 @@ impl Incoming {
             early: Vec::new(),
             early_bytes: 0,
             path_log: PathLog::new(Instant::now()),
+            restarts: RestartGate::default(),
+            turn_expires_at_s,
+            turn_refresh_sent: None,
+            quality: None,
+            interrupted_at: None,
         };
         for s in pending {
             if let Err(end) = self.on_live_sealed(&mut live, &s).await {
@@ -778,15 +790,114 @@ impl Incoming {
                 Ok(())
             }
             Ok(sealed_payload::Body::IceEnd(_)) => Ok(()),
+            Ok(sealed_payload::Body::IceRestart(d)) => self.on_ice_restart(live, d).await,
             Ok(_) => {
                 tracing::warn!("session {:?}: unexpected sealed message", self.id);
                 Err(End::new(EndReason::Error, ErrorCode::UnexpectedMessage))
+            }
+            // Once connected, signaling cannot end the session this way
+            // (review of PR #68, finding 3): dropped, genuine ones still open.
+            Err(f) if live.channel.tolerates_loss() => {
+                tracing::warn!(
+                    "security: session {:?}: sealed message dropped: {f}",
+                    self.id
+                );
+                Ok(())
             }
             Err(f) => {
                 tracing::warn!("session {:?}: {f}", self.id);
                 Err(End::new(EndReason::Error, f.code))
             }
         }
+    }
+
+    /// Keeps the relay credentials of a running session fresh, so an ICE
+    /// restart can allocate anew (design §5.2 step 3). The server sends the
+    /// new ones to both sides; the controller cannot ask itself (its local
+    /// IPC has no such message), so the agent does, at most every 30 s
+    /// (the server allows 2 a minute per session).
+    fn refresh_turn(&self, live: &mut Live, now: Instant) {
+        let Some(expires) = live.turn_expires_at_s else {
+            return;
+        };
+        if !live.verified
+            || live
+                .turn_refresh_sent
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(30))
+        {
+            return;
+        }
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if expires.saturating_sub(now_s) > TURN_REFRESH_MARGIN.as_secs() {
+            return;
+        }
+        live.turn_refresh_sent = Some(now);
+        let body = signal_message::Body::TurnRefresh(TurnRefresh {
+            session_id: self.id.as_bytes().to_vec(),
+        });
+        if let Err(e) = self.signal.send(body) {
+            tracing::debug!(
+                "session {:?}: cannot ask for relay credentials: {e}",
+                self.id
+            );
+        }
+    }
+
+    /// The controller restarts ICE (design §5.3 step 3). It came sealed, so
+    /// it is from this session's controller; it must still name the DTLS
+    /// certificate the session started with.
+    async fn on_ice_restart(&mut self, live: &mut Live, d: SessionDescription) -> Result<(), End> {
+        if let Err(f) = check_description(&d) {
+            tracing::warn!("session {:?}: ICE restart: {f}", self.id);
+            return Err(End::new(EndReason::Error, f.code));
+        }
+        let sealed_ok = d.dtls_fingerprint_sha256.ct_eq(&live.claimed);
+        let sdp_ok = match sdp_fingerprint(&d.sdp) {
+            Ok(f) => f.ct_eq(&live.claimed),
+            Err(_) => 0.into(),
+        };
+        if !bool::from(sealed_ok & sdp_ok) {
+            return Err(self.fingerprint_mismatch("ICE restart names another certificate"));
+        }
+        if !live.verified {
+            tracing::debug!(
+                "session {:?}: ICE restart before connecting ignored",
+                self.id
+            );
+            return Ok(());
+        }
+        if !live.restarts.allow(Instant::now()) {
+            tracing::warn!("session {:?}: too many ICE restarts; one dropped", self.id);
+            return Ok(());
+        }
+        // The controller may have noticed first (design §5.3 step 6).
+        let actions = live.session.interrupt(Instant::now());
+        if let Some(end) = self.run_actions(live, actions).await {
+            return Err(end);
+        }
+        let answer = match live.peer.accept_ice_restart(&d.sdp).await {
+            Ok(a) => a,
+            Err(_) => {
+                // The error text may quote the SDP (addresses): not logged.
+                tracing::warn!("session {:?}: ICE restart offer rejected", self.id);
+                return Ok(());
+            }
+        };
+        let fingerprint = match live.peer.local_fingerprint().await {
+            Ok(f) => f,
+            Err(_) => return Err(End::new(EndReason::Error, ErrorCode::Internal)),
+        };
+        tracing::info!("session {:?}: ICE restart answered", self.id);
+        let body = sealed_payload::Body::Answer(SessionDescription {
+            sdp: answer,
+            dtls_fingerprint_sha256: fingerprint.to_vec(),
+        });
+        if !self.send_sealed(&mut live.channel, body) {
+            return Err(End::new(EndReason::Error, ErrorCode::Internal));
+        }
+        Ok(())
     }
 
     async fn live_loop(&mut self, live: &mut Live, mut events: mpsc::Receiver<Event>) -> End {
@@ -860,8 +971,17 @@ impl Incoming {
                     None
                 }
             },
-            // Relay refresh belongs to task 2.14.
-            ToSession::Turn(_) => None,
+            // Refreshed credentials (the controller's `TurnRefresh`): used
+            // from the next ICE restart on (design §5.2 step 3).
+            ToSession::Turn(t) => {
+                if self.options.use_relay {
+                    live.turn_expires_at_s = Some(t.expires_at_s);
+                    if live.peer.set_ice_servers(&ice_servers(t)).await.is_err() {
+                        tracing::warn!("session {:?}: new relay credentials not applied", self.id);
+                    }
+                }
+                None
+            }
         }
     }
 
@@ -940,6 +1060,9 @@ impl Incoming {
                 match live.peer.verify_remote_fingerprint(&live.claimed).await {
                     Ok(()) => {
                         live.verified = true;
+                        // Signaling may lose messages from now on
+                        // (recovery design §5, review of PR #68).
+                        live.channel.tolerate_loss();
                         tracing::info!(
                             "session {:?}: connected to {}, DTLS fingerprint verified",
                             self.id,
@@ -971,6 +1094,13 @@ impl Incoming {
                     m.request_keyframe();
                 }
                 None
+            }
+            // A connected session waits for the controller's ICE restart
+            // (design §5.1); one that never connected is over.
+            // Not started yet: nothing to recover (finding 4).
+            Event::Failed if live.verified && live.session.is_started() => {
+                let actions = live.session.interrupt(Instant::now());
+                self.run_actions(live, actions).await
             }
             Event::Failed | Event::Closed => Some(End::quiet(EndReason::Lost)),
             // ICE may recover; the session heartbeat decides (3 s).
@@ -1058,6 +1188,7 @@ impl Incoming {
             let bwe = live.peer.bandwidth_estimate_bps() / 1000;
             m.update_bandwidth(now, u32::try_from(bwe).unwrap_or(u32::MAX));
         }
+        self.refresh_turn(live, now);
         if live.verified && live.session.path_report_due(now) {
             let id = format!("{:?}", self.id);
             report_path(&id, live, now).await;
@@ -1116,6 +1247,45 @@ impl Incoming {
                     ));
                     tracing::info!("session {:?}: streaming display #{display_id}", self.id);
                 }
+                AgentAction::Interrupted => {
+                    // Design §5.3 step 1: no capture or encoding for a path
+                    // that is down; the session itself stays.
+                    live.media = None;
+                    live.interrupted_at = Some(Instant::now());
+                    tracing::info!("session {:?}: connection interrupted, waiting", self.id);
+                    let _ = self
+                        .manager
+                        .send(FromSession::Recovering {
+                            session: self.id,
+                            on: true,
+                        })
+                        .await;
+                }
+                AgentAction::Resumed => {
+                    let display_id = live.session.active_display();
+                    let m = self
+                        .host
+                        .pipeline
+                        .subscribe(display_id, live.limits, Instant::now());
+                    if let Some((mode, kbps)) = live.quality {
+                        m.set_quality(mode, kbps);
+                    }
+                    m.request_keyframe();
+                    live.media = Some(m);
+                    let after = live.interrupted_at.take().map(|t| t.elapsed());
+                    tracing::info!(
+                        "session {:?}: connection back after {:.1} s",
+                        self.id,
+                        after.unwrap_or_default().as_secs_f64()
+                    );
+                    let _ = self
+                        .manager
+                        .send(FromSession::Recovering {
+                            session: self.id,
+                            on: false,
+                        })
+                        .await;
+                }
                 AgentAction::SelectDisplay(id) => {
                     if let Some(m) = &live.media {
                         m.select_display(id);
@@ -1123,6 +1293,7 @@ impl Incoming {
                 }
                 AgentAction::Quality(q) => {
                     let mode = QualityMode::try_from(q.mode).unwrap_or(QualityMode::QualityAuto);
+                    live.quality = Some((mode, q.max_bitrate_kbps));
                     if let Some(m) = &live.media {
                         m.set_quality(mode, q.max_bitrate_kbps);
                     }
@@ -1135,7 +1306,6 @@ impl Incoming {
     }
 }
 
-/// A session once WebRTC is being set up.
 /// Design §4.3: our path, the session RTT, the loss the controller reports
 /// and our send-rate estimate. A free function: the task must stay `Send`.
 async fn report_path(id: &str, live: &mut Live, now: Instant) {
@@ -1164,6 +1334,7 @@ async fn report_path(id: &str, live: &mut Live, now: Instant) {
     let _ = live.peer.send(o.channel, &o.data).await;
 }
 
+/// A session once WebRTC is being set up.
 struct Live {
     peer: Arc<Peer>,
     channel: SealedChannel,
@@ -1180,6 +1351,14 @@ struct Live {
     early: Vec<(Channel, Vec<u8>)>,
     early_bytes: usize,
     path_log: PathLog,
+    /// ICE restarts accepted in the last minute (design §5.3).
+    restarts: RestartGate,
+    /// When the relay credentials in use expire (UTC seconds).
+    turn_expires_at_s: Option<u64>,
+    turn_refresh_sent: Option<Instant>,
+    /// The controller's latest quality choice, kept for a resumed stream.
+    quality: Option<(QualityMode, u32)>,
+    interrupted_at: Option<Instant>,
 }
 
 const EARLY_MAX_MESSAGES: usize = 16;

@@ -212,21 +212,100 @@ fn secure_desktop_notice_is_repeated_slowly_and_reset_when_capture_resumes() {
     assert!(a.secure_desktop(t0 + Duration::from_millis(2100)).is_some());
 }
 
+fn not_sends(v: &[AgentAction]) -> Vec<&AgentAction> {
+    v.iter()
+        .filter(|x| !matches!(x, AgentAction::Send(_)))
+        .collect()
+}
+
 #[test]
-fn heartbeat_timeout_releases_keys_once() {
+fn a_heartbeat_timeout_starts_recovery_and_releases_keys_once() {
     let t0 = Instant::now();
     let (_, mut a, _) = handshake(t0, vec![Permission::Input]);
-    assert!(
-        a.tick(t0 + Duration::from_millis(500))
-            .iter()
-            .all(|x| matches!(x, AgentAction::Send(_)))
-    );
+    assert!(not_sends(&a.tick(t0 + Duration::from_millis(500))).is_empty());
     let dead = a.tick(t0 + HEARTBEAT_TIMEOUT);
-    assert!(dead.contains(&AgentAction::ReleaseAll) && dead.contains(&AgentAction::SessionLost));
-    assert!(
-        a.tick(t0 + HEARTBEAT_TIMEOUT * 2).is_empty(),
-        "reported only once"
+    assert_eq!(
+        not_sends(&dead),
+        vec![&AgentAction::ReleaseAll, &AgentAction::Interrupted]
     );
+    assert!(a.is_recovering());
+    // Only once; pings go on so the controller can answer.
+    let later = a.tick(t0 + HEARTBEAT_TIMEOUT * 2);
+    assert!(not_sends(&later).is_empty());
+    assert!(later.iter().any(|x| matches!(x, AgentAction::Send(_))));
+    // No path reports while recovering.
+    assert!(!a.path_report_due(t0 + HEARTBEAT_TIMEOUT * 2));
+}
+
+#[test]
+fn recovery_ends_with_the_next_control_message() {
+    let t0 = Instant::now();
+    let (mut c, mut a, _) = handshake(t0, vec![Permission::Input]);
+    let t1 = t0 + HEARTBEAT_TIMEOUT;
+    assert!(c.tick(t1).contains(&ControllerEvent::Interrupted));
+    assert_eq!(c.recovering_since(), Some(t1));
+    assert!(not_sends(&a.tick(t1)).contains(&&AgentAction::Interrupted));
+    // Input sent meanwhile is not injected.
+    let key = c.key(4, true, None);
+    assert!(a.on_input(t1, &key.data).unwrap().is_empty());
+    // ICE is back: the first control message ends the recovery, both ways.
+    let t2 = t1 + Duration::from_secs(5);
+    let ping = c
+        .tick(t2)
+        .into_iter()
+        .find_map(|e| match e {
+            ControllerEvent::Send(o) => Some(o),
+            _ => None,
+        })
+        .expect("a ping");
+    let back = a.on_control(t2, &ping.data).unwrap();
+    assert_eq!(back.first(), Some(&AgentAction::Resumed));
+    assert!(!a.is_recovering());
+    let ev = to_controller(&mut c, t2, &back);
+    assert_eq!(ev.first(), Some(&ControllerEvent::Resumed));
+    assert_eq!(c.recovering_since(), None);
+    // Input works again.
+    let key = c.key(4, true, None);
+    assert!(!a.on_input(t2, &key.data).unwrap().is_empty());
+}
+
+#[test]
+fn thirty_seconds_without_recovery_end_the_session() {
+    use rapport_session::recovery::RECOVERY_LIMIT;
+    let t0 = Instant::now();
+    let (mut c, mut a, _) = handshake(t0, vec![Permission::Input]);
+    let t1 = t0 + HEARTBEAT_TIMEOUT;
+    c.tick(t1);
+    a.tick(t1);
+    let almost = t1 + RECOVERY_LIMIT - Duration::from_millis(1);
+    assert!(!c.tick(almost).contains(&ControllerEvent::SessionLost));
+    assert!(!a.tick(almost).contains(&AgentAction::SessionLost));
+    assert!(
+        c.tick(t1 + RECOVERY_LIMIT)
+            .contains(&ControllerEvent::SessionLost)
+    );
+    assert!(
+        a.tick(t1 + RECOVERY_LIMIT)
+            .contains(&AgentAction::SessionLost)
+    );
+    // Then nothing at all.
+    assert!(c.tick(t1 + RECOVERY_LIMIT * 2).is_empty());
+    assert!(a.tick(t1 + RECOVERY_LIMIT * 2).is_empty());
+}
+
+#[test]
+fn ice_failure_interrupts_at_once_but_only_an_active_session() {
+    let t0 = Instant::now();
+    let mut fresh = ControllerSession::new(t0, vec![Permission::View], 1);
+    assert!(fresh.interrupt(t0).is_empty(), "not started");
+    let (mut c, mut a, _) = handshake(t0, vec![Permission::Input]);
+    assert_eq!(c.interrupt(t0), vec![ControllerEvent::Interrupted]);
+    assert!(c.interrupt(t0).is_empty(), "already recovering");
+    assert_eq!(
+        a.interrupt(t0),
+        vec![AgentAction::ReleaseAll, AgentAction::Interrupted]
+    );
+    assert!(a.interrupt(t0).is_empty());
 }
 
 #[test]

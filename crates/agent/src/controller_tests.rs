@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rapport_controller::{
-    AgentLink, BookStore, ConnectError, ConnectOptions, ConnectParams, Connection, Password,
-    SecondFactorCode, Stage, connect,
+    AgentLink, BookStore, ConnectError, ConnectOptions, ConnectParams, Connection, LocalSession,
+    Password, Restarter, SecondFactorCode, Stage, connect,
 };
 use rapport_crypto::{IdentityKey, PasswordRecord};
 use rapport_keystore::MemoryStore;
@@ -513,4 +513,185 @@ async fn a_flood_of_candidates_before_the_answer_is_refused() {
     assert_eq!(err, ConnectError::Remote(ErrorCode::UnexpectedMessage));
     assert_eq!(told, ErrorCode::UnexpectedMessage);
     assert!(book_empty);
+}
+
+/// A connected session and what recovery needs, as the client keeps them.
+async fn recoverable(local: &Local, agent: &Agent) -> (Connected, LocalSession, Restarter) {
+    let (c, _) = local.connect(&agent.id, PASSWORD, None, None).await;
+    let c = c.expect("connected");
+    let mut s = Connected {
+        sid: c.session.id().as_bytes().to_vec(),
+        peer: c.peer,
+        events: c.events,
+        seen: c.early,
+        session: ControllerSession::new(
+            Instant::now(),
+            vec![Permission::View, Permission::Input],
+            0,
+        ),
+    };
+    s.wait(|e| *e == Event::ChannelOpen(Channel::Control)).await;
+    s.wait(|e| *e == Event::ChannelOpen(Channel::Input)).await;
+    s.start().await;
+    s.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+    (s, c.session, c.recovery)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ice_restart_pauses_the_stream_and_the_next_control_message_resumes_it() {
+    // Recovery design §5.2 and §5.3: the controller restarts ICE over
+    // sealed signaling; the agent answers with the same certificate.
+    let (agent, url) = Agent::start(true).await;
+    let local = Local::start(&url).await;
+    let (mut s, mut signal, mut recovery) = recoverable(&local, &agent).await;
+
+    recovery.begin(Instant::now());
+    assert!(
+        recovery
+            .tick(Instant::now(), &s.peer, &mut signal)
+            .await
+            .unwrap()
+    );
+    // Not again before 8 s.
+    assert!(
+        !recovery
+            .tick(Instant::now(), &s.peer, &mut signal)
+            .await
+            .unwrap()
+    );
+    // The answer (and nothing that ends the session) comes back sealed.
+    let msg = tokio::time::timeout(Duration::from_secs(10), signal.recv())
+        .await
+        .expect("answer in time")
+        .expect("session open");
+    assert!(
+        matches!(&msg, rapport_controller::Inbound::Envelope(e)
+            if matches!(e.body, Some(peer_envelope::Body::Sealed(_)))),
+        "{msg:?}"
+    );
+    recovery
+        .on_inbound(&s.peer, msg)
+        .await
+        .expect("answer accepted");
+
+    // The agent paused (design §5.3 step 1): no more video ...
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.seen.clear();
+    while s.events.try_recv().is_ok() {}
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut late = Vec::new();
+    while let Ok(e) = s.events.try_recv() {
+        late.push(e);
+    }
+    assert!(
+        !late.iter().any(|e| matches!(e, Event::VideoFrame { .. })),
+        "video while interrupted"
+    );
+    // ... until the next control message.
+    let o = s
+        .session
+        .quality(rapport_protocol::v1::QualityMode::QualityAuto);
+    s.peer.send(o.channel, &o.data).await.unwrap();
+    s.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+    assert_eq!(recovery.end(), Some(1));
+    let ev = agent.audit.events();
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, rapport_protocol::audit::Event::SessionEnded { .. })),
+        "{ev:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ice_restart_naming_another_certificate_ends_the_session() {
+    // Recovery design §5.3 step 3: the fingerprint must be the one the
+    // session started with, even in a sealed message.
+    let (agent, url) = Agent::start(true).await;
+    let local = Local::start(&url).await;
+    let (s, mut signal, mut recovery) = recoverable(&local, &agent).await;
+
+    let sdp = s.peer.ice_restart_offer().await.unwrap();
+    let sealed = recovery
+        .seal_for_tests(sealed_payload::Body::IceRestart(SessionDescription {
+            sdp,
+            dtls_fingerprint_sha256: vec![7; 32],
+        }))
+        .unwrap();
+    signal
+        .send(peer_envelope::Body::Sealed(sealed), Vec::new())
+        .await
+        .unwrap();
+    let ev = agent
+        .audited(|e| matches!(e, rapport_protocol::audit::Event::SessionEnded { .. }))
+        .await;
+    let Some(rapport_protocol::audit::Event::SessionEnded { reason, .. }) = ev
+        .iter()
+        .find(|e| matches!(e, rapport_protocol::audit::Event::SessionEnded { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        *reason,
+        rapport_protocol::audit::EndReason::FingerprintMismatch
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_survives_a_lost_and_a_forged_signaling_message() {
+    // Review of PR #68, finding 1 and 3: once connected, signaling may
+    // lose a sealed message (a gap in `seq`), and a forged one is dropped
+    // instead of ending the session.
+    let (agent, url) = Agent::start(true).await;
+    let local = Local::start(&url).await;
+    let (mut s, mut signal, mut recovery) = recoverable(&local, &agent).await;
+
+    // Lost on the way: sealed, never delivered.
+    let lost = recovery
+        .seal_for_tests(sealed_payload::Body::IceEnd(Default::default()))
+        .unwrap();
+    // Forged: a later seq the agent has not seen, garbage inside.
+    let forged = rapport_protocol::v1::Sealed {
+        seq: lost.seq + 5,
+        ciphertext: vec![0; 64],
+    };
+    signal
+        .send(peer_envelope::Body::Sealed(forged), Vec::new())
+        .await
+        .unwrap();
+
+    recovery.begin(Instant::now());
+    assert!(
+        recovery
+            .tick(Instant::now(), &s.peer, &mut signal)
+            .await
+            .unwrap()
+    );
+    let msg = tokio::time::timeout(Duration::from_secs(10), signal.recv())
+        .await
+        .expect("answer in time")
+        .expect("session open");
+    assert!(
+        matches!(&msg, rapport_controller::Inbound::Envelope(e)
+            if matches!(e.body, Some(peer_envelope::Body::Sealed(_)))),
+        "{msg:?}"
+    );
+    recovery
+        .on_inbound(&s.peer, msg)
+        .await
+        .expect("answer accepted");
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.seen.clear();
+    while s.events.try_recv().is_ok() {}
+    let o = s
+        .session
+        .quality(rapport_protocol::v1::QualityMode::QualityAuto);
+    s.peer.send(o.channel, &o.data).await.unwrap();
+    s.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+    let ev = agent.audit.events();
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, rapport_protocol::audit::Event::SessionEnded { .. })),
+        "{ev:?}"
+    );
 }

@@ -493,6 +493,10 @@ ciphertext = ChaCha20-Poly1305(k_dir, nonce, aad, SealedPayload 的序列化字�
 
 - 每个方向 `seq` 从 0 开始，**每条加 1，必须连续**：接收方只接受"上一条 + 1"（第一条必须是 0）。信令走可靠、有序的 wss，正常情况下不会重复、乱序或跳号；出现任何一种都说明消息被重放、调换或删除（负责人 2026-12-04 确认，原为"只要大于已处理的最大值即可"）。
 - `seq` 不符或解密失败 → **立即断开**（`SEALED_DECRYPT_FAILED`），之后该方向不再接受任何密封消息。
+- **连上之后放宽**（负责人 2026-12-12 确认，PR #68 安全审查发现 1）：DTLS 证书验证通过之后，断线恢复要经信令收发 `ice_restart` 和候选，而这正是信令可能真丢消息的时候（对方连接已断但还没发现、`PEER_OFFLINE`、本机 IPC 重连、限速）。从这时起：
+  - 接受任何**大于上一条已接受序号**的 `seq`（允许跳号，不允许倒退，重放仍被拒绝）；
+  - `seq` 不符或解密失败的消息**丢弃并写 `security:` 警告日志，不断开**，通道照常接受之后的真消息（被拒的消息不改变已接受的序号）；
+  - 这样信令能做的仍然只有丢弃或乱发会被丢弃的消息，不能结束一个正常的会话。验证之前（认证和建立连接阶段）仍按上面的严格规则。
 - `SealedPayload` 是一个 `oneof`：`Offer`、`Answer`、`IceCandidate`、`IceEndOfCandidates`、`TotpProof`、`ResumeProof`、`IceRestart`、`ControllerProof`。一个 `Sealed` 只装一条；C 的"第一条密封消息"实际是连续几条（`ControllerProof`、可选 `TotpProof`、`Offer`），A 全部验过才处理 `Offer`。
 - 密封消息在整个会话期间可用（ICE 重启、断线后重新协商都走它）。
 

@@ -69,6 +69,7 @@ stats-summary = { $width } × { $height } · { $fps } 帧/秒 · { $rtt ->
         [hw] 硬件解码
        *[sw] 软件解码
     }
+notice-recovering = 连接中断，正在重新连接…（已等待 { $seconds } 秒）。键盘和鼠标暂时不会发送。
 notice-secure-desktop = 被控端正在显示 UAC 提示或登录界面，暂时无法远程查看或操作，请在被控端本机处理。处理完画面会自动恢复。
 path-lan = 局域网
 path-direct-v6 = 直连 · IPv6

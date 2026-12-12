@@ -9,7 +9,7 @@
 
 use crate::commands::{Client, Failure, Reason, internal, session_hex};
 use crate::video;
-use rapport_controller::LocalSession;
+use rapport_controller::{LocalSession, RecoveryError, Restarter};
 use rapport_crypto::SessionId;
 use rapport_input::MouseButton;
 use rapport_protocol::Channel;
@@ -41,6 +41,10 @@ pub enum ToNet {
 /// prompt, lock screen), which it cannot capture or control, or video
 /// resumed.
 pub const SECURE_DESKTOP_EVENT: &str = "secure-desktop";
+/// UI event ([`Recovering`]): the connection broke and is being restored
+/// (design §5.2), once a second while it lasts, then once with `active`
+/// false.
+pub const RECOVERING_EVENT: &str = "recovering";
 /// UI event ([`Stats`]), once a second per session.
 pub const STATS_EVENT: &str = "stats";
 /// UI event ([`Ended`]): the session ended by itself (not by `disconnect`).
@@ -51,6 +55,14 @@ pub const ENDED_EVENT: &str = "session-ended";
 pub struct SecureDesktop {
     pub session: String,
     pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recovering {
+    pub session: String,
+    pub active: bool,
+    pub elapsed_s: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,6 +185,7 @@ pub async fn run(
     early: Vec<Event>,
     expected_fp: Option<[u8; 32]>,
     signal: Option<LocalSession>,
+    recovery: Option<Restarter>,
     view_only: bool,
 ) -> Result<(), Failure> {
     let events = with_early(early, events);
@@ -231,13 +244,27 @@ pub async fn run(
             to_render: &render_tx,
         };
         let mut signal = signal;
-        let failure = net_loop(&ctx, events, net_rx, expected_fp, &mut signal).await;
+        let mut recovery = recovery;
+        let failure = net_loop(
+            &ctx,
+            events,
+            net_rx,
+            expected_fp,
+            &mut signal,
+            &mut recovery,
+        )
+        .await;
         let _ = peer.close().await;
         if let Some(s) = signal {
             match &failure {
                 // We hung up: the agent heard it on the control channel;
                 // signaling cleans up its side too (design §6.6).
                 None => s.hang_up(ErrorCode::EndedByPeer).await,
+                // Not recovered in time: the agent may not hear it either
+                // (recovery design §5.2 step 7).
+                Some(f) if f.reason == Reason::SessionLost.code() => {
+                    s.hang_up(ErrorCode::SessionTimeout).await
+                }
                 Some(_) => s.close().await,
             }
         }
@@ -322,6 +349,40 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    fn recovering(&self, active: bool, elapsed: Duration) {
+        let _ = self.app.emit(
+            RECOVERING_EVENT,
+            Recovering {
+                session: session_hex(&self.session),
+                active,
+                elapsed_s: elapsed.as_secs(),
+            },
+        );
+    }
+
+    /// The session layer's `Interrupted` / `Resumed` (design §5.2).
+    async fn on_liveness(&self, e: &ControllerEvent, recovery: &mut Option<Restarter>) {
+        match e {
+            ControllerEvent::Interrupted => {
+                tracing::info!("connection interrupted; recovering");
+                if let Some(r) = recovery {
+                    r.begin(Instant::now());
+                }
+                self.recovering(true, Duration::ZERO);
+            }
+            ControllerEvent::Resumed => {
+                let attempts = recovery.as_mut().and_then(Restarter::end);
+                tracing::info!(
+                    "connection recovered after {} ICE restart(s)",
+                    attempts.unwrap_or(0)
+                );
+                let _ = self.peer.request_keyframe().await;
+                self.recovering(false, Duration::ZERO);
+            }
+            _ => {}
+        }
+    }
+
     fn secure_desktop(&self, active: bool) {
         let _ = self.app.emit(
             SECURE_DESKTOP_EVENT,
@@ -340,6 +401,7 @@ async fn net_loop(
     mut from_ui: mpsc::UnboundedReceiver<ToNet>,
     expected_fp: Option<[u8; 32]>,
     signal: &mut Option<LocalSession>,
+    recovery: &mut Option<Restarter>,
 ) -> Option<Failure> {
     let (peer, to_render, session_id) = (ctx.peer, ctx.to_render, ctx.session);
     let mut session =
@@ -398,6 +460,7 @@ async fn net_loop(
                                 }
                                 ControllerEvent::Hangup { reason } => return Some(hangup_failure(reason)),
                                 ControllerEvent::SessionLost => return Some(Failure::new(Reason::SessionLost)),
+                                e @ (ControllerEvent::Interrupted | ControllerEvent::Resumed) => ctx.on_liveness(&e, recovery).await,
                                 _ => {}
                             }
                         }
@@ -436,8 +499,38 @@ async fn net_loop(
                         // frames back until it arrives.
                         tracing::debug!("video packets lost; waiting for a keyframe");
                     }
-                    Event::Disconnected | Event::Failed | Event::Closed => {
+                    // Often back within a second by itself; the heartbeat
+                    // decides (design §5.1).
+                    Event::Disconnected => tracing::debug!("ICE disconnected"),
+                    Event::Failed => {
+                        let evs = session.interrupt(Instant::now());
+                        if evs.is_empty() && session.recovering_since().is_none() {
+                            // Not started yet: nothing to recover (review of
+                            // PR #68, finding 4).
+                            return Some(Failure::with(Reason::ConnectionLost, "Failed"));
+                        }
+                        for e in evs {
+                            ctx.on_liveness(&e, recovery).await;
+                        }
+                    }
+                    Event::Closed => {
                         return Some(Failure::with(Reason::ConnectionLost, format!("{ev:?}")));
+                    }
+                    // Candidates of an ICE restart (the first ones went with
+                    // the connection setup).
+                    Event::LocalCandidate(c) => {
+                        if let (Some(r), Some(s)) = (recovery.as_mut(), signal.as_mut())
+                            && let Err(e) = r.on_local_candidate(c, s).await
+                        {
+                            return Some(Failure::with(Reason::Internal, e.to_string()));
+                        }
+                    }
+                    Event::GatheringComplete => {
+                        if let (Some(r), Some(s)) = (recovery.as_mut(), signal.as_mut())
+                            && let Err(e) = r.on_gathering_complete(s).await
+                        {
+                            return Some(Failure::with(Reason::Internal, e.to_string()));
+                        }
                     }
                     _ => {}
                 }
@@ -445,6 +538,13 @@ async fn net_loop(
             msg = from_ui.recv() => {
                 // All senders gone: the client is shutting down.
                 let msg = msg?;
+                // No input while the connection is down: keys are released
+                // at the agent and not replayed (design §5.2 step 1).
+                if session.recovering_since().is_some()
+                    && matches!(msg, ToNet::Key { .. } | ToNet::Move { .. } | ToNet::Button { .. } | ToNet::Wheel { .. })
+                {
+                    continue;
+                }
                 let out = match msg {
                     ToNet::Key { hid, down } => session.key(hid, down, None),
                     ToNet::Move { x, y } => session.mouse_move(active_display, x, y),
@@ -467,10 +567,23 @@ async fn net_loop(
                 let _ = peer.send(out.channel, &out.data).await;
             }
             msg = from_signal(signal) => {
-                if msg.is_none() {
-                    // The agent link is gone: the session itself goes on.
+                let Some(msg) = msg else {
+                    // The agent link is gone: the session itself goes on,
+                    // without ICE restarts.
                     tracing::info!("session continues without the local agent");
                     *signal = None;
+                    continue;
+                };
+                if let Some(r) = recovery.as_mut()
+                    && let Err(e) = r.on_inbound(peer, msg).await
+                {
+                    return Some(match e {
+                        RecoveryError::Security(why) => {
+                            tracing::warn!("security: {why}");
+                            Failure::with(Reason::Security, why)
+                        }
+                        e => Failure::with(Reason::Internal, e.to_string()),
+                    });
                 }
             }
             _ = tick.tick() => {
@@ -480,7 +593,19 @@ async fn net_loop(
                             let _ = peer.send(o.channel, &o.data).await;
                         }
                         ControllerEvent::SessionLost => return Some(Failure::new(Reason::SessionLost)),
+                        e @ (ControllerEvent::Interrupted | ControllerEvent::Resumed) => ctx.on_liveness(&e, recovery).await,
                         _ => {}
+                    }
+                }
+                let now = Instant::now();
+                if let Some(since) = session.recovering_since() {
+                    if let (Some(r), Some(s)) = (recovery.as_mut(), signal.as_mut())
+                        && let Err(e) = r.tick(now, peer, s).await
+                    {
+                        return Some(Failure::with(Reason::Internal, e.to_string()));
+                    }
+                    if last_rtt.elapsed() >= Duration::from_secs(1) {
+                        ctx.recovering(true, now.saturating_duration_since(since));
                     }
                 }
                 if last_rtt.elapsed() >= Duration::from_secs(1) {

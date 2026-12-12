@@ -3,6 +3,7 @@
 
 use crate::cursor::ShapeCache;
 use crate::path::{ReportTimer, check_path_report, report_message};
+use crate::recovery::{Liveness, RECOVERY_LIMIT};
 use crate::{HeartbeatMonitor, Outgoing, Pinger, SessionError, decode};
 use rapport_protocol::Channel;
 use rapport_protocol::v1::{
@@ -43,6 +44,12 @@ pub enum ControllerEvent {
     },
     /// The agent's latest path report, already checked.
     PeerPath(PathReport),
+    /// No control message for `HEARTBEAT_TIMEOUT` (or ICE failed): show
+    /// "reconnecting", stop sending input, restart ICE (design §5.2).
+    Interrupted,
+    /// A control message arrived again: back to normal.
+    Resumed,
+    /// Not recovered within [`RECOVERY_LIMIT`](crate::recovery::RECOVERY_LIMIT).
     SessionLost,
     Hangup {
         reason: i32,
@@ -53,7 +60,7 @@ pub struct ControllerSession {
     requested: Vec<Permission>,
     preferred_display: u32,
     started: bool,
-    lost: bool,
+    liveness: Liveness,
     heartbeat: HeartbeatMonitor,
     pinger: Pinger,
     shapes: ShapeCache,
@@ -70,7 +77,7 @@ impl ControllerSession {
             requested,
             preferred_display,
             started: false,
-            lost: false,
+            liveness: Liveness::Active,
             heartbeat: HeartbeatMonitor::new(now),
             pinger: Pinger::new(now),
             shapes: ShapeCache::default(),
@@ -99,7 +106,7 @@ impl ControllerSession {
     /// [`PATH_REPORT_INTERVAL`](crate::path::PATH_REPORT_INTERVAL), once the
     /// session has started).
     pub fn path_report_due(&mut self, now: Instant) -> bool {
-        self.started && !self.lost && self.path_timer.due(now)
+        self.started && self.liveness == Liveness::Active && self.path_timer.due(now)
     }
 
     pub fn path_report(&self, r: PathReport) -> Outgoing {
@@ -123,6 +130,10 @@ impl ControllerSession {
         self.heartbeat.on_message(now);
         use control_message::Body;
         let mut out = Vec::new();
+        if self.started && matches!(self.liveness, Liveness::Recovering(_)) {
+            self.liveness = Liveness::Active;
+            out.push(ControllerEvent::Resumed);
+        }
         match msg.body {
             Some(Body::SessionHelloAck(a)) if !self.started => {
                 self.started = true;
@@ -175,19 +186,44 @@ impl ControllerSession {
 
     pub fn tick(&mut self, now: Instant) -> Vec<ControllerEvent> {
         let mut out = Vec::new();
-        if !self.started || self.lost {
+        if !self.started || self.liveness == Liveness::Lost {
             return out;
         }
+        // Pings go on while recovering: the first answer ends the recovery.
         if let Some(p) = self.pinger.due(now) {
             out.push(ControllerEvent::Send(control(control_message::Body::Ping(
                 p,
             ))));
         }
-        if !self.heartbeat.is_alive(now) {
-            self.lost = true;
-            out.push(ControllerEvent::SessionLost);
+        match self.liveness {
+            Liveness::Active if !self.heartbeat.is_alive(now) => out.extend(self.interrupt(now)),
+            Liveness::Recovering(since)
+                if now.saturating_duration_since(since) >= RECOVERY_LIMIT =>
+            {
+                self.liveness = Liveness::Lost;
+                out.push(ControllerEvent::SessionLost);
+            }
+            _ => {}
         }
         out
+    }
+
+    /// The connection broke (ICE failed): start recovering now instead of
+    /// waiting for the heartbeat (design §5.1).
+    pub fn interrupt(&mut self, now: Instant) -> Vec<ControllerEvent> {
+        if !self.started || self.liveness != Liveness::Active {
+            return Vec::new();
+        }
+        self.liveness = Liveness::Recovering(now);
+        vec![ControllerEvent::Interrupted]
+    }
+
+    /// When the current recovery began.
+    pub fn recovering_since(&self) -> Option<Instant> {
+        match self.liveness {
+            Liveness::Recovering(t) => Some(t),
+            _ => None,
+        }
     }
 
     pub fn select_display(&self, display_id: u32) -> Outgoing {

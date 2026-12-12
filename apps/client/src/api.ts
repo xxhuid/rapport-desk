@@ -183,6 +183,17 @@ export function onSecureDesktop(
   });
 }
 
+/** While the connection is being restored: the seconds waited so far,
+ * once a second; `null` once it is back. */
+export function onRecovering(
+  session: SessionId,
+  f: (elapsedS: number | null) => void,
+): Promise<UnlistenFn> {
+  return listen<{ session: SessionId; active: boolean; elapsedS: number }>("recovering", (e) => {
+    if (e.payload.session === session) f(e.payload.active ? e.payload.elapsedS : null);
+  });
+}
+
 /** The session ended by itself (not through `disconnect`). */
 export function onEnded(session: SessionId, f: (failure: Failure) => void): Promise<UnlistenFn> {
   return listen<{ session: SessionId; failure: Failure }>("session-ended", (e) => {

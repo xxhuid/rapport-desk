@@ -110,6 +110,12 @@ impl Routes {
             .insert((host, port), (transport, region.to_owned()));
     }
 
+    /// Servers of a new configuration; the old ones stay known, for the
+    /// candidates that came from them.
+    pub(crate) fn merge_servers(&mut self, other: Routes) {
+        self.servers.extend(other.servers);
+    }
+
     pub(crate) fn add_candidate(&mut self, address: &str, port: u16, url: &str) {
         let Some(t) = crate::turn_bridge::parse_turn_url(url) else {
             return;

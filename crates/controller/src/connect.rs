@@ -32,7 +32,7 @@ use rapport_protocol::v1::{
 use rapport_session::establish::{
     ControllerEstablish, ControllerFailure, FailureKind, SealedChannel,
 };
-use rapport_transport::{Event, IceCandidate, IceServer, Peer, Role, TransportConfig};
+use rapport_transport::{Event, IceCandidate, Peer, Role, TransportConfig};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -41,6 +41,7 @@ use zeroize::Zeroizing;
 use crate::address_book::BookStore;
 use crate::error::{ConnectError, Source};
 use crate::link::{AgentLink, Inbound, LocalSession};
+use crate::recovery::{Restarter, ice_servers};
 use crate::secret::{Password, SecondFactorCode};
 
 /// Transport events kept before the fingerprint checked out (as the agent,
@@ -113,6 +114,8 @@ pub struct Connection {
     pub early: Vec<Event>,
     /// Proven by OPAQUE and recorded in the address book.
     pub agent_pk: PublicKey,
+    /// The sealed channel and both fingerprints, for ICE restarts.
+    pub recovery: Restarter,
 }
 
 impl std::fmt::Debug for Connection {
@@ -233,6 +236,7 @@ pub async fn connect(
                 events: p.events,
                 early: done.early,
                 agent_pk: done.agent_pk,
+                recovery: done.recovery,
             })
         }
         Err(f) => {
@@ -280,6 +284,7 @@ impl Pins {
 struct Done {
     agent_pk: PublicKey,
     early: Vec<Event>,
+    recovery: Restarter,
 }
 
 async fn attempt(
@@ -516,7 +521,19 @@ async fn attempt(
                 };
                 if live.on_event(&p.peer, ev, s.id()).await? {
                     live.flush(s).await?;
-                    return Ok(Done { agent_pk, early: live.early });
+                    let Some(agent_fp) = live.answer_fp else {
+                        return Err(security("connected before the answer"));
+                    };
+                    let own_fp = p
+                        .peer
+                        .local_fingerprint()
+                        .await
+                        .map_err(|_| Fail::internal("own fingerprint unavailable"))?;
+                    return Ok(Done {
+                        agent_pk,
+                        early: live.early,
+                        recovery: Restarter::new(live.channel, own_fp, agent_fp),
+                    });
                 }
             }
             _ = flush.tick() => {
@@ -759,18 +776,6 @@ async fn prepare(opts: &ConnectOptions, turn: Option<TurnCredentials>) -> Result
             dtls_fingerprint_sha256: fp.to_vec(),
         },
     })
-}
-
-fn ice_servers(t: TurnCredentials) -> Vec<IceServer> {
-    t.servers
-        .into_iter()
-        .map(|s| IceServer {
-            region: s.region,
-            urls: s.urls,
-            username: t.username.clone(),
-            credential: t.password.clone(),
-        })
-        .collect()
 }
 
 fn now_s() -> u64 {
