@@ -1,7 +1,8 @@
-# Optional signaling ENTRY (ADR 0003 item 5, milestones 2.13 "入口").
+# Signaling ENTRY (ADR 0003 items 5 and 7, milestones 2.13 "入口").
 #
-# A stateless reverse proxy on another host (e.g. the standard-line VPS) that
-# a region which cannot reach the core directly can reach. It terminates TLS
+# A stateless reverse proxy on another host that a region which cannot reach
+# the core well can reach: in our deployment, on the China-optimized VPS for
+# machines in mainland China, while the core runs on the standard-line VPS. It terminates TLS
 # on 443 with its own certificate, then opens wss to the core and passes the
 # client's address in X-Forwarded-For. Step by step: deploy/README.md
 # section 11.
