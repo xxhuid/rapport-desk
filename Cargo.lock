@@ -4184,11 +4184,16 @@ dependencies = [
  "async-trait",
  "bytes",
  "rapport-protocol",
+ "rcgen",
  "rtc",
+ "rustls",
+ "rustls-platform-verifier",
  "sha2 0.10.9",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "tracing",
  "webrtc",
 ]
 

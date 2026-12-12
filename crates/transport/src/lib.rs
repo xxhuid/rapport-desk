@@ -10,7 +10,12 @@
 
 mod assembler;
 mod keyframe;
+mod path;
 mod peer;
+mod turn_bridge;
+
+pub use path::{LinkStats, PathInfo};
+pub use turn_bridge::RelayTransport;
 
 pub use peer::Peer;
 
@@ -29,6 +34,10 @@ pub enum Role {
 /// A STUN/TURN server (`docs/protocol.md` §6.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IceServer {
+    /// `TurnServer.region`, shown for relayed paths.
+    pub region: String,
+    /// `stun:`, `turn:` and `turns:` URLs; TCP and TLS ones go through a
+    /// local bridge (`docs/stage2-ice-recovery-design.md` §3.2).
     pub urls: Vec<String>,
     pub username: String,
     pub credential: String,

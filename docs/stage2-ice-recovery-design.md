@@ -53,11 +53,10 @@ turns:<turn 域名>:443?transport=tcp
 
 ### 3.3 TURN 桥的规则
 
-- **只监听 `127.0.0.1`**，每个 TCP/TLS 地址一个 UDP 端口；**只接受第一个发来数据的本机地址**（就是 webrtc-rs 的 TURN 客户端），其他来源的包丢弃，防止本机别的程序往中继里塞数据。
-- 每个本机来源对应一条到 coturn 的连接（一个分配对应一条连接是 TURN over TCP 的规定）；每个桥最多 4 条，超过的丢弃并写 warn 日志。
+- **只监听 `127.0.0.1`**，每个 TCP/TLS 地址一个 UDP 端口；**只接受第一个发来数据的本机地址**（就是 webrtc-rs 的 TURN 客户端：它和主机候选共用连接自己的 UDP 端口，ICE 重启时也不换，所以一个桥只有一个来源），其他来源的包丢弃，防止本机别的程序往中继里塞数据。
+- 每个桥同一时间一条到 coturn 的连接（一个分配对应一条连接是 TURN over TCP 的规定）。连接断开后，下一个包触发重新连接，**每 5 秒最多一次，一个桥一生最多 10 条连接**；分配随旧连接失效，由库的 TURN 客户端或 ICE 重启（第 5 节）重新分配。
 - **TLS**：校验证书和域名，用系统根证书（`rustls-platform-verifier`，与 agent 的信令客户端相同）；SNI 用 URL 里的域名。校验失败就不建立这条中继，不降级为不校验。
 - 帧长度上限 65 535 + 4 字节；拆帧出错（长度不合法）就关掉这条连接。连接建立期间收到的 UDP 包最多缓存 32 个，多的丢弃。
-- 连接断开不重连：webrtc-rs 的 TURN 客户端会发现分配失效，由 ICE 重启（第 5 节）重新收集。
 - 日志：只记 coturn 的域名、端口、连接建立和断开、错误；**不记**凭证和包内容。
 - 桥随 `Peer` 创建和销毁，不跨会话共享。
 
@@ -177,7 +176,7 @@ turns:<turn 域名>:443?transport=tcp
 
 | 位置 | 改动 |
 |---|---|
-| `crates/transport` | 新增 `turn_bridge`（第 3.3 节）；`Peer::new` 把 TCP/TLS 的 TURN 地址换成本机桥地址；新增 `Peer::path()`（第 4.2 节，返回 `PathType` 和中继地域）、`Peer::set_ice_servers()`（包一层 `set_configuration`）、A 侧 `Peer::accept_ice_restart(offer) -> answer`；统计接口（RTT 以外的丢包、码率） |
+| `crates/transport` | 新增 `turn_bridge`（第 3.3 节）；`Peer::new` 把 TCP/TLS 的 TURN 地址换成本机桥地址；新增 `Peer::path()`（第 4.2 节，返回 `PathType`、本端的中继方式和地域、ICE 往返时间）、`Peer::link_stats()`（字节数、C 收到和丢失的视频包、A 收到的丢包率）；`IceServer` 加 `region`。**第 1 步已实现**（2026-12-12）。`Peer::set_ice_servers()`（包一层 `set_configuration`）和 A 侧 `Peer::accept_ice_restart(offer) -> answer` 放到第 3 步，和用到它们的恢复流程一起测试 |
 | `crates/session` | `AgentSession` / `ControllerSession` 加"恢复中"状态：心跳超时不再直接结束，改为通知上层；`PathReport` 的发送（每 5 秒）、接收与校验 |
 | `crates/agent`（`sessions/incoming.rs`） | 第 5.3 节：恢复中暂停推流、处理 `ice_restart`、30 秒上限、浮窗文案；`Event::Failed` 不再直接结束 |
 | `crates/controller` 和 `apps/client` | 第 5.2 节：恢复流程、`TurnRefresh`、遮罩和秒数、路径显示（第 4.4 节）；`session.rs` 里 `Disconnected` 不再直接结束 |
@@ -206,7 +205,7 @@ turns:<turn 域名>:443?transport=tcp
 ### 9.1 自动测试
 
 - TURN 桥：拆帧（STUN、ChannelData、补齐、跨两次读、一次读多条、非法长度）；只认第一个来源；连接数和缓存上限；TLS 证书不匹配时拒绝。用一个测试用的 TCP 回显服务和 webrtc-rs 自带的 TURN 服务端（若可用）做端到端。
-- 路径判断：按第 4.2 节的表逐行测（输入是候选对）。
+- 路径判断：按第 4.2 节的表逐行测（输入是候选对）。实现时发现库的统计报告里引用不到经 SDP 收到的对方候选，所以候选对取自 ICE 传输的"当前选中候选对"，统计报告只用来取 RTT 和计数。
 - 会话层：心跳超时进入"恢复中"而不是结束；30 秒上限；`PathReport` 校验。
 - agent 端到端（`session_tests.rs`）：在 `transport` 里加一个**仅测试可用**的开关，让一端丢弃所有进出的包，模拟断网：恢复中 A 不推流、`ReleaseAll` 已执行；打开开关后 C 发起重启、画面恢复；超过 30 秒结束且审计记 `lost`；指纹不一致的 `ice_restart` 结束会话；重启次数上限。
 - controller 端到端（`controller_tests.rs`）：断网后恢复、`TurnRefresh` 在凭证快过期时被调用。

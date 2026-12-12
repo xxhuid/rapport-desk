@@ -3,7 +3,12 @@
 
 use crate::assembler::{Assembler, Output};
 use crate::keyframe::KeyframeForwarder;
-use crate::{Channel, Event, IceCandidate, Role, TransportConfig, TransportError, sdp_fingerprint};
+use crate::path::{Cand, Kind, LinkStats, PathInfo, Routes, classify};
+use crate::turn_bridge::{Dial, TurnBridge, parse_turn_url, platform_tls};
+use crate::{
+    Channel, Event, IceCandidate, IceServer, RelayTransport, Role, TransportConfig, TransportError,
+    sdp_fingerprint,
+};
 use bytes::{Bytes, BytesMut};
 use rtc::data_channel::RTCDataChannelInit;
 use rtc::interceptor::{
@@ -18,12 +23,16 @@ use rtc::peer_connection::configuration::interceptor_registry::{
 };
 use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MediaEngine};
 use rtc::peer_connection::sdp::RTCSessionDescription;
-use rtc::peer_connection::transport::{RTCIceCandidateInit, RTCIceServer};
+use rtc::peer_connection::transport::{
+    RTCIceCandidate, RTCIceCandidateInit, RTCIceCandidateType, RTCIceServer,
+};
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
 use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
+use rtc::statistics::StatsSelector;
+use rtc::statistics::report::{RTCStatsReport, RTCStatsReportEntry};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,6 +74,7 @@ const ASSEMBLER_TICK: Duration = Duration::from_millis(20);
 const EVENT_QUEUE: usize = 1024;
 
 type ChannelMap = Arc<Mutex<HashMap<Channel, Arc<dyn DataChannel>>>>;
+type SharedRoutes = Arc<Mutex<Routes>>;
 type RemoteVideo = Arc<Mutex<Option<Arc<dyn TrackRemote>>>>;
 
 /// Wraps GCC and publishes its estimate; reports a pacing rate above it.
@@ -107,6 +117,7 @@ struct Handler {
     channels: ChannelMap,
     gathered: Arc<Notify>,
     remote_video: RemoteVideo,
+    routes: SharedRoutes,
 }
 
 fn emit(tx: &mpsc::Sender<Event>, e: Event) {
@@ -117,6 +128,13 @@ fn emit(tx: &mpsc::Sender<Event>, e: Event) {
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Handler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        if event.candidate.typ == RTCIceCandidateType::Relay {
+            lock(&self.routes).add_candidate(
+                &event.candidate.address,
+                event.candidate.port,
+                &event.url,
+            );
+        }
         if let Ok(init) = event.candidate.to_json() {
             emit(
                 &self.events,
@@ -266,6 +284,9 @@ struct VideoOut {
 pub struct Peer {
     role: Role,
     pc: Arc<dyn PeerConnection>,
+    routes: SharedRoutes,
+    /// Kept for the connection's lifetime; dropping one stops it.
+    _bridges: Vec<TurnBridge>,
     channels: ChannelMap,
     gathered: Arc<Notify>,
     events: mpsc::Sender<Event>,
@@ -320,15 +341,9 @@ impl Peer {
                     .with_max_nacks_per_packet(MAX_NACKS_PER_PACKET)
                     .build(),
             );
-        let ice_servers = cfg
-            .ice_servers
-            .iter()
-            .map(|s| RTCIceServer {
-                urls: s.urls.clone(),
-                username: s.username.clone(),
-                credential: s.credential.clone(),
-            })
-            .collect();
+        let mut routes = Routes::default();
+        let (ice_servers, bridges) = ice_servers(&cfg.ice_servers, &mut routes).await;
+        let routes: SharedRoutes = Arc::new(Mutex::new(routes));
         let config = RTCConfigurationBuilder::new()
             .with_ice_servers(ice_servers)
             .build();
@@ -340,6 +355,7 @@ impl Peer {
             channels: channels.clone(),
             gathered: gathered.clone(),
             remote_video: remote_video.clone(),
+            routes: routes.clone(),
         };
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
@@ -355,6 +371,8 @@ impl Peer {
             Peer {
                 role: cfg.role,
                 pc,
+                routes,
+                _bridges: bridges,
                 channels,
                 gathered,
                 events: tx,
@@ -613,6 +631,69 @@ impl Peer {
         Ok(sdp)
     }
 
+    /// The path in use now (design §4.2); `None` before ICE has selected a
+    /// candidate pair.
+    pub async fn path(&self) -> Option<PathInfo> {
+        let report = self.pc.get_stats(Instant::now(), StatsSelector::None).await;
+        self.path_in(&report).await
+    }
+
+    /// Counters for `PathReport` (design §4.3).
+    pub async fn link_stats(&self) -> LinkStats {
+        let report = self.pc.get_stats(Instant::now(), StatsSelector::None).await;
+        let mut s = LinkStats {
+            path: self.path_in(&report).await,
+            ..Default::default()
+        };
+        if let Some(pair) = selected_pair_stats(&report) {
+            s.bytes_sent = pair.bytes_sent;
+            s.bytes_received = pair.bytes_received;
+        }
+        for e in report.iter() {
+            match e {
+                RTCStatsReportEntry::InboundRtp(i) => {
+                    let r = &i.received_rtp_stream_stats;
+                    s.video_packets_received += r.packets_received;
+                    s.video_packets_lost += u64::try_from(r.packets_lost).unwrap_or(0);
+                }
+                RTCStatsReportEntry::RemoteInboundRtp(r) => {
+                    let permille = (r.fraction_lost.clamp(0.0, 1.0) * 1000.0).round() as u32;
+                    s.remote_loss_permille = Some(permille);
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    async fn path_in(&self, report: &RTCStatsReport) -> Option<PathInfo> {
+        let sctp = self.pc.sctp().await?;
+        let pair = sctp
+            .transport()
+            .ice_transport()
+            .get_selected_candidate_pair()
+            .await
+            .ok()??;
+        let (local, remote) = (pair.local(), pair.remote());
+        let mut l = cand(local);
+        let mut region = String::new();
+        if l.kind == Kind::Relay {
+            let (t, r) = lock(&self.routes)
+                .relay_of(&local.address, local.port)
+                .cloned()
+                .unwrap_or((RelayTransport::Udp, String::new()));
+            l.relay = Some(t);
+            region = r;
+        }
+        let rtt = selected_pair_stats(report).map_or(0.0, |p| p.current_round_trip_time);
+        Some(PathInfo {
+            path: classify(&l, &cand(remote)),
+            relay: l.relay,
+            relay_region: region,
+            rtt_ms: (rtt > 0.0).then(|| (rtt * 1000.0).round() as u32),
+        })
+    }
+
     pub async fn close(&self) -> Result<(), TransportError> {
         let r = self.pc.close().await;
         self.release();
@@ -653,6 +734,89 @@ impl Drop for Peer {
             });
         }
     }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn selected_pair_stats(
+    report: &RTCStatsReport,
+) -> Option<&rtc::statistics::stats::ice_candidate_pair::RTCIceCandidatePairStats> {
+    let id = &report.transport()?.selected_candidate_pair_id;
+    match report.get(id)? {
+        RTCStatsReportEntry::IceCandidatePair(p) => Some(p),
+        _ => None,
+    }
+}
+
+fn cand(c: &RTCIceCandidate) -> Cand {
+    let kind = match c.typ {
+        RTCIceCandidateType::Host => Kind::Host,
+        RTCIceCandidateType::Relay => Kind::Relay,
+        _ => Kind::Reflexive,
+    };
+    Cand {
+        kind,
+        ip: c.address.parse().ok(),
+        relay: None,
+    }
+}
+
+/// The ICE servers as the library gets them: `turn:` over TCP and `turns:`
+/// replaced by a local bridge each (design §3.2), every TURN server noted
+/// in `routes` with its region.
+async fn ice_servers(
+    servers: &[IceServer],
+    routes: &mut Routes,
+) -> (Vec<RTCIceServer>, Vec<TurnBridge>) {
+    let mut bridges: Vec<(crate::turn_bridge::TurnUrl, TurnBridge)> = Vec::new();
+    let mut out = Vec::new();
+    for s in servers {
+        let mut urls = Vec::new();
+        for u in &s.urls {
+            let Some(t) = parse_turn_url(u) else {
+                urls.push(u.clone());
+                continue;
+            };
+            if t.transport == RelayTransport::Udp {
+                routes.add_server(t.host.clone(), t.port, t.transport, &s.region);
+                urls.push(u.clone());
+                continue;
+            }
+            if let Some((_, b)) = bridges.iter().find(|(k, _)| *k == t) {
+                urls.push(b.url());
+                continue;
+            }
+            let tls = match t.transport {
+                RelayTransport::Tls => match platform_tls() {
+                    Some(c) => Some(c),
+                    None => continue,
+                },
+                _ => None,
+            };
+            let dial = Dial {
+                host: t.host.clone(),
+                port: t.port,
+                tls,
+                reconnect_interval: crate::turn_bridge::RECONNECT_INTERVAL,
+            };
+            match TurnBridge::start(dial).await {
+                Ok(b) => {
+                    routes.add_server("127.0.0.1".into(), b.port(), t.transport, &s.region);
+                    urls.push(b.url());
+                    bridges.push((t, b));
+                }
+                Err(e) => tracing::warn!("no TURN bridge for {}:{}: {e}", t.host, t.port),
+            }
+        }
+        out.push(RTCIceServer {
+            urls,
+            username: s.username.clone(),
+            credential: s.credential.clone(),
+        });
+    }
+    (out, bridges.into_iter().map(|(_, b)| b).collect())
 }
 
 /// SSRCs only need to be unique per session; derive one from the clock and
