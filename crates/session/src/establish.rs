@@ -424,8 +424,12 @@ impl AgentEstablish {
         if !matches!(method, AuthMethod::AuthOpaque | AuthMethod::AuthDevice) {
             return Err(Failure::local("unsupported authentication method chosen"));
         }
+        // An empty list accepts any method, except DEVICE: protocol §6.3
+        // rule 2 requires the controller to list it (review of PR #70, L1).
         let preferred = &req.request.preferred_auth;
-        if !preferred.is_empty() && !preferred.contains(&method.into()) {
+        let listed = preferred.contains(&method.into());
+        let open = preferred.is_empty() && method != AuthMethod::AuthDevice;
+        if !listed && !open {
             return Err(Failure::protocol(
                 ErrorCode::AuthMethodUnavailable,
                 "controller does not offer the chosen method",

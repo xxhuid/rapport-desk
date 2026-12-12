@@ -21,8 +21,12 @@
 
 use std::fmt;
 
-use x25519_dalek::{PublicKey as XPublicKey, StaticSecret};
-use zeroize::Zeroizing;
+use std::convert::Infallible;
+
+use rand_core::{TryCryptoRng, TryRng};
+#[cfg(test)]
+use x25519_dalek::StaticSecret;
+use x25519_dalek::{EphemeralSecret, PublicKey as XPublicKey, SharedSecret};
 
 use crate::error::{CryptoError, Result};
 use crate::identity::{
@@ -34,29 +38,79 @@ use crate::transcript::Transcript;
 /// Length of an X25519 public key (`DeviceAuth1/2.ephemeral_pk`).
 pub const EPHEMERAL_PK_LEN: usize = 32;
 
-/// A single-use X25519 secret. `StaticSecret` (zeroized on drop) only so a
-/// test can fix it; this type is consumed by [`Ephemeral::agree`].
-struct Ephemeral(StaticSecret);
+/// A single-use X25519 secret, consumed by [`Ephemeral::agree`]. Both
+/// variants are zeroized on drop; `Fixed` exists only in tests (vectors).
+enum Ephemeral {
+    Fresh(EphemeralSecret),
+    #[cfg(test)]
+    Fixed(StaticSecret),
+}
+
+/// The OS RNG for `EphemeralSecret::random_from_rng`, which takes an
+/// infallible RNG: a failure is remembered (and the output zeroed) so the
+/// caller can return [`CryptoError::Rng`] instead of panicking.
+struct OsRng {
+    failed: bool,
+}
+
+impl TryRng for OsRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> std::result::Result<u32, Infallible> {
+        let mut b = [0u8; 4];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn try_next_u64(&mut self) -> std::result::Result<u64, Infallible> {
+        let mut b = [0u8; 8];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> std::result::Result<(), Infallible> {
+        if getrandom::fill(dst).is_err() {
+            self.failed = true;
+            dst.fill(0);
+        }
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for OsRng {}
 
 impl Ephemeral {
     fn generate() -> Result<Self> {
-        let mut seed = Zeroizing::new([0u8; 32]);
-        getrandom::fill(seed.as_mut()).map_err(|_| CryptoError::Rng)?;
-        Ok(Self(StaticSecret::from(*seed)))
+        let mut rng = OsRng { failed: false };
+        let secret = EphemeralSecret::random_from_rng(&mut rng);
+        if rng.failed {
+            return Err(CryptoError::Rng);
+        }
+        Ok(Self::Fresh(secret))
     }
 
     fn public(&self) -> [u8; EPHEMERAL_PK_LEN] {
-        XPublicKey::from(&self.0).to_bytes()
+        match self {
+            Self::Fresh(s) => XPublicKey::from(s).to_bytes(),
+            #[cfg(test)]
+            Self::Fixed(s) => XPublicKey::from(s).to_bytes(),
+        }
     }
 
-    /// The shared secret with `peer`. Peer-caused failures are `AuthFailed`.
-    fn agree(self, peer: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    /// The shared secret with `peer` (zeroized on drop; never copied out).
+    /// Peer-caused failures are `AuthFailed`.
+    fn agree(self, peer: &[u8]) -> Result<SharedSecret> {
         let peer: [u8; EPHEMERAL_PK_LEN] = peer.try_into().map_err(|_| CryptoError::AuthFailed)?;
-        let shared = self.0.diffie_hellman(&XPublicKey::from(peer));
+        let peer = XPublicKey::from(peer);
+        let shared = match self {
+            Self::Fresh(s) => s.diffie_hellman(&peer),
+            #[cfg(test)]
+            Self::Fixed(s) => s.diffie_hellman(&peer),
+        };
         if !shared.was_contributory() {
             return Err(CryptoError::AuthFailed);
         }
-        Ok(Zeroizing::new(*shared.as_bytes()))
+        Ok(shared)
     }
 }
 
@@ -130,7 +184,7 @@ impl ControllerDeviceAuth {
         let mut transcript = self.transcript;
         transcript.absorb(agent_ephemeral_pk)?;
         let k = self.ephemeral.agree(agent_ephemeral_pk)?;
-        let keys = SessionKeys::derive(k.as_ref(), &transcript).map_err(peer_fault)?;
+        let keys = SessionKeys::derive(k.as_bytes(), &transcript).map_err(peer_fault)?;
         let th = keys.transcript_hash();
         let sig = Signature::from_bytes(agent_signature).map_err(|_| CryptoError::AuthFailed)?;
         verify_transcript(
@@ -203,7 +257,7 @@ impl AgentDeviceAuth {
         transcript.absorb(controller_ephemeral_pk)?;
         transcript.absorb(&e_a)?;
         let k = ephemeral.agree(controller_ephemeral_pk)?;
-        let keys = SessionKeys::derive(k.as_ref(), &transcript).map_err(peer_fault)?;
+        let keys = SessionKeys::derive(k.as_bytes(), &transcript).map_err(peer_fault)?;
         let th = keys.transcript_hash();
         let reply = AgentDeviceReply {
             ephemeral_pk: e_a,
@@ -486,6 +540,7 @@ mod tests {
         controller_seed: String,
         controller_ephemeral_pk: String,
         agent_ephemeral_pk: String,
+        k: String,
         th: String,
         agent_signature: String,
         agent_confirm: String,
@@ -499,7 +554,8 @@ mod tests {
     fn device_auth_vectors() -> Result<()> {
         let v: Vectors = serde_json::from_str(include_str!("../tests/vectors/vectors.json"))
             .expect("vectors.json parses");
-        assert!(v.device_auth.len() >= 2);
+        // security.md §10.2: at least three cases.
+        assert!(v.device_auth.len() >= 3);
         for (i, c) in v.device_auth.iter().enumerate() {
             let sid = SessionId::from_bytes(&h(&c.session_id))?;
             let t = || {
@@ -508,7 +564,7 @@ mod tests {
             };
             let agent = IdentityKey::from_secret_bytes(&h(&c.agent_seed))?;
             let controller = IdentityKey::from_secret_bytes(&h(&c.controller_seed))?;
-            let eph = |s: &str| Ephemeral(StaticSecret::from(hex32(s)));
+            let eph = |s: &str| Ephemeral::Fixed(StaticSecret::from(hex32(s)));
 
             let (cs, e_c) =
                 ControllerDeviceAuth::start_with(eph(&c.controller_ephemeral_secret), t())?;
@@ -520,6 +576,11 @@ mod tests {
                 h(&c.agent_ephemeral_pk),
                 "case {i} eA"
             );
+            // K from both sides' secrets (`agree` is what finish/respond use).
+            let k_c = eph(&c.controller_ephemeral_secret).agree(&reply.ephemeral_pk)?;
+            let k_a = eph(&c.agent_ephemeral_secret).agree(&e_c)?;
+            assert_eq!(k_c.as_bytes().to_vec(), h(&c.k), "case {i} K (C)");
+            assert_eq!(k_a.as_bytes().to_vec(), h(&c.k), "case {i} K (A)");
             assert_eq!(
                 reply.signature.to_bytes().to_vec(),
                 h(&c.agent_signature),

@@ -217,6 +217,7 @@ def main() -> None:
 
     out["device_auth"].append(hexify(device_auth("dev0", det("dev0/req", 60), det("dev0/acc", 80), b"offer")))
     out["device_auth"].append(hexify(device_auth("dev1", b"", b"", det("dev1/offer", 700))))
+    out["device_auth"].append(hexify(device_auth("dev2", det("dev2/req", 512), det("dev2/acc", 3), det("dev2/offer", 4096))))
 
     path = pathlib.Path(__file__).with_name("vectors.json")
     path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8", newline="\n")

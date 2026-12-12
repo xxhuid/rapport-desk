@@ -4045,6 +4045,7 @@ dependencies = [
  "hmac 0.13.0",
  "opaque-ke",
  "poly1305",
+ "rand_core 0.10.1",
  "rand_core 0.6.4",
  "serde",
  "serde_json",

@@ -1267,6 +1267,28 @@ fn agent_refuses_device_to_a_controller_that_did_not_offer_it() {
         false,
     );
     assert!(matches!(r, Err(f) if f.code == ErrorCode::AuthMethodUnavailable));
+    // An empty list accepts OPAQUE but not DEVICE (protocol §6.3 rule 2).
+    let sid = SessionId::random().unwrap();
+    let (_, req) =
+        ControllerEstablish::with_preferred_auth(sid, &key.public_key(), DEVICE_ID, version(), &[]);
+    let empty = IncomingRequest::parse(sid.as_bytes(), &req, PROTOCOL_MAJOR, DEVICE_ID).unwrap();
+    let r = AgentEstablish::accept_with(
+        Instant::now(),
+        &empty,
+        &agent_key().public_key(),
+        version(),
+        AuthMethod::AuthDevice,
+        false,
+    );
+    assert!(matches!(r, Err(f) if f.code == ErrorCode::AuthMethodUnavailable));
+    AgentEstablish::accept(
+        Instant::now(),
+        &empty,
+        &agent_key().public_key(),
+        version(),
+        false,
+    )
+    .unwrap();
     // SPAKE2 is not implemented on A either: a local error.
     let r = AgentEstablish::accept_with(
         Instant::now(),
