@@ -1,6 +1,19 @@
 # 部署：信令核心（阶段 2 任务 2.13 第一项）
 
-本目录目前只覆盖 `docs/milestones.md` 2.13 的**第一项**：在优化线路 VPS 上部署"Caddy（自动证书）+ 信令"，然后让欧洲电脑和大陆电脑各挂一个 release 版被控端至少 24 小时，用日志判断**欧洲能否经 TCP 443 稳定连上信令**（ADR 0003 第 5 条、推翻条件第 1 条）。另附一个可选的"入口"反向代理示例（nginx），欧洲连不上时用。
+本目录目前只覆盖 `docs/milestones.md` 2.13 的**第一项**：部署信令，让欧洲电脑和大陆电脑各挂一个 release 版被控端至少 24 小时，用日志判断两边能否稳定连上信令。
+
+**部署结构**（ADR 0003 第 7 条，负责人 2026-12-11 确认）：
+
+```
+欧洲电脑 ──wss 443──────────────────────────→ 普通线路 VPS：Caddy + 信令核心（第 1–7 节）
+大陆电脑 ──wss 443──→ 优化线路 VPS：nginx 入口（第 11 节）──→ 普通线路 VPS
+          （备用：直连普通线路 VPS）
+coturn（中继，以后部署）：优化线路 VPS（第 13 节）
+```
+
+- 信令核心只有一份，放在**普通线路 VPS**（欧洲连它实测 175 ms、0% 丢包；欧洲到优化线路 VPS 的 UDP 被掐断，TCP 未测）。
+- 大陆经**优化线路 VPS 上的 nginx 入口**转发到核心（大陆到优化线路实测晚高峰约 145 ms、1% 丢包；到普通线路 16–20%）。入口不保存任何状态，第 11 节**必做**。
+- 两台 VPS 不要搞反：第 1–7 节在**普通线路 VPS** 上做，第 11 节在**优化线路 VPS** 上做。
 
 **不在本次范围**（2.13 其余部分，测试通过后再做）：coturn 中继、完整的主机加固自动化（fail2ban、自动安全更新、chrony、SSH 只用密钥）、TURN 的 TLS 443。见第 13 节。
 
@@ -16,7 +29,7 @@
 | `signal/signal.toml` | 生产配置模板（邀请码注册、只信任本机 Caddy 的 `X-Forwarded-For`） |
 | `signal/.env.example` | 域名、证书通知邮箱、状态目录、信令镜像标签 |
 | `signal/backup.sh` | 可选，以后再配：信令数据库每日备份（本机保留 + 复制到另一台机器） |
-| `entry/nginx-entry.conf.example` | 可选的入口反向代理（第 11 节） |
+| `entry/nginx-entry.conf.example` | 优化线路 VPS 上的入口反向代理（第 11 节，大陆电脑经它连核心） |
 | `tools/agent-log-stats.ps1` | 在 Windows 上统计被控端日志：能否连上、成功率、断线次数和每次时长 |
 | `tools/Test-AgentLogStats.ps1`、`tools/testdata/` | 统计脚本的自测和样例日志 |
 
@@ -26,8 +39,9 @@
 
 | 占位符 | 含义 | 状态 |
 |---|---|---|
-| `<域名>` | 信令用的域名；建议用已有域名下的子域名，如 `signal.example.com` | 你自己替换（仓库里不写真实域名） |
-| `<VPS IP>` | 优化线路 VPS 的公网 IPv4 | 你自己知道即可 |
+| `<域名>` | 信令核心的域名，指向**普通线路 VPS**；建议用已有域名下的子域名，如 `signal.example.com` | 你自己替换（仓库里不写真实域名） |
+| `<VPS IP>` | **普通线路 VPS**（信令核心）的公网 IPv4 | 你自己知道即可 |
+| `<入口域名>`、`<入口 IP>` | **优化线路 VPS** 上入口的域名和公网 IPv4，如 `cn.example.com`（第 11 节） | 你自己替换 |
 | `<SSH 用户>` | 登录 VPS 的用户（root，或 `ubuntu` 等有 sudo 权限的用户） | 都可以，见第 1 节 |
 | VPS 系统 | 本文按 **Ubuntu 22.04 / 24.04**（Debian 12 同样适用）写 | 已确认：Ubuntu |
 | Docker | 是否已安装 | 没装按第 2 节装 |
@@ -268,12 +282,20 @@ cargo build --release -p rapport-agent
 
 ### 9.2 改 `agent.toml`
 
-两台电脑都改成（第一次运行会自动生成模板，没有的话新建）：
+第一次运行会自动生成模板，没有的话新建。**欧洲电脑**直连核心：
 
 ```toml
 signal_urls = ["wss://<域名>/v1/ws"]
 autostart = true
 invite_code = "第 7 节生成的邀请码"
+```
+
+**大陆电脑**先连优化线路 VPS 上的入口（第 11 节要先做完），核心直连作为备用（按顺序尝试，失败自动换下一个）：
+
+```toml
+signal_urls = ["wss://<入口域名>/rapport/v1/ws", "wss://<域名>/v1/ws"]
+autostart = true
+invite_code = "第 7 节生成的另一个邀请码"
 ```
 
 - 每台电脑用自己的邀请码。注册成功后 `invite_code` 这一行会被自动删掉。
@@ -296,7 +318,7 @@ invite_code = "第 7 节生成的邀请码"
   ```
 
 - 尽量不重启、不断网。有计划内的中断（重启、换网络、拔网线）记下时间，统计时排除。
-- 大陆电脑作为对照：它到优化线路 VPS 质量一直不错，如果它也频繁断，问题多半在服务器一侧。
+- 两台电脑可以互相对照：两边同时断，问题多半在核心一侧；只有大陆断，看是入口还是"入口 → 核心"这一段（第 11 节第 4 步的检查）。
 
 ## 10. 统计日志，做判断
 
@@ -329,24 +351,26 @@ powershell -ExecutionPolicy Bypass -File .\agent-log-stats.ps1 -Path "D:\Rapport
 
 ### 10.2 判断标准（建议，你确认后按此执行）
 
-**欧洲侧稳定**，同时满足：
+**两边分别判断**。欧洲电脑看直连核心，大陆电脑看经入口（统计输出的 `By address` 会分别列出每个地址）。某一侧**稳定**，同时满足：
 
 1. 能连上，失败原因里没有持续性的错误（如一直 `connect timed out` 或 TLS 握手失败）；
 2. 在线比例 ≥ 99%（排除你记录的计划内中断）；
 3. 24 小时内掉线不超过 3 次，每次 2 分钟内自动恢复；
 4. 晚高峰时段和其他时段没有明显差别。
 
-→ 结论写进 ADR 0003，**继续 2.13 的其余部署**（coturn、主机加固等）。
+→ 两侧都稳定：结论写进 ADR 0003，**继续 2.13 的其余部署**（coturn、主机加固等）。
 
-**欧洲侧不稳定**：连不上，或掉线频繁 / 长时间离线 / 集中在某些时段 → 按 ADR 0003 第 5 条**加一个欧洲能连上的入口**（第 11 节，如普通线路 VPS），欧洲电脑改为先连入口，**再测 24 小时**，通过后才继续。
+**欧洲侧不稳定**：欧洲到普通线路 VPS 实测质量很好，这种情况多半是核心本身的问题（看核心日志和 `docker compose ps`），先排查再重测。
+
+**大陆侧不稳定**：先看是"大陆 → 入口"还是"入口 → 核心"：在优化线路 VPS 上 `curl` 核心的 `/healthz`（第 11 节第 4 步）。入口 → 核心不稳，评估把核心挪到别处；大陆 → 入口不稳，按 ADR 0003 推翻条件加一个大陆能连上的入口（如备案域名的国内 CDN），**再测 24 小时**，通过后才继续。
 
 介于两者之间时，把统计输出和两台电脑的 `logs\` 打包发给 Claude 一起看。
 
-## 11. 可选：加一个入口（nginx）
+## 11. 大陆入口（nginx，优化线路 VPS 上，必做）
 
 入口是另一台机器上的**无状态反向代理**：自己终结 TLS（443、自己的域名证书），再用 `wss` 连到核心，并把客户端真实 IP 放进 `X-Forwarded-For`。它只看得到元数据，认证后的内容是端到端密封的（ADR 0003 第 5 条）。主机加固要求与核心相同。
 
-以普通线路 VPS（Debian / Ubuntu）为例，入口域名记为 `<入口域名>`（A 记录指向这台机器）：
+在**优化线路 VPS**（Ubuntu）上做，入口域名记为 `<入口域名>`（A 记录指向这台机器，同样只做 DNS 解析、不开 CDN 代理）。服务商控制台和 ufw 放行 TCP 80、443：
 
 1. 安装并申请证书：
 
@@ -375,21 +399,21 @@ powershell -ExecutionPolicy Bypass -File .\agent-log-stats.ps1 -Path "D:\Rapport
    sudo docker compose restart signal caddy
    ```
 
-4. 检查（欧洲电脑上）：
+4. 检查。先在**优化线路 VPS 上**看"入口 → 核心"这一段（两台都在美国，预计很好）：
+
+   ```bash
+   curl -sS https://<域名>/healthz && ping -c 20 <VPS IP>
+   ```
+
+   应输出 `ok`，`ping` 丢包 0%。再在**大陆电脑上**经入口访问：
 
    ```powershell
    curl.exe -sS https://<入口域名>/rapport/healthz
    ```
 
-   应输出 `ok`。
+   也应输出 `ok`。
 
-5. 改欧洲电脑的 `agent.toml`，**入口放前面**，核心作为备用（按顺序尝试，失败自动换下一个）：
-
-   ```toml
-   signal_urls = ["wss://<入口域名>/rapport/v1/ws", "wss://<域名>/v1/ws"]
-   ```
-
-   大陆电脑保持只连核心（或核心在前、入口在后）。重启被控端，按第 9、10 节再测 24 小时；统计输出的 `By address` 会分别列出每个地址的成功和失败次数。
+5. 大陆电脑的 `agent.toml` 按第 9.2 节，**入口放前面**、核心直连作为备用。
 
 ## 12. 更新与回滚
 
@@ -442,7 +466,7 @@ sudo docker compose up -d
 
 测试通过后再做：
 
-- coturn（`security.md` 6.2：`use-auth-secret`、`denied-peer-ip`、`user-quota` / `total-quota` / `max-bps`、`no-cli`、关闭旧 TLS），UDP/TCP 3478 和 TLS 443；TURN 的 TLS 443 与 Caddy 的 443 怎么共存（子域名 + 另一个 IP，或按 SNI 分流）到时再定。`signal.toml` 补上 `[[turn.servers]]`。
+- coturn 部署在**优化线路 VPS**（普通线路到大陆丢包太高，不能做中继；ADR 0003 第 7 条），与信令核心不在同一台机器：核心的 `signal.toml` 补上 `[[turn.servers]]`（地址写优化线路 VPS），两台机器用同一个 TURN 密钥文件（`security.md` 6.2：`use-auth-secret`、`denied-peer-ip`、`user-quota` / `total-quota` / `max-bps`、`no-cli`、关闭旧 TLS），UDP/TCP 3478 和 TLS 443。优化线路 VPS 的 443 已被入口 nginx 占用，TURN 的 TLS 443 与它怎么共存（nginx `stream` 按 SNI 分流，或另一个 IP）到时再定。
 - 主机加固（`security.md` 6.3）：SSH 只用密钥、禁止 root 密码登录、`fail2ban`、`unattended-upgrades`、chrony。
 - 信令日志保留 30 天（目前 Docker 按大小轮转，约 200 MB）。
 
