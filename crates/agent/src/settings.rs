@@ -34,7 +34,9 @@ use zeroize::Zeroizing;
 
 use crate::auth_store;
 use crate::invite::InviteFile;
+use crate::sessions::hooks::{AuditSink, LogAudit, note};
 use crate::signal::DeviceIdStore;
+use rapport_protocol::audit::{Event, PasswordHow};
 
 /// Wrong current passwords before the settings lock.
 pub const MAX_FAILURES: u32 = 5;
@@ -117,6 +119,8 @@ pub struct Settings {
     inner: Mutex<Inner>,
     /// Bumped after every change, for watching clients.
     changed: watch::Sender<u64>,
+    /// Changes are recorded; `GetAuditLog` reads it (audit design §5.2).
+    audit: Arc<dyn AuditSink>,
 }
 
 struct Inner {
@@ -158,7 +162,14 @@ impl Settings {
                 pending: None,
             }),
             changed: watch::channel(0).0,
+            audit: Arc::new(LogAudit),
         }
+    }
+
+    /// Records changes in `audit` (the run log otherwise).
+    pub fn with_audit(mut self, audit: Arc<dyn AuditSink>) -> Self {
+        self.audit = audit;
+        self
     }
 
     /// Changes to watch (`AuthSettings` events for clients watching status).
@@ -244,9 +255,10 @@ impl Settings {
                 let raw = Zeroizing::new(m.invite_code);
                 self.set_invite(&raw)
             }
+            Body::GetAuditLog(m) => Ok(Body::AuditLogPage(self.audit.page(m.before_seq, m.limit))),
             _ => Err(error(ErrorCode::UnexpectedMessage)),
         };
-        if matches!(reply, Ok(ref b) if !matches!(b, Body::AuthSettings(_) | Body::TotpPending(_)))
+        if matches!(reply, Ok(ref b) if !matches!(b, Body::AuthSettings(_) | Body::TotpPending(_) | Body::AuditLogPage(_)))
         {
             self.changed.send_modify(|n| *n = n.wrapping_add(1));
         }
@@ -319,6 +331,7 @@ impl Settings {
             inner.file.failures = 0;
             inner.file.locked_until_s = now + LOCK_S;
             tracing::warn!("settings: too many wrong current passwords; locked for {LOCK_S} s");
+            note(&*self.audit, Event::SettingsLocked { duration_s: LOCK_S });
             self.save(&inner.file)?;
             self.changed.send_modify(|n| *n = n.wrapping_add(1));
             return self.check_unlocked(inner, now);
@@ -363,6 +376,7 @@ impl Settings {
         if let Err(r) = password::check(&new, device_id.as_deref(), &inputs) {
             return Err(rejected(&r));
         }
+        let had = self.password_set()?;
         // A forgotten password: an elevated client may reset it.
         if !elevated {
             self.check_current(inner, current, now)?;
@@ -380,6 +394,12 @@ impl Settings {
                 "set"
             }
         );
+        let how = match (had, elevated) {
+            (false, _) => PasswordHow::First,
+            (true, false) => PasswordHow::Change,
+            (true, true) => PasswordHow::ElevatedReset,
+        };
+        note(&*self.audit, Event::PasswordSet { how });
         Ok(Body::Ok(IpcOk {}))
     }
 
@@ -431,6 +451,7 @@ impl Settings {
         let codes = auth_store::enable_totp_with(&*self.store, &p.secret, Some(step))
             .map_err(|e| local_fault("saving TOTP", e))?;
         tracing::info!("settings: TOTP turned on");
+        note(&*self.audit, Event::TotpEnabled {});
         Ok(recovery_codes(codes))
     }
 
@@ -439,6 +460,7 @@ impl Settings {
         auth_store::disable_totp(&*self.store).map_err(|e| local_fault("turning TOTP off", e))?;
         inner.pending = None;
         tracing::info!("settings: TOTP turned off");
+        note(&*self.audit, Event::TotpDisabled {});
         Ok(Body::Ok(IpcOk {}))
     }
 
@@ -449,6 +471,12 @@ impl Settings {
         {
             Some(codes) => {
                 tracing::info!("settings: new recovery codes");
+                note(
+                    &*self.audit,
+                    Event::RecoveryCodesRegenerated {
+                        count: u32::try_from(codes.len()).unwrap_or(u32::MAX),
+                    },
+                );
                 Ok(recovery_codes(codes))
             }
             None => Err(error(ErrorCode::NotAllowed)),
@@ -464,6 +492,7 @@ impl Settings {
         };
         invite.give(code);
         tracing::info!("settings: invite code entered");
+        note(&*self.audit, Event::InviteCodeSet {});
         Ok(Body::Ok(IpcOk {}))
     }
 }

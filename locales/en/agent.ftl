@@ -51,6 +51,8 @@ agent-notice-logins-paused = Many connection attempts failed in a short time. On
 }.
 agent-notice-second-factor-locked-title = Connection password may be known
 agent-notice-second-factor-locked = Verification codes were entered wrong several times, so someone may know the connection password. Only trusted devices can connect for 24 hours. Click here to change the password.
+agent-notice-audit-unavailable-title = Cannot write the audit log
+agent-notice-audit-unavailable = The activity record of this computer cannot be saved (is the disk full?). Until it can, nobody can control this computer remotely.
 
 agent-already-running = { app-name } is already running on this computer.
 agent-start-failed = { app-name } could not start: { $error }

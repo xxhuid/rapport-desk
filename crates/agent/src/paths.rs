@@ -51,6 +51,17 @@ impl AgentPaths {
         self.dir().join("auth-limits.toml")
     }
 
+    /// The audit log (task 2.10).
+    pub fn audit_dir(&self) -> PathBuf {
+        self.dir().join("audit")
+    }
+
+    /// Where the audit log ended, kept outside its directory (audit
+    /// design §4.2).
+    pub fn audit_head_file(&self) -> PathBuf {
+        self.dir().join("audit-head.toml")
+    }
+
     pub fn totp_lock_file(&self) -> PathBuf {
         self.secrets_dir().join("totp.lock")
     }

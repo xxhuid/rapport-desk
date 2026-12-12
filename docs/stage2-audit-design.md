@@ -31,8 +31,9 @@
 | `session_started` | 认证全部通过、被允许控制（6.9 第 3 条之后） | 会话、控制端（见 2.2）、`auth`：`password` / `password_totp` / `password_recovery_code` / `device`（2.9）；`grants`：阶段 2 固定为 `view`、`input` |
 | `session_ended` | 已开始的会话结束 | 会话、控制端、`reason`（现有 `EndReason`）、`duration_s`、`used`：实际用过的权限（阶段 2 只区分是否有过远程输入） |
 | `path` | 会话的路径类型确定或变化（2.14 接上） | 会话、`kind`：`direct_v4` / `direct_v6` / `relay_udp` / `relay_tcp` / `relay_tls`、`relay`（中继节点名） |
+| `session_refused` | 认证通过，但别人正在操作（6.9 第 3 条，实现时补充） | 会话、控制端、`reason`：`in_use_by_other` |
 | `control_switched` | 控制权被接替（6.9 第 4 条） | 旧会话与控制端、新会话与控制端、`why`：`idle` / `same_controller` |
-| `auth_failed` | 认证失败（含访问白名单拒绝） | 会话、控制端、`kind`（现有 `FailureKind`） |
+| `auth_failed` | 认证失败（含访问白名单拒绝） | 会话、控制端、`kind`：`password` / `proof` / `second_factor` / `timeout` / `protocol` / `not_allowed` / `local_fault`（本机故障，不计入对方）/ `abandoned`（过了密码那一步后对方挂断：OPAQUE 下密码输错是控制端先发现的，被控端看到的就是这种，实现时补充） |
 | `auth_failed_summary` | 同一分钟里超出单条上限的失败（2.3） | `count`、`from_minute_ms` |
 | `lockout` | 锁定开始（2.8） | `kind`：`controller` / `global` / `second_factor`；`controller` 时带控制端；`duration_s` |
 | `password_set` | 设置或修改连接密码 | `how`：`first` / `change` / `elevated_reset`（忘记密码时提权重设） |
@@ -41,7 +42,7 @@
 | `recovery_code_used` | 登录时用掉一个恢复码 | 会话、控制端、`left`（剩余个数） |
 | `settings_locked` | 本机设置因当前密码连续输错被锁 | `duration_s` |
 | `invite_code_set` | 在设置页输入了邀请码 | —（不记码本身） |
-| `device_identity_reset` | 设备密钥重置、换了设备 ID | `device_id`（新） |
+| `device_id_changed` | 信令分配了新的设备 ID（首次注册或设备密钥重置后，实现时改名） | `device_id`（新）、`previous`（旧，首次注册时没有） |
 | `audit_chain_broken` | 启动时发现哈希链断了（4.3） | `at_seq`：从哪一条开始对不上 |
 | `audit_pruned` | 删掉了旧文件 | `up_to_seq`、`why`：`age` / `size` |
 | `audit_policy_changed` | 保留期限变了（启动时与上次不同，或阶段 4 后台下发） | `from`、`to`（天数和 MB）、`source`：`config` / `server` |
@@ -81,7 +82,7 @@
 ### 3.2 写入
 
 - 一个 `AuditLog` 对象，内部一把锁 + 当前文件句柄。每条：序列化 → 算哈希 → 追加一行 → `sync_data`。审计事件很少（正常每天几十条），每条都落盘没有性能问题。
-- 写盘在阻塞线程上做（`spawn_blocking`），不卡住会话。
+- 写盘就在调用的线程上同步做（实现时简化：每条一次追加加 `sync_data`，几毫秒）。`session_started` 由会话表在仲裁锁内写，写成功才撤销被接替的会话，写不进去就谁也不替换。
 - **写不进去怎么办**（第 10 节决定 2）：
   - `session_started` **必须先写成功**，否则拒绝这次会话（控制端看到 `INTERNAL`），托盘提示"无法写入审计日志"（同一种提示 10 分钟最多一次）。没留下记录的远程控制不应该发生。
   - 其余事件写失败只写运行日志，不影响功能（会话结束、锁定等都已经发生，拒绝也没有意义）。
@@ -131,8 +132,8 @@
 | 改中间某一条的内容 | 能：下一条的 `prev` 对不上 |
 | 删中间某几条、插入新条 | 能：`seq` 不连续或 `prev` 对不上 |
 | 改了一条并把后面全部重算 | **不能**（同一用户什么都改得了） |
-| 删掉最近的若干条（截尾） | **不能**单靠链发现；agent 运行时在内存里记着最后一条的哈希，启动时对比 `state.toml` 里的记录，能发现"agent 不在运行时被截尾"，但能改文件的人也能改 `state.toml` |
-| 删掉整个目录 | 下次启动从 `seq` = 1 重新开始，界面显示"记录从 …… 开始"；`state.toml` 记着上次的 `seq`，对不上时写 `audit_chain_broken` |
+| 删掉最近的若干条（截尾） | **不能**单靠链发现；agent 运行时在内存里记着最后一条的哈希，启动时对比数据目录里 `audit-head.toml`（放在 `audit\` 外面）的记录，能发现"agent 不在运行时被截尾"，但能改文件的人也能改它 |
+| 删掉整个目录 | 下次启动接着 `audit-head.toml` 里的 `seq` 往下编号，写 `audit_chain_broken`，界面显示"记录从 …… 开始"并提示可能被改动 |
 
 这符合 `security.md` 5.5"简单哈希链，不防 SYSTEM 级篡改"：它防的是"顺手删一条"，不防有备而来的本机管理员。阶段 2 agent 以登录用户运行，同一用户的任何程序都能改这些文件（`security.md` 2.4 已列出这个缺口）；阶段 3 改为 SYSTEM 服务并收紧目录权限后，普通用户就改不了了。
 
@@ -194,7 +195,7 @@ message AuditLogPage {
 | `crates/agent/src/sessions/hooks.rs` | `AuditSink` 方法带上 2.1 的字段；`session_started` 改为返回 `Result`，失败则拒绝会话；`LogAudit` 留给测试 |
 | `crates/agent/src/sessions/*` | 调用点补字段（认证方式、来源 IP、时长、用过输入没有）；恢复码用掉时记一条 |
 | `crates/agent/src/settings.rs` | 设置修改成功后写审计；本机设置锁定写审计 |
-| `crates/agent/src/run.rs` | 启动、退出写审计；`state.toml` 记最后的 `seq` 和哈希 |
+| `crates/agent/src/run.rs` | 启动、退出写审计；`audit-head.toml` 记最后的 `seq`、已报告过的断点和保留期限 |
 | `crates/agent/src/ipc/` | `GetAuditLog`，本机确认级 |
 | `apps/client`（Rust + React） | Tauri 命令（翻页、导出）、"活动记录"分区、筛选、链状态、中英文文案 |
 | `docs/security.md` 5.5 | 补：失败记录每分钟上限、写不进去时拒绝会话、链能发现和不能发现什么 |
@@ -224,7 +225,7 @@ message AuditLogPage {
 
 ## 9. 实现顺序（每步一个 PR）
 
-1. **agent 侧**：`rapport-protocol::audit`、`AuditLog`、所有现有事件接入、启动核对、IPC `GetAuditLog`、`proto/` 改动、测试。第 10 节决定 5：建议做安全审查。
+1. **agent 侧**：`rapport-protocol::audit`、`AuditLog`、所有现有事件接入、启动核对、IPC `GetAuditLog`、`proto/` 改动、测试。第 10 节决定 5：建议做安全审查。**已实现**（2026-12-11），待安全审查。
 2. **控制端界面**："活动记录"分区、导出、中英文文案。
 3. 2.9 实现受信任设备时补 `trusted_device_*`；2.14 实现选路时补 `path`。
 

@@ -245,6 +245,17 @@ pub fn totp_status(store: &dyn SecretStore) -> Result<Option<usize>> {
 /// new state back before accepting. Any number of instances can exist.
 pub struct StoredSecondFactor {
     store: Arc<dyn SecretStore>,
+    used: Option<CodeUsed>,
+}
+
+/// What an accepted code was (for the audit log).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeUsed {
+    Totp,
+    /// A recovery code; this many are left.
+    Recovery {
+        left: usize,
+    },
 }
 
 impl std::fmt::Debug for StoredSecondFactor {
@@ -259,7 +270,12 @@ impl StoredSecondFactor {
         if totp_status(&*store)?.is_none() {
             return Ok(None);
         }
-        Ok(Some(Self { store }))
+        Ok(Some(Self { store, used: None }))
+    }
+
+    /// The last code accepted, if any.
+    pub fn used(&self) -> Option<CodeUsed> {
+        self.used
     }
 }
 
@@ -307,11 +323,12 @@ impl SecondFactor for StoredSecondFactor {
             tracing::error!("cannot save the TOTP state: {e}");
             return Err(SecondFactorError::LocalFault);
         }
-        if !looks_like_totp(code) {
-            tracing::warn!(
-                "a recovery code was used; {} left",
-                record.recovery.remaining()
-            );
+        if looks_like_totp(code) {
+            self.used = Some(CodeUsed::Totp);
+        } else {
+            let left = record.recovery.remaining();
+            tracing::warn!("a recovery code was used; {left} left");
+            self.used = Some(CodeUsed::Recovery { left });
         }
         Ok(())
     }

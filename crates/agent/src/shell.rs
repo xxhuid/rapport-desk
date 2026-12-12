@@ -61,6 +61,9 @@ pub enum Notice {
     },
     /// Too many wrong verification codes: the password is probably known.
     SecondFactorLocked,
+    /// The audit log cannot be written: remote sessions are refused
+    /// (audit design §3.2).
+    AuditUnavailable,
 }
 
 impl Notice {
@@ -252,6 +255,10 @@ pub fn notice_text(l: &Localizer, n: &Notice) -> (String, String) {
             l.format("agent-notice-second-factor-locked-title", None),
             l.format("agent-notice-second-factor-locked", None),
         ),
+        Notice::AuditUnavailable => (
+            l.format("agent-notice-audit-unavailable-title", None),
+            l.format("agent-notice-audit-unavailable", None),
+        ),
     }
 }
 
@@ -336,6 +343,7 @@ mod tests {
                 Notice::Invite(OfflineReason::InviteInvalid),
                 Notice::PipeTaken,
                 Notice::NoPassword,
+                Notice::AuditUnavailable,
                 Notice::ControllerLocked {
                     device_id: Some("12345678901".into()),
                     minutes: 15,

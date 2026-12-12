@@ -46,6 +46,10 @@ message IpcMessage {
     RegenerateRecoveryCodes regenerate_recovery_codes = 58; // C → A
     TotpCancel totp_cancel = 59;                  // C → A → IpcOk
     SetInviteCode set_invite_code = 60;           // C → A → IpcOk / Error
+
+    // Audit log (docs/stage2-audit-design.md §5.2)
+    GetAuditLog get_audit_log = 70;               // C → A
+    AuditLogPage audit_log_page = 71;             // A → C, reply
   }
 }
 
@@ -130,3 +134,18 @@ message TotpDisable { string current_password = 1; } // secret
 message RegenerateRecoveryCodes { string current_password = 1; } // secret
 // For the first registration, like agent.toml's invite_code: used once, never logged.
 message SetInviteCode { string invite_code = 1; }
+
+// Audit log (docs/stage2-audit-design.md §5.2). The lines are the log's own
+// JSON lines (rapport_protocol::audit), unchanged: codes and parameters only.
+message GetAuditLog {
+  uint64 before_seq = 1;                          // 0 = from the newest
+  uint32 limit = 2;                               // 1..=100; A caps it
+}
+
+message AuditLogPage {
+  repeated bytes lines = 1;                       // newest first; as many as fit in one frame
+  bool more = 2;                                  // older entries exist
+  uint64 oldest_seq = 3;                          // first entry kept; 0 when the log is empty
+  uint64 oldest_at_ms = 4;
+  uint64 broken_at_seq = 5;                       // 0 = chain intact
+}

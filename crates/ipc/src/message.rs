@@ -27,7 +27,8 @@ pub fn sent_by_client(body: &Body) -> bool {
         | Body::TotpCancel(_)
         | Body::TotpDisable(_)
         | Body::RegenerateRecoveryCodes(_)
-        | Body::SetInviteCode(_) => true,
+        | Body::SetInviteCode(_)
+        | Body::GetAuditLog(_) => true,
         Body::Welcome(_)
         | Body::Ok(_)
         | Body::Error(_)
@@ -37,7 +38,8 @@ pub fn sent_by_client(body: &Body) -> bool {
         | Body::TurnCredentials(_)
         | Body::AuthSettings(_)
         | Body::TotpPending(_)
-        | Body::RecoveryCodes(_) => false,
+        | Body::RecoveryCodes(_)
+        | Body::AuditLogPage(_) => false,
     }
 }
 
@@ -54,6 +56,7 @@ pub fn is_settings(body: &Body) -> bool {
             | Body::TotpDisable(_)
             | Body::RegenerateRecoveryCodes(_)
             | Body::SetInviteCode(_)
+            | Body::GetAuditLog(_)
     )
 }
 
@@ -69,11 +72,15 @@ pub fn required_tier(body: &Body) -> IpcTier {
         | Body::TotpCancel(_)
         | Body::TotpDisable(_)
         | Body::RegenerateRecoveryCodes(_)
-        | Body::SetInviteCode(_) => IpcTier::LocalConfirm,
+        | Body::SetInviteCode(_)
+        // Who connected from where: only from the agent's own Windows
+        // session too (audit design §5.2).
+        | Body::GetAuditLog(_) => IpcTier::LocalConfirm,
         Body::GetAuthSettings(_)
         | Body::AuthSettings(_)
         | Body::TotpPending(_)
         | Body::RecoveryCodes(_)
+        | Body::AuditLogPage(_)
         | Body::Hello(_)
         | Body::GetStatus(_)
         | Body::WatchStatus(_)
@@ -215,6 +222,11 @@ mod tests {
         assert_eq!(required_tier(&read), IpcTier::Normal);
         let codes = Body::RecoveryCodes(rapport_protocol::v1::RecoveryCodes::default());
         assert!(!sent_by_client(&codes));
+        let audit = Body::GetAuditLog(rapport_protocol::v1::GetAuditLog::default());
+        assert_eq!(required_tier(&audit), IpcTier::LocalConfirm);
+        assert!(sent_by_client(&audit) && is_settings(&audit));
+        let page = Body::AuditLogPage(rapport_protocol::v1::AuditLogPage::default());
+        assert!(!sent_by_client(&page));
         assert!(!is_settings(&Body::EndSession(EndSession::default())));
         assert!(!tier_allows(IpcTier::Unspecified, IpcTier::Normal));
         assert_eq!(tier_for(3, 3), IpcTier::LocalConfirm);

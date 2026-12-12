@@ -15,7 +15,7 @@
 //! 4. **Streaming**: the picture from the shared pipeline; input through the
 //!    input arbiter.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,13 +41,14 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
 
 use super::arbiter::{InputArbiter, Refusal, Verdict};
-use super::hooks::{AuditSink, AuthLimiter, EndReason};
+use super::hooks::{AuditSink, AuthLimiter, EndReason, fail_kind, note, session_hex};
 use super::host::{Host, InputJob};
 use super::limits::{AttemptId, AuthKind, Caller, Counted, Refusal as LimitRefusal};
-use crate::auth_store::StoredSecondFactor;
+use crate::auth_store::{CodeUsed, StoredSecondFactor};
 use crate::media::quality::NATIVE;
 use crate::media::{DesktopState, MediaEvent, StreamLimits, Subscription};
 use crate::signal::SignalHandle;
+use rapport_protocol::audit;
 
 type Pk = [u8; PUBLIC_KEY_LEN];
 
@@ -58,6 +59,8 @@ pub struct Shared {
     /// Controller device IDs of the active sessions, for notices that name
     /// the other controller.
     peers: Mutex<HashMap<SessionId, String>>,
+    /// Sessions whose remote input was injected (audit `used`).
+    inputs: Mutex<HashSet<SessionId>>,
 }
 
 impl Shared {
@@ -67,6 +70,21 @@ impl Shared {
 
     pub fn peers(&self) -> MutexGuard<'_, HashMap<SessionId, String>> {
         self.peers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn note_input(&self, session: SessionId) {
+        self.inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session);
+    }
+
+    /// Whether `session` injected input; forgets it.
+    pub fn take_input(&self, session: &SessionId) -> bool {
+        self.inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session)
     }
 }
 
@@ -128,6 +146,8 @@ pub enum Command {
 pub enum Admission {
     Admit,
     RejectInUse,
+    /// The start could not be recorded (audit design §3.2).
+    RejectUnrecorded,
 }
 
 /// From a session to the manager.
@@ -136,6 +156,7 @@ pub enum FromSession {
     Authenticated {
         session: SessionId,
         controller_pk: Pk,
+        auth: audit::AuthMethod,
         admit: oneshot::Sender<Admission>,
     },
     Ended {
@@ -190,6 +211,8 @@ impl SecondFactor for CountedCode<'_> {
 pub struct Incoming {
     pub id: SessionId,
     pub controller_device: String,
+    /// The controller as the audit log records it.
+    pub peer: audit::Peer,
     pub establish: AgentEstablish,
     pub record: PasswordRecord,
     pub second_factor: Option<StoredSecondFactor>,
@@ -277,12 +300,14 @@ impl Incoming {
         self.send(peer_envelope::Body::SessionEstablished(
             SessionEstablished {},
         ));
+        let method = self.auth_method();
         let (tx, rx) = oneshot::channel();
         let asked = self
             .manager
             .send(FromSession::Authenticated {
                 session: self.id,
                 controller_pk: self.establish.controller_pk().to_bytes(),
+                auth: method,
                 admit: tx,
             })
             .await;
@@ -312,13 +337,14 @@ impl Incoming {
             Ok(Admission::RejectInUse) => {
                 return End::new(EndReason::InUseByOther, ErrorCode::InUseByOther);
             }
+            Ok(Admission::RejectUnrecorded) => {
+                return End::new(EndReason::Error, ErrorCode::Internal);
+            }
             Err(_) => return End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser),
         }
         self.shared
             .peers()
             .insert(self.id, self.controller_device.clone());
-        self.audit
-            .session_started(&self.id, &self.controller_device);
         self.stream(auth).await
     }
 
@@ -341,9 +367,38 @@ impl Incoming {
         }
     }
 
+    /// How this login proved itself; a used recovery code is recorded.
+    fn auth_method(&self) -> audit::AuthMethod {
+        match self
+            .second_factor
+            .as_ref()
+            .and_then(StoredSecondFactor::used)
+        {
+            None => audit::AuthMethod::Password,
+            Some(CodeUsed::Totp) => audit::AuthMethod::PasswordTotp,
+            Some(CodeUsed::Recovery { left }) => {
+                note(
+                    &*self.audit,
+                    audit::Event::RecoveryCodeUsed {
+                        session: session_hex(&self.id),
+                        controller: self.peer.clone(),
+                        left: u32::try_from(left).unwrap_or(u32::MAX),
+                    },
+                );
+                audit::AuthMethod::PasswordRecoveryCode
+            }
+        }
+    }
+
     fn fail(&self, f: &Failure) -> End {
-        self.audit
-            .auth_failed(&self.id, &self.controller_device, f.kind);
+        note(
+            &*self.audit,
+            audit::Event::AuthFailed {
+                session: session_hex(&self.id),
+                controller: self.peer.clone(),
+                kind: fail_kind(f.kind),
+            },
+        );
         // A fault on this side is not the controller's failure. (Wrong
         // codes are counted before they are checked, `CountedCode`.)
         if f.kind == FailureKind::Local {
@@ -440,6 +495,7 @@ impl Incoming {
                         return Err(End::new(EndReason::Error, ErrorCode::Internal));
                     }
                     Err(LimitRefusal::Locked(retry)) => {
+                        self.audit.refused();
                         tracing::info!(
                             "session {:?}: login from {} refused, locked for {retry} s",
                             self.id,
@@ -472,7 +528,20 @@ impl Incoming {
             }
             // The controller gave up (signaling hangups are enough before
             // anything was established).
-            Some(peer_envelope::Body::Hangup(_)) => Err(End::quiet(EndReason::NotAuthenticated)),
+            Some(peer_envelope::Body::Hangup(_)) => {
+                // Counted as a failure since KE1 (the limiter does so too).
+                if self.ke1_seen {
+                    note(
+                        &*self.audit,
+                        audit::Event::AuthFailed {
+                            session: session_hex(&self.id),
+                            controller: self.peer.clone(),
+                            kind: audit::FailKind::Abandoned,
+                        },
+                    );
+                }
+                Err(End::quiet(EndReason::NotAuthenticated))
+            }
             _ => {
                 tracing::debug!(
                     "session {:?}: unexpected message during authentication",
@@ -1006,6 +1075,7 @@ impl Incoming {
                             if release_first {
                                 self.host.inject(InputJob::ReleaseAll);
                             }
+                            self.shared.note_input(self.id);
                             self.host.inject(InputJob::Cmd(cmd));
                         }
                         Verdict::Drop {

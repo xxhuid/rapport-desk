@@ -25,6 +25,12 @@ autostart = true
 # server's administrator (only needed once). Removed from this file
 # automatically after it has been used.
 # invite_code = "XXXX-XXXX-XXXX-XXXX"
+
+# How long the audit log (data directory, audit\) is kept: whichever limit
+# is reached first. At least 30 days and 10 MB.
+# [audit]
+# keep_days = 180
+# max_mb = 50
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +43,40 @@ pub struct AgentConfig {
     /// ADR 0004; read when registering ([`Self::read_invite_code`]).
     #[serde(default, skip_serializing)]
     pub invite_code: Option<InviteField>,
+    #[serde(default)]
+    pub audit: AuditConfig,
+}
+
+/// `[audit]`: retention (audit design §3.4). Out of range values are
+/// moved to the nearest bound.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditConfig {
+    pub keep_days: Option<u32>,
+    pub max_mb: Option<u32>,
+}
+
+impl AuditConfig {
+    pub fn retention(&self) -> rapport_protocol::audit::Retention {
+        let d = rapport_protocol::audit::Retention::DEFAULT;
+        let wanted = rapport_protocol::audit::Retention {
+            keep_days: self.keep_days.unwrap_or(d.keep_days),
+            max_mb: self.max_mb.unwrap_or(d.max_mb),
+        };
+        let r = wanted.clamped();
+        if r != wanted {
+            tracing::warn!(
+                "agent.toml [audit]: using {} days / {} MB (allowed {}..={} days, {}..={} MB)",
+                r.keep_days,
+                r.max_mb,
+                rapport_protocol::audit::Retention::MIN.keep_days,
+                rapport_protocol::audit::Retention::MAX.keep_days,
+                rapport_protocol::audit::Retention::MIN.max_mb,
+                rapport_protocol::audit::Retention::MAX.max_mb,
+            );
+        }
+        r
+    }
 }
 
 /// `invite_code` as written in the file: a secret, never printed. Kept as

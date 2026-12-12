@@ -2,6 +2,7 @@
 //! defined in `docs/protocol.md` (device IDs, version constants).
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod channel;
 pub mod device_id;
 pub mod invite;
