@@ -8,14 +8,16 @@
 //!   strictly increasing sequence numbers).
 //!
 //! - [`opaque`]: OPAQUE long-term password registration and login.
+//! - [`device`]: DEVICE authentication (trusted devices, later restore).
 //! - [`totp`]: TOTP second factor and recovery codes.
 //!
-//! SPAKE2 and DEVICE build on these in later tasks.
+//! SPAKE2 builds on these in a later task.
 //! Changes to this crate must be reviewed in a separate session (AGENTS.md §6.8).
 //!
 //! Secret types zeroize on drop and never print key material through `Debug`.
 #![forbid(unsafe_code)]
 
+pub mod device;
 mod error;
 pub mod identity;
 pub mod opaque;
@@ -26,6 +28,7 @@ mod session_id;
 pub mod totp;
 pub mod transcript;
 
+pub use device::{AgentDeviceAuth, ControllerDeviceAuth};
 pub use error::{CryptoError, Result};
 pub use identity::{IdentityKey, PublicKey, Signature, TranscriptSignature};
 pub use opaque::{AgentLogin, ControllerLogin, PasswordRecord};

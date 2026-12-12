@@ -4045,6 +4045,7 @@ dependencies = [
  "hmac 0.13.0",
  "opaque-ke",
  "poly1305",
+ "rand_core 0.10.1",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
@@ -4054,6 +4055,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "unicode-normalization",
+ "x25519-dalek",
  "zeroize",
  "zxcvbn",
 ]
@@ -7201,6 +7203,17 @@ dependencies = [
  "libc",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "x25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
+dependencies = [
+ "curve25519-dalek 5.1.0",
+ "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]

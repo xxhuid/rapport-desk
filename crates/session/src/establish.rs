@@ -9,14 +9,19 @@
 //!
 //! Stage 2 implements OPAQUE (long-term password) with the controller's
 //! proof of possession and an optional second factor (TOTP or recovery
-//! code). SPAKE2 and DEVICE come later.
+//! code), and DEVICE (trusted devices, `docs/stage2-trusted-devices-design.md`
+//! §2): signatures checked against keys from local state only. SPAKE2 comes
+//! later.
 //!
 //! Security rules enforced here (`docs/security.md` §10.1):
 //! * A counts a failed attempt *before* processing KE1 ([`Attempt`]) and
 //!   withdraws it only once everything has passed;
 //! * nothing after KE3 is processed before the previous step verified:
 //!   `ControllerProof` first, then the second factor if required, then the
-//!   `Offer`; anything else ends the attempt;
+//!   `Offer`; anything else ends the attempt. With DEVICE, `DeviceAuth3`
+//!   proves possession and replaces both (no proof, no second factor);
+//! * the method is fixed by `ConnectAccept` (in the transcript): messages of
+//!   another method end the attempt;
 //! * after any failure the state machine accepts nothing more and the keys
 //!   are dropped (they zeroize on drop);
 //! * the transcript uses the raw `ConnectRequest`/`ConnectAccept` bytes as
@@ -31,13 +36,14 @@ use std::time::{Duration, Instant};
 use prost::Message;
 use rapport_crypto::identity::{TranscriptSignature, sign_transcript, verify_transcript};
 use rapport_crypto::{
-    AgentLogin, ControllerLogin, CryptoError, IdentityKey, Opener, PasswordRecord, PublicKey, Role,
-    Sealer, SessionId, Signature, Transcript,
+    AgentDeviceAuth, AgentLogin, ControllerDeviceAuth, ControllerLogin, CryptoError, IdentityKey,
+    Opener, PasswordRecord, PublicKey, Role, Sealer, SessionId, Signature, Transcript,
 };
 use rapport_protocol::MAX_MESSAGE_BYTES;
 use rapport_protocol::v1::{
-    AuthMethod, ConnectAccept, ConnectRequest, ControllerProof, ErrorCode, Sealed, SealedPayload,
-    SessionDescription, TotpProof, VersionInfo, sealed_payload,
+    AuthMethod, ConnectAccept, ConnectRequest, ControllerProof, DeviceAuth1, DeviceAuth2,
+    DeviceAuth3, ErrorCode, Sealed, SealedPayload, SessionDescription, TotpProof, VersionInfo,
+    sealed_payload,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -58,7 +64,8 @@ pub enum FailureKind {
     Protocol,
     /// OPAQUE failed: wrong password or a tampered handshake.
     Password,
-    /// `ControllerProof` did not verify.
+    /// `ControllerProof` did not verify, or (DEVICE) the controller's
+    /// signature or key confirmation in `DeviceAuth3` did not.
     Proof,
     /// The TOTP or recovery code was missing, wrong or already used.
     SecondFactor,
@@ -252,6 +259,8 @@ pub fn check_description(d: &SessionDescription) -> Result<()> {
 /// What A learned once authentication completed.
 pub struct AgentAuthenticated {
     pub controller_pk: PublicKey,
+    /// How the controller authenticated (`OPAQUE` or `DEVICE`).
+    pub method: AuthMethod,
     pub offer: SessionDescription,
     pub channel: SealedChannel,
 }
@@ -260,6 +269,7 @@ impl std::fmt::Debug for AgentAuthenticated {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentAuthenticated")
             .field("controller_pk", &self.controller_pk)
+            .field("method", &self.method)
             .finish_non_exhaustive()
     }
 }
@@ -284,6 +294,13 @@ enum AState {
         th: rapport_crypto::TranscriptHash,
         attempt: Box<dyn Attempt>,
     },
+    AwaitDeviceAuth1 {
+        transcript: Transcript,
+    },
+    AwaitDeviceAuth3 {
+        auth: AgentDeviceAuth,
+        attempt: Box<dyn Attempt>,
+    },
     AwaitSecondFactor {
         channel: SealedChannel,
         attempt: Box<dyn Attempt>,
@@ -302,6 +319,7 @@ pub struct AgentEstablish {
     session_id: SessionId,
     agent_pk: PublicKey,
     controller_pk: PublicKey,
+    method: AuthMethod,
     second_factor_required: bool,
     deadline: Instant,
     state: AState,
@@ -312,6 +330,7 @@ impl std::fmt::Debug for AgentEstablish {
         f.debug_struct("AgentEstablish")
             .field("session_id", &self.session_id)
             .field("controller_pk", &self.controller_pk)
+            .field("method", &self.method)
             .finish_non_exhaustive()
     }
 }
@@ -366,9 +385,8 @@ impl IncomingRequest {
 }
 
 impl AgentEstablish {
-    /// Accepts `req` with OPAQUE (the only method in stage 2). Returns the
-    /// state and the `ConnectAccept` bytes to send; those exact bytes go
-    /// into the transcript.
+    /// Accepts `req` with OPAQUE. Returns the state and the `ConnectAccept`
+    /// bytes to send; those exact bytes go into the transcript.
     ///
     /// `second_factor_required`: A has TOTP enabled (§6.3).
     ///
@@ -381,32 +399,71 @@ impl AgentEstablish {
         version: VersionInfo,
         second_factor_required: bool,
     ) -> Result<(Self, Vec<u8>)> {
+        Self::accept_with(
+            now,
+            req,
+            agent_pk,
+            version,
+            AuthMethod::AuthOpaque,
+            second_factor_required,
+        )
+    }
+
+    /// As [`Self::accept`], with the method the agent chose (protocol §6.3,
+    /// `docs/stage2-trusted-devices-design.md` §3.4): `OPAQUE`, or `DEVICE`
+    /// only when `req.controller_pk` is in A's trusted-device list. DEVICE
+    /// takes no second factor (`second_factor_required` is ignored).
+    pub fn accept_with(
+        now: Instant,
+        req: &IncomingRequest,
+        agent_pk: &PublicKey,
+        version: VersionInfo,
+        method: AuthMethod,
+        second_factor_required: bool,
+    ) -> Result<(Self, Vec<u8>)> {
+        if !matches!(method, AuthMethod::AuthOpaque | AuthMethod::AuthDevice) {
+            return Err(Failure::local("unsupported authentication method chosen"));
+        }
+        // An empty list accepts any method, except DEVICE: protocol §6.3
+        // rule 2 requires the controller to list it (review of PR #70, L1).
         let preferred = &req.request.preferred_auth;
-        if !preferred.is_empty() && !preferred.contains(&AuthMethod::AuthOpaque.into()) {
+        let listed = preferred.contains(&method.into());
+        let open = preferred.is_empty() && method != AuthMethod::AuthDevice;
+        if !listed && !open {
             return Err(Failure::protocol(
                 ErrorCode::AuthMethodUnavailable,
-                "controller does not offer OPAQUE",
+                "controller does not offer the chosen method",
             ));
         }
         let accept = ConnectAccept {
             agent_pk: agent_pk.to_bytes().to_vec(),
             version: Some(version),
-            auth_method: AuthMethod::AuthOpaque.into(),
+            auth_method: method.into(),
         }
         .encode_to_vec();
         let transcript = Transcript::new(&req.session_id, &req.raw, &accept)
             .map_err(|_| Failure::local("transcript"))?;
+        let state = match method {
+            AuthMethod::AuthDevice => AState::AwaitDeviceAuth1 { transcript },
+            _ => AState::AwaitKe1 { transcript },
+        };
         Ok((
             Self {
                 session_id: req.session_id,
                 agent_pk: *agent_pk,
                 controller_pk: req.controller_pk,
-                second_factor_required,
+                method,
+                second_factor_required: second_factor_required && method == AuthMethod::AuthOpaque,
                 deadline: now + AUTH_TIMEOUT,
-                state: AState::AwaitKe1 { transcript },
+                state,
             },
             accept,
         ))
+    }
+
+    /// The method this attempt uses, as sent in `ConnectAccept`.
+    pub fn method(&self) -> AuthMethod {
+        self.method
     }
 
     pub fn session_id(&self) -> &SessionId {
@@ -508,6 +565,91 @@ impl AgentEstablish {
                 Ok(())
             }
             Err(_) => Err(self.fail(Failure::auth(FailureKind::Password, "KE3 rejected"))),
+        }
+    }
+
+    /// Handles `device_auth1` (DEVICE). `attempt` proves a failure was
+    /// counted first; `agent_key` is this device's key (it must match the
+    /// `agent_pk` in `ConnectAccept`). Returns the `DeviceAuth2` bytes.
+    pub fn on_device_auth1(
+        &mut self,
+        now: Instant,
+        agent_key: &IdentityKey,
+        raw: &[u8],
+        attempt: Box<dyn Attempt>,
+    ) -> Result<Vec<u8>> {
+        self.check_timeout(now)?;
+        let AState::AwaitDeviceAuth1 { .. } = &self.state else {
+            return Err(self.unexpected("DeviceAuth1 out of order"));
+        };
+        if agent_key.public_key() != self.agent_pk {
+            return Err(self.fail(Failure::local("device key differs from ConnectAccept")));
+        }
+        let msg: DeviceAuth1 = match decode(raw, "DeviceAuth1") {
+            Ok(m) => m,
+            Err(f) => return Err(self.fail(f)),
+        };
+        let AState::AwaitDeviceAuth1 { transcript } =
+            std::mem::replace(&mut self.state, AState::Done)
+        else {
+            unreachable!("checked above");
+        };
+        match AgentDeviceAuth::respond(agent_key, transcript, &msg.ephemeral_pk) {
+            Ok((auth, reply)) => {
+                self.state = AState::AwaitDeviceAuth3 { auth, attempt };
+                Ok(DeviceAuth2 {
+                    ephemeral_pk: reply.ephemeral_pk.to_vec(),
+                    signature: reply.signature.to_bytes().to_vec(),
+                    confirm_mac: reply.confirm_mac.to_vec(),
+                }
+                .encode_to_vec())
+            }
+            // The attempt is dropped: the failure stays counted.
+            Err(CryptoError::AuthFailed) => {
+                Err(self.fail(Failure::auth(FailureKind::Protocol, "DeviceAuth1 rejected")))
+            }
+            Err(_) => Err(self.fail(Failure::local("DEVICE response"))),
+        }
+    }
+
+    /// Handles `device_auth3` (DEVICE). `trusted_pk` is the controller key
+    /// **from A's own trusted-device list**, never from the request; it must
+    /// be the key the request named. The `Offer` follows in
+    /// [`AgentEstablish::on_sealed`].
+    pub fn on_device_auth3(
+        &mut self,
+        now: Instant,
+        trusted_pk: &PublicKey,
+        raw: &[u8],
+    ) -> Result<()> {
+        self.check_timeout(now)?;
+        let AState::AwaitDeviceAuth3 { .. } = &self.state else {
+            return Err(self.unexpected("DeviceAuth3 out of order"));
+        };
+        if *trusted_pk != self.controller_pk {
+            return Err(self.fail(Failure::local("trusted key differs from the request")));
+        }
+        let msg: DeviceAuth3 = match decode(raw, "DeviceAuth3") {
+            Ok(m) => m,
+            Err(f) => return Err(self.fail(f)),
+        };
+        let AState::AwaitDeviceAuth3 { auth, attempt } =
+            std::mem::replace(&mut self.state, AState::Done)
+        else {
+            unreachable!("checked above");
+        };
+        match auth.finish(trusted_pk, &msg.signature, &msg.confirm_mac) {
+            Ok(keys) => {
+                self.state = AState::AwaitOffer {
+                    channel: SealedChannel::new(keys.into_channel(Role::Agent)),
+                    attempt,
+                };
+                Ok(())
+            }
+            Err(_) => Err(self.fail(Failure::auth(
+                FailureKind::Proof,
+                "DeviceAuth3 does not verify",
+            ))),
         }
     }
 
@@ -613,6 +755,7 @@ impl AgentEstablish {
                 attempt.succeed();
                 Ok(AgentProgress::Authenticated(Box::new(AgentAuthenticated {
                     controller_pk: self.controller_pk,
+                    method: self.method,
                     offer,
                     channel,
                 })))
@@ -638,9 +781,14 @@ enum CState {
     Accepted {
         transcript: Transcript,
         agent_pk: PublicKey,
+        method: AuthMethod,
     },
     AwaitKe2 {
         login: Box<ControllerLogin>,
+        agent_pk: PublicKey,
+    },
+    AwaitDeviceAuth2 {
+        auth: Box<ControllerDeviceAuth>,
         agent_pk: PublicKey,
     },
     Done,
@@ -689,10 +837,31 @@ impl std::fmt::Debug for ControllerAuthenticated {
     }
 }
 
+/// C's result once `DeviceAuth2` checked out (DEVICE).
+pub struct DeviceAuthenticated {
+    /// The pinned agent key the agent's signature verified against.
+    pub agent_pk: PublicKey,
+    /// `DeviceAuth3`, sent with `sealed` as `piggyback_sealed`.
+    pub device_auth3: Vec<u8>,
+    /// The `Offer`.
+    pub sealed: Vec<Sealed>,
+    pub channel: SealedChannel,
+}
+
+impl std::fmt::Debug for DeviceAuthenticated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceAuthenticated")
+            .field("agent_pk", &self.agent_pk)
+            .field("sealed", &self.sealed.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// C's side of one connection attempt.
 pub struct ControllerEstablish {
     session_id: SessionId,
     request: Vec<u8>,
+    preferred: Vec<AuthMethod>,
     state: CState,
 }
 
@@ -730,11 +899,30 @@ impl ControllerEstablish {
         target_device_id: &str,
         version: VersionInfo,
     ) -> (Self, Vec<u8>) {
+        Self::with_preferred_auth(
+            session_id,
+            controller_pk,
+            target_device_id,
+            version,
+            &[AuthMethod::AuthOpaque],
+        )
+    }
+
+    /// As [`Self::with_session_id`], offering `preferred` in order: `[DEVICE,
+    /// OPAQUE]` for an agent that trusts this controller, `[OPAQUE]`
+    /// otherwise. The agent's choice must be one of them.
+    pub fn with_preferred_auth(
+        session_id: SessionId,
+        controller_pk: &PublicKey,
+        target_device_id: &str,
+        version: VersionInfo,
+        preferred: &[AuthMethod],
+    ) -> (Self, Vec<u8>) {
         let request = ConnectRequest {
             target_device_id: target_device_id.to_owned(),
             controller_pk: controller_pk.to_bytes().to_vec(),
             version: Some(version),
-            preferred_auth: vec![AuthMethod::AuthOpaque.into()],
+            preferred_auth: preferred.iter().map(|m| (*m).into()).collect(),
             resume_session_id: Vec::new(),
         }
         .encode_to_vec();
@@ -742,6 +930,7 @@ impl ControllerEstablish {
             Self {
                 session_id,
                 request: request.clone(),
+                preferred: preferred.to_vec(),
                 state: CState::AwaitAccept,
             },
             request,
@@ -797,10 +986,20 @@ impl ControllerEstablish {
             )));
         }
         let method = accept.auth_method();
-        if method != AuthMethod::AuthOpaque {
+        if !matches!(method, AuthMethod::AuthOpaque | AuthMethod::AuthDevice)
+            || !self.preferred.contains(&method)
+        {
             return Err(self.fail(Failure::protocol(
                 ErrorCode::AuthMethodUnavailable,
-                "agent chose a method this build does not support",
+                "agent chose a method this controller did not offer",
+            )));
+        }
+        // DEVICE checks the agent's signature against the pinned key; there
+        // is nothing to check it against without one.
+        if method == AuthMethod::AuthDevice && pinned.is_none() {
+            return Err(self.fail(Failure::protocol(
+                ErrorCode::AuthMethodUnavailable,
+                "DEVICE without a pinned agent key",
             )));
         }
         let transcript = match Transcript::new(&self.session_id, &self.request, raw) {
@@ -810,23 +1009,29 @@ impl ControllerEstablish {
         self.state = CState::Accepted {
             transcript,
             agent_pk,
+            method,
         };
         Ok(Accepted { agent_pk, method })
     }
 
     /// Starts OPAQUE with the user's password. Returns `opaque_ke1`.
     pub fn start_password(&mut self, password: &[u8]) -> Result<Vec<u8>> {
-        let CState::Accepted { .. } = &self.state else {
+        let CState::Accepted {
+            method: AuthMethod::AuthOpaque,
+            ..
+        } = &self.state
+        else {
             if let CState::Failed(f) = &self.state {
                 return Err(f.clone());
             }
-            let f = Failure::auth(FailureKind::Protocol, "password before ConnectAccept");
+            let f = Failure::auth(FailureKind::Protocol, "password without OPAQUE accepted");
             self.state = CState::Failed(f.clone());
             return Err(f);
         };
         let CState::Accepted {
             transcript,
             agent_pk,
+            ..
         } = std::mem::replace(&mut self.state, CState::Done)
         else {
             unreachable!("checked above");
@@ -845,6 +1050,120 @@ impl ControllerEstablish {
                 Err(f)
             }
         }
+    }
+
+    /// Starts DEVICE once the agent chose it. Returns the `DeviceAuth1`
+    /// bytes.
+    pub fn start_device(&mut self) -> Result<Vec<u8>> {
+        let CState::Accepted {
+            method: AuthMethod::AuthDevice,
+            ..
+        } = &self.state
+        else {
+            if let CState::Failed(f) = &self.state {
+                return Err(f.clone());
+            }
+            let f = Failure::auth(FailureKind::Protocol, "DEVICE without DEVICE accepted");
+            self.state = CState::Failed(f.clone());
+            return Err(f);
+        };
+        let CState::Accepted {
+            transcript,
+            agent_pk,
+            ..
+        } = std::mem::replace(&mut self.state, CState::Done)
+        else {
+            unreachable!("checked above");
+        };
+        match ControllerDeviceAuth::start(transcript) {
+            Ok((auth, e_c)) => {
+                self.state = CState::AwaitDeviceAuth2 {
+                    auth: Box::new(auth),
+                    agent_pk,
+                };
+                Ok(DeviceAuth1 {
+                    ephemeral_pk: e_c.to_vec(),
+                }
+                .encode_to_vec())
+            }
+            Err(_) => {
+                let f = Failure::local("DEVICE start");
+                self.state = CState::Failed(f.clone());
+                Err(f)
+            }
+        }
+    }
+
+    /// Handles `device_auth2` (DEVICE). On success returns `DeviceAuth3`
+    /// and the sealed `offer`. A signature that does not verify against the
+    /// pinned agent key is `AUTH_FAILED`: do **not** fall back to a password
+    /// (`docs/stage2-trusted-devices-design.md` §2.3).
+    pub fn on_device_auth2(
+        &mut self,
+        raw: &[u8],
+        controller_key: &IdentityKey,
+        offer: SessionDescription,
+    ) -> Result<DeviceAuthenticated> {
+        let fail = |state: &mut CState, f: Failure| {
+            *state = CState::Failed(f.clone());
+            f
+        };
+        let CState::AwaitDeviceAuth2 { .. } = &self.state else {
+            if let CState::Failed(f) = &self.state {
+                return Err(f.clone());
+            }
+            return Err(fail(
+                &mut self.state,
+                Failure::auth(FailureKind::Protocol, "DeviceAuth2 out of order"),
+            ));
+        };
+        if let Err(f) = check_description(&offer) {
+            return Err(fail(&mut self.state, f));
+        }
+        let msg: DeviceAuth2 = match decode(raw, "DeviceAuth2") {
+            Ok(m) => m,
+            Err(f) => return Err(fail(&mut self.state, f)),
+        };
+        let CState::AwaitDeviceAuth2 { auth, agent_pk } =
+            std::mem::replace(&mut self.state, CState::Done)
+        else {
+            unreachable!("checked above");
+        };
+        let fin = match auth.finish(
+            controller_key,
+            &agent_pk,
+            &msg.ephemeral_pk,
+            &msg.signature,
+            &msg.confirm_mac,
+        ) {
+            Ok(f) => f,
+            Err(CryptoError::AuthFailed) => {
+                return Err(fail(
+                    &mut self.state,
+                    Failure::auth(
+                        FailureKind::Proof,
+                        "agent's DEVICE signature does not verify",
+                    ),
+                ));
+            }
+            Err(_) => return Err(fail(&mut self.state, Failure::local("DEVICE finish"))),
+        };
+        let device_auth3 = DeviceAuth3 {
+            signature: fin.signature.to_bytes().to_vec(),
+            confirm_mac: fin.confirm_mac.to_vec(),
+        }
+        .encode_to_vec();
+        let mut channel = SealedChannel::new(fin.keys.into_channel(Role::Controller));
+        let sealed = match channel.seal(sealed_payload::Body::Offer(offer)) {
+            Ok(s) => vec![s],
+            Err(_) => return Err(fail(&mut self.state, Failure::local("seal"))),
+        };
+        Ok(DeviceAuthenticated {
+            agent_pk,
+            device_auth3,
+            sealed,
+            channel,
+        })
     }
 
     /// Handles `opaque_ke2`. On success returns KE3 and the first sealed

@@ -17,6 +17,7 @@ import struct
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -98,6 +99,51 @@ def signatures(seed: bytes, nonce: bytes, device_id: str, th: bytes) -> dict:
     }
 
 
+# --- §6.3.3 DEVICE authentication -------------------------------------------
+
+def x25519_pub(secret: bytes) -> bytes:
+    return X25519PrivateKey.from_private_bytes(secret).public_key().public_bytes(
+        Encoding.Raw, PublicFormat.Raw)
+
+
+def device_auth(tag: str, request: bytes, accept: bytes, offer: bytes) -> dict:
+    session_id = det(f"{tag}/sid", 16)
+    c_secret = det(f"{tag}/c-eph", 32)
+    a_secret = det(f"{tag}/a-eph", 32)
+    agent_seed = det(f"{tag}/agent-seed", 32)
+    controller_seed = det(f"{tag}/controller-seed", 32)
+    e_c = x25519_pub(c_secret)
+    e_a = x25519_pub(a_secret)
+    k_c = X25519PrivateKey.from_private_bytes(c_secret).exchange(
+        X25519PrivateKey.from_private_bytes(a_secret).public_key())
+    k_a = X25519PrivateKey.from_private_bytes(a_secret).exchange(
+        X25519PrivateKey.from_private_bytes(c_secret).public_key())
+    assert k_c == k_a
+    _, th = transcript(session_id, request, accept, [e_c, e_a])
+    keys = schedule(k_c, th)
+    agent = Ed25519PrivateKey.from_private_bytes(agent_seed)
+    controller = Ed25519PrivateKey.from_private_bytes(controller_seed)
+    return {
+        "session_id": session_id,
+        "connect_request": request,
+        "connect_accept": accept,
+        "controller_ephemeral_secret": c_secret,
+        "agent_ephemeral_secret": a_secret,
+        "agent_seed": agent_seed,
+        "controller_seed": controller_seed,
+        "controller_ephemeral_pk": e_c,
+        "agent_ephemeral_pk": e_a,
+        "k": k_c,
+        "th": th,
+        "agent_signature": agent.sign(b"rapport/v1/device-auth/A" + th),
+        "agent_confirm": keys["confirm_a"],
+        "controller_signature": controller.sign(b"rapport/v1/device-auth/C" + th),
+        "controller_confirm": keys["confirm_c"],
+        "offer": offer,
+        "sealed_offer": seal(keys["k_c2a"], session_id, 0x01, 0, offer),
+    }
+
+
 # --- cases -------------------------------------------------------------------
 
 def hexify(d: dict) -> dict:
@@ -117,7 +163,7 @@ TRANSCRIPTS = [
 
 
 def main() -> None:
-    out = {"transcript": [], "key_schedule": [], "sealed": [], "signatures": []}
+    out = {"transcript": [], "key_schedule": [], "sealed": [], "signatures": [], "device_auth": []}
 
     for t in TRANSCRIPTS:
         th0, th = transcript(t["session_id"], t["connect_request"], t["connect_accept"], t["messages"])
@@ -168,6 +214,10 @@ def main() -> None:
             "device_id": device_id,
             **hexify(signatures(seed, nonce, device_id, th)),
         })
+
+    out["device_auth"].append(hexify(device_auth("dev0", det("dev0/req", 60), det("dev0/acc", 80), b"offer")))
+    out["device_auth"].append(hexify(device_auth("dev1", b"", b"", det("dev1/offer", 700))))
+    out["device_auth"].append(hexify(device_auth("dev2", det("dev2/req", 512), det("dev2/acc", 3), det("dev2/offer", 4096))))
 
     path = pathlib.Path(__file__).with_name("vectors.json")
     path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8", newline="\n")

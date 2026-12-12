@@ -35,6 +35,13 @@ sha2_v010 = { version = "0.10.9", package = "sha2" }
 subtle = "2.6.1"
 thiserror = "2.0.21"
 unicode-normalization = "0.1.26"
+# Ephemeral X25519 for DEVICE authentication (protocol §6.3.3). Same
+# maintainers and curve25519-dalek generation as ed25519-dalek. Only
+# `EphemeralSecret` here: single use is enforced by the type.
+x25519-dalek = { version = "3.0.0", features = ["zeroize"] }
+# The RNG trait `EphemeralSecret::random_from_rng` takes; lets an OS RNG
+# failure be an error instead of a panic (src/device.rs).
+rand_core = { version = "0.10.1", default-features = false }
 zeroize = "1.9.2"
 zxcvbn = { version = "3.1.2", default-features = false }
 
@@ -42,3 +49,5 @@ zxcvbn = { version = "3.1.2", default-features = false }
 hex = "0.4.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# Tests only: fixed X25519 secrets for the DEVICE vectors.
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
