@@ -20,6 +20,7 @@ use rapport_protocol::v1::{
 };
 use tokio::sync::{Notify, mpsc};
 
+use crate::auth_gate::AuthGate;
 use crate::config::Config;
 use crate::limits::{MemoryLimiter, RateLimit, TokenBucket};
 use crate::net::limit_key;
@@ -240,6 +241,8 @@ struct State {
     pending_per_target: HashMap<String, usize>,
     /// Unanswered sessions per (controller, agent).
     pending_per_pair: HashMap<(String, String), usize>,
+    /// Failed logins as the server sees them (task 2.8, second gate).
+    auth: AuthGate,
 }
 
 fn bump<K: Eq + Hash + Clone>(map: &mut HashMap<K, usize>, key: &K, up: bool) {
@@ -272,8 +275,29 @@ impl State {
         self.sessions.insert(id, s);
     }
 
-    fn remove_session(&mut self, id: &SessionId) {
+    fn remove_session(&mut self, id: &SessionId, now: Instant) {
         if let Some(s) = self.sessions.remove(id) {
+            // Accepted but never reported as authenticated: a failed login
+            // (`docs/security.md` §4.4). Rejected or unanswered requests
+            // are not: no authentication was started.
+            if s.phase == Phase::Accepted && !s.established {
+                let locked = self.auth.failed(&s.controller, &s.agent, now);
+                if let Some(d) = locked.pair {
+                    tracing::warn!(
+                        controller = %s.controller,
+                        target = %s.agent,
+                        "login lockout for this pair: {} s",
+                        d.as_secs()
+                    );
+                }
+                if let Some(d) = locked.target {
+                    tracing::warn!(
+                        target = %s.agent,
+                        "too many failed logins: only known controllers for {} s",
+                        d.as_secs()
+                    );
+                }
+            }
             bump(&mut self.per_device, &s.controller, false);
             bump(&mut self.per_device, &s.agent, false);
             if s.phase == Phase::Pending {
@@ -309,6 +333,7 @@ impl Hub {
     pub fn new(config: Arc<Config>, store: Arc<dyn Store>) -> Self {
         let l = &config.limits;
         let minute = Duration::from_secs(60);
+        let auth = AuthGate::new(l);
         Self {
             new_connection_limit: Box::new(MemoryLimiter::per(
                 l.new_connections_per_ip_per_min,
@@ -328,7 +353,10 @@ impl Hub {
             )),
             config,
             store,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                auth,
+                ..State::default()
+            }),
             ip_connections: Mutex::new(HashMap::new()),
             next_conn_id: AtomicU64::new(1),
         }
@@ -551,7 +579,9 @@ impl Hub {
                 if from_agent && !session.established && session.closing_at.is_none() =>
             {
                 session.established = true;
-                routed.established = Some(session.pair());
+                let pair = session.pair();
+                st.auth.succeeded(&pair.0, &pair.1);
+                routed.established = Some(pair);
                 // For the server only; not forwarded.
                 return Ok(routed);
             }
@@ -605,6 +635,14 @@ impl Hub {
         }
 
         let mut st = self.lock();
+        // The second gate (task 2.8): checked again under the lock, the
+        // pair also before the database query (`check_auth_pair`).
+        st.auth
+            .check_pair(me, to, now)
+            .map_err(|s| limited(s, "failed logins (pair)"))?;
+        st.auth
+            .check_target(to, known, now)
+            .map_err(|s| limited(s, "failed logins (target)"))?;
         if st.sessions.contains_key(&session_id) {
             return Err(
                 Reject::new(ErrorCode::UnexpectedMessage, "session_id in use").session(&session_id),
@@ -708,6 +746,12 @@ impl Hub {
         Ok((s.controller.clone(), s.agent.clone(), id))
     }
 
+    /// The second gate's pair lock (task 2.8), checked before the database
+    /// query that decides whether the pair is known (§6.1 order).
+    pub fn check_auth_pair(&self, controller: &str, target: &str, now: Instant) -> Result<(), u32> {
+        self.lock().auth.check_pair(controller, target, now)
+    }
+
     /// Ends sessions per §4.5, drops lapsed watches and forgets idle
     /// rate-limit state.
     pub fn sweep(&self, now: Instant) {
@@ -721,8 +765,9 @@ impl Hub {
                 .filter_map(|(id, s)| (!keep(s, online, now)).then_some(*id))
                 .collect();
             for id in &ended {
-                st.remove_session(id);
+                st.remove_session(id, now);
             }
+            st.auth.prune(now);
             st.watchers.retain(|_, w| {
                 w.retain(|_, watcher| watcher.until > now);
                 !w.is_empty()
@@ -1127,6 +1172,133 @@ mod tests {
         h.sweep(now + CLOSING_GRACE);
         h.route(C, ip(), request(200, A), false, now + CLOSING_GRACE)
             .expect("slot freed");
+    }
+
+    /// One login attempt from `c` to `A` in session `sid`: request,
+    /// accept, then a hangup (`ok`: after `SessionEstablished`); removed by
+    /// the sweep after the grace period. Returns the time after it.
+    fn attempt(h: &Hub, c: &str, sid: u8, ok: bool, t: Instant) -> Result<Instant, Reject> {
+        h.route(c, ip(), request(sid, A), false, t)?;
+        h.route(A, ip(), env(sid, c, accept()), false, t)
+            .expect("accept");
+        if ok {
+            h.route(A, ip(), env(sid, c, established()), false, t)
+                .expect("established");
+        }
+        h.route(c, ip(), env(sid, A, hangup()), false, t)
+            .expect("hangup");
+        let after = t + CLOSING_GRACE;
+        h.sweep(after);
+        Ok(after)
+    }
+
+    #[test]
+    fn failed_logins_lock_the_pair() {
+        // Second gate (task 2.8): accepted, never established.
+        let h = hub();
+        let _c = online(&h, C, 1);
+        let _a = online(&h, A, 2);
+        let mut t = Instant::now();
+        for sid in 0..5 {
+            t = attempt(&h, C, sid, false, t).expect("allowed");
+        }
+        let e = h.route(C, ip(), request(9, A), false, t).unwrap_err();
+        assert_eq!(e.code, ErrorCode::RateLimited);
+        assert!(
+            e.retry_after_s > 800 && e.retry_after_s <= 900,
+            "{}",
+            e.retry_after_s
+        );
+        // Checked before the database: known or not.
+        assert!(h.route(C, ip(), request(9, A), true, t).is_err());
+        assert!(h.check_auth_pair(C, A, t).is_err());
+        // Over after 15 minutes.
+        let t1 = t + Duration::from_secs(900);
+        assert!(h.check_auth_pair(C, A, t1).is_ok());
+    }
+
+    #[test]
+    fn rejected_and_unanswered_requests_are_not_failures() {
+        let h = hub();
+        let _c = online(&h, C, 1);
+        let _a = online(&h, A, 2);
+        let mut t = Instant::now();
+        for sid in 0..6 {
+            h.route(C, ip(), request(sid, A), false, t).expect("routed");
+            h.route(
+                A,
+                ip(),
+                env(
+                    sid,
+                    C,
+                    peer_envelope::Body::ConnectReject(ConnectReject::default()),
+                ),
+                false,
+                t,
+            )
+            .expect("reject");
+            t += CLOSING_GRACE;
+            h.sweep(t);
+        }
+        // Requests the agent never answers, expired by the sweep.
+        for _ in 0..3 {
+            for sid in 10..12 {
+                h.route(C, ip(), request(sid, A), false, t).expect("routed");
+            }
+            t += Duration::from_secs(61);
+            h.sweep(t);
+        }
+        assert!(h.check_auth_pair(C, A, t).is_ok());
+    }
+
+    #[test]
+    fn an_established_session_clears_the_streak() {
+        let h = hub();
+        let _c = online(&h, C, 1);
+        let _a = online(&h, A, 2);
+        let mut t = Instant::now();
+        for sid in 0..4 {
+            t = attempt(&h, C, sid, false, t).expect("allowed");
+        }
+        t = attempt(&h, C, 4, true, t).expect("allowed");
+        for sid in 5..9 {
+            t = attempt(&h, C, sid, false, t).expect("allowed");
+        }
+        assert!(h.check_auth_pair(C, A, t).is_ok());
+    }
+
+    #[test]
+    fn many_failures_on_a_target_let_only_known_controllers_through() {
+        let h = hub_with(|l| {
+            l.connect_requests_per_target_per_min = 1000;
+            l.auth_fail_per_target_per_min = 3;
+        });
+        let _a = online(&h, A, 2);
+        let t = Instant::now();
+        let ids: Vec<String> = (0..4)
+            .map(|i| {
+                rapport_protocol::device_id::DeviceId::from_body(&format!("1{:09}", 500 + i))
+                    .expect("id")
+                    .as_str()
+                    .to_owned()
+            })
+            .collect();
+        let _rx: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, c)| online(&h, c, 100 + i as u64))
+            .collect();
+        for (i, c) in ids.iter().take(3).enumerate() {
+            attempt(&h, c, u8::try_from(i).unwrap(), false, t).expect("allowed");
+        }
+        let later = t + CLOSING_GRACE;
+        let e = h
+            .route(&ids[3], ip(), request(20, A), false, later)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::RateLimited);
+        // A controller that completed a session in the last 24 hours.
+        h.route(&ids[3], ip(), request(21, A), true, later)
+            .expect("known controllers pass");
     }
 
     #[test]

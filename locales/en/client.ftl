@@ -97,9 +97,10 @@ end-reason-agent-disconnected = The local service disconnected.
 end-reason-agent-no-reply = The local service did not respond.
 end-reason-signal-offline = This computer is not connected to the server.
 end-reason-too-many-sessions = Too many connections from this computer. Try again later.
-end-reason-server-busy = { $seconds ->
-        [0] The server is limiting requests from this computer. Try again later.
-       *[other] The server is limiting requests from this computer. Try again in { $seconds } seconds.
+end-reason-server-busy = { $minutes ->
+        [0] Too many attempts. Try again later.
+        [one] Too many attempts. Try again in 1 minute.
+       *[other] Too many attempts. Try again in { $minutes } minutes.
     }
 end-reason-no-answer = The other computer did not respond.
 end-reason-peer-offline = The other computer is offline.

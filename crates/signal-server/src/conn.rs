@@ -515,6 +515,17 @@ impl Conn {
                 }
                 let known = match (&env.body, canonical_device_id(&env.to_device_id)) {
                     (Some(peer_envelope::Body::ConnectRequest(_)), Some(to)) => {
+                        // Too many failed logins from `me` to `to`: refused
+                        // before the database is asked (task 2.8).
+                        self.hub
+                            .check_auth_pair(me, &to, Instant::now())
+                            .map_err(|s| {
+                                let mut r =
+                                    Reject::new(ErrorCode::RateLimited, "failed logins (pair)");
+                                r.retry_after_s = s;
+                                r.session_id = env.session_id.clone();
+                                r
+                            })?;
                         known_until(Arc::clone(&self.hub.store), me.to_owned(), to)
                             .await
                             .is_some()

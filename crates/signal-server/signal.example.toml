@@ -46,3 +46,10 @@ max_sessions_per_device = 16
 max_pending_per_target = 8
 max_pending_per_pair = 2
 turn_ttl_s = 600
+# Second gate on logins (docs/security.md 4.4): a session the agent accepted
+# that ends without SessionEstablished is a failed login.
+auth_fail_per_pair = 5
+auth_lock_s = 900
+auth_lock_max_s = 86400
+auth_fail_per_target_per_min = 30
+auth_target_lock_s = 600
