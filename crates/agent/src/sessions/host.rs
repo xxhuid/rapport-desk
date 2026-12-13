@@ -40,6 +40,8 @@ impl InputGate {
 
     /// Whether `job` may be injected now. Releasing keys and the layout
     /// always pass; remote input only while no prompt is open.
+    // Only the Windows injector and the tests check it so far.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn admits(&self, job: &InputJob) -> bool {
         !matches!(job, InputJob::Cmd(_)) || self.0.load(Ordering::SeqCst) == 0
     }
