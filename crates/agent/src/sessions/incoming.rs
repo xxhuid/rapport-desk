@@ -45,7 +45,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::arbiter::{InputArbiter, Refusal, Verdict};
 use super::hooks::{AuditSink, AuthLimiter, EndReason, fail_kind, note, session_hex};
-use super::host::{Host, InputJob};
+use super::host::{GateClosed, Host, InputJob};
 use super::limits::{AttemptId, AuthKind, Caller, Counted, Refusal as LimitRefusal};
 use super::trust::{ASK_TIMEOUT, Answer, Standing, Step, Trust, TrustNotice};
 use crate::auth_store::{CodeUsed, StoredSecondFactor};
@@ -194,6 +194,8 @@ pub enum FromSession {
 pub struct TrustAsk {
     name: String,
     deadline: Instant,
+    /// Holds queued remote input back at the injector until answered.
+    _gate: GateClosed,
 }
 
 /// The stored second factor, with every code counted as wrong before it
@@ -1137,7 +1139,11 @@ impl Incoming {
                 self.run_actions(live, acts).await
             }
             Step::Ask { name } => {
-                // The controller must not answer for the person here.
+                // The controller must not answer for the person here:
+                // close the injector's gate first (input already queued
+                // there would still run, review of PR #72 H1), then stop
+                // forwarding new input.
+                let gate = self.host.input_gate().close();
                 let acts = live.session.pause_input(true);
                 if let Some(end) = self.run_actions(live, acts).await {
                     return Some(end);
@@ -1145,6 +1151,7 @@ impl Incoming {
                 self.trust_ask = Some(TrustAsk {
                     name: name.clone(),
                     deadline: Instant::now() + ASK_TIMEOUT,
+                    _gate: gate,
                 });
                 let short_key = audit::hex(&self.trust.pk[..8]);
                 let _ = self

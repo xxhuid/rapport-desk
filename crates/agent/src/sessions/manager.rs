@@ -14,6 +14,7 @@ use rapport_crypto::identity::PUBLIC_KEY_LEN;
 use rapport_crypto::{IdentityKey, SessionId};
 use rapport_keystore::SecretStore;
 use rapport_protocol::PROTOCOL_MAJOR;
+use rapport_protocol::device_id::DeviceId;
 use rapport_protocol::v1::AuthMethod;
 use rapport_protocol::v1::{
     ConnectReject, ConnectRequest, ErrorCode, Hangup, IncomingSessionInfo, PeerEnvelope,
@@ -342,10 +343,21 @@ impl Manager {
             Status::Online { device_id } => device_id.clone(),
             _ => return,
         };
+        // The sender's ID comes from the server unchecked; it reaches the
+        // signed controller list, the prompt and the tray, so a malformed
+        // one is dropped like a malformed request (review of PR #72, M1).
+        let Ok(device) = DeviceId::parse(&env.from_device_id) else {
+            tracing::debug!(
+                "ConnectRequest from a malformed device ID ({} bytes) ignored",
+                env.from_device_id.len()
+            );
+            return;
+        };
+        let device = device.as_str().to_owned();
         let req = match IncomingRequest::parse(&env.session_id, raw, PROTOCOL_MAJOR, &my_id) {
             Ok(r) => r,
             Err(f) => {
-                tracing::debug!("ConnectRequest from {}: {f}", env.from_device_id);
+                tracing::debug!("ConnectRequest from {device}: {f}");
                 // Malformed requests get no answer (protocol §3.4); a
                 // version mismatch does, so the user learns why.
                 if f.code == ErrorCode::ProtocolUnsupported {
@@ -355,7 +367,6 @@ impl Manager {
             }
         };
         let pk = req.controller_pk.to_bytes();
-        let device = env.from_device_id.clone();
         // From the server, not verified (audit design §2.2).
         let peer = audit::Peer::new(
             &device,

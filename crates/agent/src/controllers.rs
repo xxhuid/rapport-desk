@@ -153,8 +153,19 @@ pub enum ListError {
     #[allow(dead_code)]
     #[error("self-join needs the verification code (TOTP) turned on")]
     TotpRequired,
+    #[error("the device ID is not valid")]
+    BadDeviceId,
     #[error("cannot save the controller list: {0}")]
     Io(String),
+}
+
+/// The canonical form of a device ID, or [`ListError::BadDeviceId`]: it
+/// comes from the signaling server and lands in the signed list, so an
+/// oversized one must not fill the list (review of PR #72, M1).
+fn canonical_id(device_id: &str) -> Result<String, ListError> {
+    rapport_protocol::device_id::DeviceId::parse(device_id)
+        .map(|d| d.as_str().to_owned())
+        .map_err(|_| ListError::BadDeviceId)
 }
 
 /// What [`ControllerList::add_trusted`] did.
@@ -329,7 +340,8 @@ impl ControllerList {
         {
             return Ok(Added::AlreadyTrusted);
         }
-        let name = clean_name(name, device_id);
+        let device_id = canonical_id(device_id)?;
+        let name = clean_name(name, &device_id);
         self.update(|b| match find(b, pk) {
             Some(i) => {
                 let e = &mut b.entries[i];
@@ -346,7 +358,7 @@ impl ControllerList {
                     pk: audit::hex(pk),
                     level: Level::Trusted,
                     name,
-                    device_id: device_id.to_owned(),
+                    device_id,
                     added_at_s: now_s,
                     added_how: how,
                     last_used_at_s: now_s,
@@ -367,7 +379,8 @@ impl ControllerList {
         device_id: &str,
         now_s: u64,
     ) -> Result<(), ListError> {
-        let name = clean_name(name, device_id);
+        let device_id = canonical_id(device_id)?;
+        let name = clean_name(name, &device_id);
         self.update(|b| {
             if find(b, pk).is_some() {
                 return Ok(());
@@ -379,7 +392,7 @@ impl ControllerList {
                 pk: audit::hex(pk),
                 level: Level::Allowed,
                 name,
-                device_id: device_id.to_owned(),
+                device_id,
                 added_at_s: now_s,
                 added_how: AddedHow::LocalAdd,
                 last_used_at_s: 0,

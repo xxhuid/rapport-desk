@@ -28,21 +28,22 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BS_PUSHBUTTON, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, HICON, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSCREEN,
-    SM_CXSMICON, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SendMessageW,
+    AppendMenuW, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateIcon, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetDlgItem, GetMessageW, GetSystemMetrics, HICON, HMENU, IDC_ARROW, KillTimer, LoadCursorW,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowTextW, ShowWindow,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
     WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
-    WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_DISABLED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
     WS_VISIBLE,
 };
@@ -72,6 +73,11 @@ const ID_TRUST_DENY: u32 = 102;
 const PROMPT_W: i32 = 460;
 const PROMPT_H: i32 = 230;
 const PROMPT_CLASS: &str = "RapportAgentTrust";
+/// The prompt's buttons start disabled and are enabled after this long, so
+/// a click or key aimed at where the prompt appears cannot answer it
+/// (review of PR #72, H1).
+const PROMPT_ARM_TIMER: usize = 2;
+const PROMPT_ARM_MS: u32 = 1000;
 
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -477,6 +483,17 @@ fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_TIMER if wp == PROMPT_ARM_TIMER => {
+            // SAFETY: the prompt window and its own child buttons.
+            unsafe {
+                KillTimer(hwnd, PROMPT_ARM_TIMER);
+                for id in [ID_TRUST_DENY, ID_TRUST_ALLOW] {
+                    EnableWindow(GetDlgItem(hwnd, id as i32), 1);
+                }
+                SetFocus(GetDlgItem(hwnd, ID_TRUST_DENY as i32));
+            }
+            0
+        }
         WM_TIMER => {
             let quit = with_ui(|ui| match ui.ctx.view.has_changed() {
                 Ok(true) => {
@@ -631,7 +648,15 @@ fn prompt_window(t: &shell::PromptTexts) -> Option<HWND> {
                 0,
                 button_class.as_ptr(),
                 text.as_ptr(),
-                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
+                // Disabled until armed; "Deny" is the default button.
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_DISABLED
+                    | if id == ID_TRUST_DENY {
+                        BS_DEFPUSHBUTTON
+                    } else {
+                        BS_PUSHBUTTON
+                    } as u32,
                 PROMPT_W - 236 + 112 * i as i32,
                 PROMPT_H - 78,
                 100,
@@ -647,6 +672,7 @@ fn prompt_window(t: &shell::PromptTexts) -> Option<HWND> {
         SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         ShowWindow(hwnd, SW_SHOWNORMAL);
         SetForegroundWindow(hwnd);
+        SetTimer(hwnd, PROMPT_ARM_TIMER, PROMPT_ARM_MS, None);
         Some(hwnd)
     }
 }

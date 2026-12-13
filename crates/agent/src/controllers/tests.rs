@@ -235,6 +235,39 @@ fn list_is_capped() {
     assert_eq!(l.add_allowed(&pk(201), "", ID, NOW), Err(ListError::Full));
 }
 
+/// Review of PR #72, M1: the ID comes from the signaling server; a huge
+/// one must not fill the signed list and block every later change.
+#[test]
+fn device_ids_are_checked_and_stored_canonically() {
+    let f = Fixture::new();
+    let l = f.open();
+    let huge = "1".repeat(40_000);
+    for bad in [
+        huge.as_str(),
+        "",
+        "12345678904",
+        "0123456789",
+        "1234567890x",
+    ] {
+        assert_eq!(
+            l.add_trusted(&pk(1), "x", bad, AddedHow::LocalConfirm, NOW),
+            Err(ListError::BadDeviceId)
+        );
+        assert_eq!(
+            l.add_allowed(&pk(1), "x", bad, NOW),
+            Err(ListError::BadDeviceId)
+        );
+    }
+    assert!(l.snapshot().entries.is_empty());
+    l.add_trusted(&pk(1), "", "123-4567-8903", AddedHow::LocalConfirm, NOW)
+        .unwrap();
+    let e = &l.snapshot().entries[0];
+    assert_eq!(e.device_id, ID);
+    assert_eq!(e.name, ID, "the fallback name is the canonical ID");
+    // Removing still works.
+    l.remove(&pk(1)).unwrap();
+}
+
 #[test]
 fn unused_trusted_devices_expire_and_allowed_ones_stay() {
     let f = Fixture::new();

@@ -70,6 +70,8 @@ pub(crate) struct Agent {
     /// What went to the audit log.
     pub(crate) audit: Arc<MemoryAudit>,
     input: std::sync::mpsc::Receiver<InputJob>,
+    /// What the injector thread would check before each job.
+    gate: crate::sessions::host::InputGate,
     captures: Arc<AtomicUsize>,
     /// Trusted devices and the allow list.
     pub(crate) controllers: Arc<crate::controllers::ControllerList>,
@@ -92,6 +94,7 @@ impl Agent {
         let c = captures.clone();
         let pipeline = MediaPipeline::new(move || Box::new(Frames { starts: c.clone() }));
         let (input_tx, input) = std::sync::mpsc::channel();
+        let gate = crate::sessions::host::InputGate::default();
         let host = Host::new(
             pipeline,
             || {
@@ -106,6 +109,7 @@ impl Agent {
                 }])
             },
             input_tx,
+            gate.clone(),
         );
         let controllers = Arc::new(crate::controllers::ControllerList::memory(key.clone()));
         let deps = Deps {
@@ -162,6 +166,7 @@ impl Agent {
                 store,
                 audit,
                 input,
+                gate,
                 captures,
                 controllers,
                 view,
@@ -1200,8 +1205,15 @@ async fn a_trust_request_is_confirmed_locally_with_input_paused() {
     let prompt = v.trust_prompt.unwrap();
     assert_eq!(prompt.name, "Pat's PC");
     assert_eq!(prompt.device_id, ctl.device_id);
-    // Held keys were released, and remote input does nothing now.
+    // Held keys were released, and remote input does nothing now: not
+    // even input queued for the injector before the prompt opened.
     agent.injected(|j| *j == InputJob::ReleaseAll).await;
+    let queued = InputJob::Cmd(rapport_session::agent::InputCommand::Key {
+        hid_usage: 40,
+        down: true,
+    });
+    assert!(!agent.gate.admits(&queued));
+    assert!(agent.gate.admits(&InputJob::ReleaseAll));
     let key = c.session.key(5, true, None);
     c.send(key).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1221,6 +1233,7 @@ async fn a_trust_request_is_confirmed_locally_with_input_paused() {
         .unwrap();
     assert_eq!(c.trust_result().await, TrustOutcome::TrustGranted);
     agent.view_until(|v| v.trust_prompt.is_none()).await;
+    assert!(agent.gate.admits(&queued));
     assert!(
         agent
             .controllers
