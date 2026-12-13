@@ -505,7 +505,13 @@ fn secrets_never_reach_the_log() {
     let mut secrets: Vec<String> = vec![PW.into(), PW2.into(), WRONG.into(), INVITE.into()];
     let mut replies = String::new();
     let mut audited = String::new();
-    tracing::subscriber::with_default(subscriber, || {
+    // With a single registered dispatcher, `tracing-core` rebuilds interest
+    // and the max level from the *rebuilding thread's* default: another test
+    // thread (no subscriber) could switch everything off while this one runs.
+    // A second live dispatcher makes every rebuild consult the full list.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let subscriber = tracing::Dispatch::new(subscriber);
+    tracing::dispatcher::with_default(&subscriber, || {
         let f = Fixture::new();
         let mut log = |r: &Reply| replies.push_str(&format!("{r:?}\n"));
         log(&f.set_pw("", PW, T));

@@ -17,6 +17,7 @@
   - 受信任设备 90 天没用就自动移除（`agent.toml` 的 `[trust] expire_days`，7–365 天），每天检查一次；允许名单里的条目不过期。关闭验证码时"自助加入"随之关闭。最近 20 个尝试连接的控制端另记在 `recent-controllers.json`，供设置页"从最近连接中添加"。
   - 审计新增 `trusted_device_added`、`trusted_device_removed`（手动 / 控制端自己 / 过期 / 改密码时）、`controller_list_changed`、`controller_list_invalid`，会话开始的认证方式可以是 `device`。
   - `proto/`（设计第 6 节已确认）：会话控制消息 `TrustRequest`、`TrustResult`、`TrustRemoveSelf`，错误码 `REMOTE_SESSION_ACTIVE`、`TOTP_REQUIRED_FOR_SELF_JOIN`；被控端在会话握手中声明 `auth.device`、`trust.request`。
+  - 顺带修复一个偶发失败的测试（"日志里不出现机密"）：`tracing` 只有一个订阅者时，其他线程会把全局日志级别算成"关闭"，导致这个测试偶尔什么也没捕获到。对产品没有影响。
 
 - **不输密码的 DEVICE 认证：握手本身**（任务 2.9 第 1 步，设计 `docs/stage2-trusted-devices-design.md` 第 2 节）：控制端和被控端各用自己的长期密钥签名，再加一次临时 X25519 密钥交换。双方都只认本地保存的对方公钥：控制端用地址簿里固定的那把，被控端用受信任设备名单里的那把。信令改了认证方式、冒用主人的公钥、重放上一次的消息，或者换掉被控端公钥，握手都会失败；控制端遇到这种失败不会自动改问密码。测试向量由一份独立的 Python 实现生成。新增依赖 `x25519-dalek`（与已用的签名库同一维护方）。**对使用暂无影响**：被控端仍然只选密码认证，受信任设备名单和界面在第 2、3 步。
 
