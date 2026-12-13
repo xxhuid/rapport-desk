@@ -1,0 +1,40 @@
+# Signaling ENTRY with Caddy on the China-optimized VPS (deploy/README.md
+# section 11, option B). Settings come from .env next to this file (copy
+# .env.example). The Caddyfile is used from this folder, so `git pull`
+# updates it; certificates live in the caddy_data volume (section 13.3 copies
+# them for coturn).
+#
+# Host network, as on the core: Caddy sees the clients' real addresses
+# (Docker's userland proxy could hide them) and ufw applies as usual.
+
+name: rapport-entry
+
+services:
+  caddy:
+    image: caddy:2
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=16m
+    environment:
+      ENTRY_DOMAIN: ${ENTRY_DOMAIN:?set ENTRY_DOMAIN in .env}
+      CORE_DOMAIN: ${CORE_DOMAIN:?set CORE_DOMAIN in .env}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates and the ACME account key.
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  caddy_data:
+  caddy_config:
