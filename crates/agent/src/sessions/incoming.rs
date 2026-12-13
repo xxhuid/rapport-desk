@@ -269,6 +269,10 @@ pub struct Incoming {
     /// Messages taken from `inbox` while looking for TURN credentials;
     /// handled first by the live loop.
     pub requeued: Vec<ToSession>,
+    /// TURN credentials that arrived while authenticating: the signaling
+    /// server sends them right after `ConnectAccept`, well before the
+    /// offer. The latest one wins.
+    pub turn: Option<TurnCredentials>,
     pub ke1_seen: bool,
     /// The failure counted at KE1, to withdraw it after a local fault.
     pub attempt: Option<AttemptId>,
@@ -492,9 +496,8 @@ impl Incoming {
             tokio::select! {
                 msg = self.inbox.recv() => match msg {
                     None => return Err(End::quiet(EndReason::Shutdown)),
-                    Some(ToSession::Turn(_)) => {
-                        // Applied when WebRTC starts; the latest one wins.
-                    }
+                    // Kept for when WebRTC starts; the latest one wins.
+                    Some(ToSession::Turn(t)) => self.turn = Some(t),
                     Some(ToSession::Envelope(env)) => {
                         if let Some(auth) = self.on_auth_envelope(env)? {
                             return Ok(auth);
@@ -851,15 +854,7 @@ impl Incoming {
     }
 
     fn latest_turn(&mut self) -> Option<TurnCredentials> {
-        // Credentials that arrived while authenticating are still queued.
-        let mut latest = None;
-        let mut keep = Vec::new();
-        while let Ok(m) = self.inbox.try_recv() {
-            match m {
-                ToSession::Turn(t) => latest = Some(t),
-                other => keep.push(other),
-            }
-        }
+        let (latest, keep) = take_latest_turn(self.turn.take(), &mut self.inbox);
         // Put the rest back in order: they are processed by the live loop.
         self.requeued = keep;
         latest
@@ -1581,6 +1576,24 @@ fn notice(kind: NoticeKind, peer: Option<&str>) -> Outgoing {
     )
 }
 
+/// The newest TURN credentials: those kept while authenticating, replaced
+/// by any still queued in `inbox`. Other queued messages are returned in
+/// order.
+fn take_latest_turn(
+    kept: Option<TurnCredentials>,
+    inbox: &mut mpsc::Receiver<ToSession>,
+) -> (Option<TurnCredentials>, Vec<ToSession>) {
+    let mut latest = kept;
+    let mut rest = Vec::new();
+    while let Ok(m) = inbox.try_recv() {
+        match m {
+            ToSession::Turn(t) => latest = Some(t),
+            other => rest.push(other),
+        }
+    }
+    (latest, rest)
+}
+
 fn ice_servers(t: TurnCredentials) -> Vec<IceServer> {
     t.servers
         .into_iter()
@@ -1591,4 +1604,52 @@ fn ice_servers(t: TurnCredentials) -> Vec<IceServer> {
             credential: t.password.clone(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn creds(expires_at_s: u64) -> TurnCredentials {
+        TurnCredentials {
+            expires_at_s,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn credentials_kept_while_authenticating_are_used() {
+        // The signaling server sends them at ConnectAccept; authentication
+        // takes them off the queue long before WebRTC starts.
+        let (_tx, mut rx) = mpsc::channel(4);
+        let (latest, rest) = take_latest_turn(Some(creds(1)), &mut rx);
+        assert_eq!(latest.map(|t| t.expires_at_s), Some(1));
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn queued_credentials_replace_kept_ones_and_other_messages_stay_in_order() {
+        let (tx, mut rx) = mpsc::channel(4);
+        tx.try_send(ToSession::Envelope(PeerEnvelope::default()))
+            .expect("queue has room");
+        tx.try_send(ToSession::Turn(creds(2)))
+            .expect("queue has room");
+        tx.try_send(ToSession::Envelope(PeerEnvelope {
+            session_id: vec![7],
+            ..Default::default()
+        }))
+        .expect("queue has room");
+        let (latest, rest) = take_latest_turn(Some(creds(1)), &mut rx);
+        assert_eq!(latest.map(|t| t.expires_at_s), Some(2));
+        assert_eq!(rest.len(), 2);
+        assert!(matches!(&rest[1], ToSession::Envelope(e) if e.session_id == vec![7]));
+    }
+
+    #[test]
+    fn no_credentials_at_all() {
+        let (_tx, mut rx) = mpsc::channel(1);
+        let (latest, rest) = take_latest_turn(None, &mut rx);
+        assert!(latest.is_none());
+        assert!(rest.is_empty());
+    }
 }

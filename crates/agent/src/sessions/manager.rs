@@ -521,6 +521,7 @@ impl Manager {
             commands,
             manager: self.from_tx.clone(),
             requeued: Vec::new(),
+            turn: None,
             ke1_seen: false,
             attempt: None,
             code: CodeState::None,
