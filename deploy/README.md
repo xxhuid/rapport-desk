@@ -6,13 +6,13 @@
 
 ```
 欧洲电脑 ──wss 443──────────────────────────→ 普通线路 VPS：Caddy + 信令核心（第 1–7 节）
-大陆电脑 ──wss 443──→ 优化线路 VPS：nginx 入口（第 11 节）──→ 普通线路 VPS
+大陆电脑 ──wss 443──→ 优化线路 VPS：入口（第 11 节）──→ 普通线路 VPS
           （备用：直连普通线路 VPS）
 coturn（中继，以后部署）：优化线路 VPS（第 13 节）
 ```
 
 - 信令核心只有一份，放在**普通线路 VPS**（欧洲连它实测 175 ms、0% 丢包；欧洲到优化线路 VPS 的 UDP 被掐断，TCP 未测）。
-- 大陆经**优化线路 VPS 上的 nginx 入口**转发到核心（大陆到优化线路实测晚高峰约 145 ms、1% 丢包；到普通线路 16–20%）。入口不保存任何状态，第 11 节**必做**。
+- 大陆经**优化线路 VPS 上的入口**（nginx 或 Caddy）转发到核心（大陆到优化线路实测晚高峰约 145 ms、1% 丢包；到普通线路 16–20%）。入口不保存任何状态，第 11 节**必做**。
 - 两台 VPS 不要搞反：第 1–7 节在**普通线路 VPS** 上做，第 11 节在**优化线路 VPS** 上做。
 
 **不在本次范围**（2.13 其余部分，以后再做）：完整的主机加固自动化（fail2ban、自动安全更新、chrony、SSH 只用密钥）、TURN 的 TLS 443（先用 5349）。见第 13.6 节。coturn 中继见第 13 节。
@@ -29,7 +29,8 @@ coturn（中继，以后部署）：优化线路 VPS（第 13 节）
 | `signal/signal.toml` | 生产配置模板（邀请码注册、只信任本机 Caddy 的 `X-Forwarded-For`） |
 | `signal/.env.example` | 域名、证书通知邮箱、状态目录、信令镜像标签 |
 | `signal/backup.sh` | 可选，以后再配：信令数据库每日备份（本机保留 + 复制到另一台机器） |
-| `entry/nginx-entry.conf.example` | 优化线路 VPS 上的入口反向代理（第 11 节，大陆电脑经它连核心） |
+| `entry/nginx-entry.conf.example` | 优化线路 VPS 上的入口反向代理，nginx 版（第 11.A 节，大陆电脑经它连核心） |
+| `entry/Caddyfile`、`entry/docker-compose.yml`、`entry/.env.example` | 同一个入口的 Caddy 版（第 11.B 节，二选一）：自动证书，接受带或不带 `/rapport` 前缀的请求 |
 | `turn/turnserver.conf.example` | coturn 配置模板（第 13 节）：共享密钥认证、配额、禁止中继到内网 |
 | `turn/docker-compose.yml` | coturn 容器（优化线路 VPS，主机网络、只读根文件系统、去掉全部 capability） |
 | `turn/sync-cert.sh` | 每日把入口的证书复制给 coturn，有变化时让它重新加载 |
@@ -321,7 +322,7 @@ invite_code = "第 7 节生成的另一个邀请码"
   ```
 
 - 尽量不重启、不断网。有计划内的中断（重启、换网络、拔网线）记下时间，统计时排除。
-- 两台电脑可以互相对照：两边同时断，问题多半在核心一侧；只有大陆断，看是入口还是"入口 → 核心"这一段（第 11 节第 4 步的检查）。
+- 两台电脑可以互相对照：两边同时断，问题多半在核心一侧；只有大陆断，看是入口还是"入口 → 核心"这一段（第 11.C 节第 2 步的检查）。
 
 ## 10. 统计日志，做判断
 
@@ -365,15 +366,19 @@ powershell -ExecutionPolicy Bypass -File .\agent-log-stats.ps1 -Path "D:\Rapport
 
 **欧洲侧不稳定**：欧洲到普通线路 VPS 实测质量很好，这种情况多半是核心本身的问题（看核心日志和 `docker compose ps`），先排查再重测。
 
-**大陆侧不稳定**：先看是"大陆 → 入口"还是"入口 → 核心"：在优化线路 VPS 上 `curl` 核心的 `/healthz`（第 11 节第 4 步）。入口 → 核心不稳，评估把核心挪到别处；大陆 → 入口不稳，按 ADR 0003 推翻条件加一个大陆能连上的入口（如备案域名的国内 CDN），**再测 24 小时**，通过后才继续。
+**大陆侧不稳定**：先看是"大陆 → 入口"还是"入口 → 核心"：在优化线路 VPS 上 `curl` 核心的 `/healthz`（第 11.C 节第 2 步）。入口 → 核心不稳，评估把核心挪到别处；大陆 → 入口不稳，按 ADR 0003 推翻条件加一个大陆能连上的入口（如备案域名的国内 CDN），**再测 24 小时**，通过后才继续。
 
 介于两者之间时，把统计输出和两台电脑的 `logs\` 打包发给 Claude 一起看。
 
-## 11. 大陆入口（nginx，优化线路 VPS 上，必做）
+## 11. 大陆入口（nginx 或 Caddy，优化线路 VPS 上，必做）
 
 入口是另一台机器上的**无状态反向代理**：自己终结 TLS（443、自己的域名证书），再用 `wss` 连到核心，并把客户端真实 IP 放进 `X-Forwarded-For`。它只看得到元数据，认证后的内容是端到端密封的（ADR 0003 第 5 条）。主机加固要求与核心相同。
 
-在**优化线路 VPS**（Ubuntu）上做，入口域名记为 `<入口域名>`（A 记录指向这台机器，同样只做 DNS 解析、不开 CDN 代理）。服务商控制台和 ufw 放行 TCP 80、443：
+在**优化线路 VPS**（Ubuntu）上做，入口域名记为 `<入口域名>`（A 记录指向这台机器，同样只做 DNS 解析、不开 CDN 代理）。服务商控制台和 ufw 放行 TCP 80、443。
+
+入口用 **nginx（A）或 Caddy（B）二选一**，效果相同：都去掉 `/rapport` 前缀后转发 `/v1/ws` 和 `/healthz`，其余返回 404。Caddy 自动申请和续期证书，步骤更少；这台机器上已经有别的程序占用 443 时，用能和它共存的那个。
+
+### 11.A nginx
 
 1. 安装并申请证书：
 
@@ -392,7 +397,22 @@ powershell -ExecutionPolicy Bypass -File .\agent-log-stats.ps1 -Path "D:\Rapport
    sudo nginx -t && sudo systemctl reload nginx
    ```
 
-3. **在核心上信任这个入口**，否则所有经入口的人会被当成同一个 IP 一起限流。把入口机器的公网 IPv4（有 IPv6 的话也加上）写进两处：
+### 11.B Caddy（Docker）
+
+```bash
+sudo ufw allow 80/tcp && sudo ufw allow 443/tcp
+cd /opt/rapport/src/deploy/entry       # 还没有代码就先按 13.2 末尾 git clone
+sudo cp .env.example .env
+sudo nano .env      # 填 ENTRY_DOMAIN=<入口域名>、CORE_DOMAIN=<域名>、ACME_EMAIL=<你的邮箱>
+sudo docker compose up -d
+sudo docker compose logs --tail 30 caddy     # 应看到为 <入口域名> 取得证书，没有 error
+```
+
+`Caddyfile` 直接用仓库里的（`deploy/entry/Caddyfile`），不用改；以后 `git pull` 后 `sudo docker compose restart caddy` 即可生效。
+
+### 11.C 两种方式共同的后续步骤
+
+1. **在核心上信任这个入口**，否则所有经入口的人会被当成同一个 IP 一起限流。把入口机器的公网 IPv4（有 IPv6 的话也加上）写进两处：
 
    - `/srv/rapport/signal.toml`：`trusted_proxies = ["127.0.0.1", "<入口 IP>"]`
    - `/srv/rapport/Caddyfile`：取消 `trusted_proxies static ...` 那行的注释，换成 `<入口 IP>`
@@ -402,7 +422,7 @@ powershell -ExecutionPolicy Bypass -File .\agent-log-stats.ps1 -Path "D:\Rapport
    sudo docker compose restart signal caddy
    ```
 
-4. 检查。先在**优化线路 VPS 上**看"入口 → 核心"这一段（两台都在美国，预计很好）：
+2. 检查。先在**优化线路 VPS 上**看"入口 → 核心"这一段（两台都在美国，预计很好）：
 
    ```bash
    curl -sS https://<域名>/healthz && ping -c 20 <VPS IP>
@@ -416,7 +436,7 @@ powershell -ExecutionPolicy Bypass -File .\agent-log-stats.ps1 -Path "D:\Rapport
 
    也应输出 `ok`。
 
-5. 大陆电脑的 `agent.toml` 按第 9.2 节，**入口放前面**、核心直连作为备用。
+3. 大陆电脑的 `agent.toml` 按第 9.2 节，**入口放前面**、核心直连作为备用。
 
 ## 12. 更新与回滚
 

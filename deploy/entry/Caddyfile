@@ -1,0 +1,49 @@
+# Signaling ENTRY with Caddy (ADR 0003 items 5 and 7; deploy/README.md
+# section 11, option B). The same job as nginx-entry.conf.example: a stateless
+# reverse proxy on the China-optimized VPS that terminates TLS on 443 with
+# its own certificate (Caddy gets and renews it), opens wss to the core and
+# passes the client's address in X-Forwarded-For.
+#
+# Used in place by docker-compose.yml in this folder; ENTRY_DOMAIN,
+# CORE_DOMAIN and ACME_EMAIL come from .env. Nothing to edit here.
+#
+# Serves, with or without the /rapport prefix:
+#   wss://ENTRY_DOMAIN/rapport/v1/ws   -> wss://CORE_DOMAIN/v1/ws
+#   https://ENTRY_DOMAIN/rapport/healthz -> https://CORE_DOMAIN/healthz
+# Everything else gets 404.
+#
+# On the CORE, add this host's public IPv4 (and IPv6, if it has one) to
+#   - signal.toml   trusted_proxies
+#   - Caddyfile     servers { trusted_proxies static ... }
+# otherwise every client behind this entry counts as one IP for rate limits.
+
+{
+	email {$ACME_EMAIL}
+
+	servers {
+		# HTTP/1.1 and HTTP/2 over TCP only: WebSocket upgrades use HTTP/1.1,
+		# and no HTTP/3 keeps UDP 443 out of the way of coturn on this host.
+		protocols h1 h2
+	}
+}
+
+{$ENTRY_DOMAIN} {
+	# Clients use the /rapport prefix (README section 9.2); remove it before
+	# matching. Requests without it still work.
+	uri strip_prefix /rapport
+
+	@signal path /v1/ws /healthz
+	handle @signal {
+		# Caddy forwards the WebSocket upgrade itself and sets
+		# X-Forwarded-For to the client's address (one sent by the client is
+		# replaced, not passed on). The core's Caddy routes by host name, so
+		# send the core's; TLS to the core is verified as usual.
+		reverse_proxy https://{$CORE_DOMAIN} {
+			header_up Host {upstream_hostport}
+		}
+	}
+
+	handle {
+		respond 404
+	}
+}
