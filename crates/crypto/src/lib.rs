@@ -46,6 +46,8 @@ pub mod labels {
     pub const DEVICE_AUTH_AGENT: &[u8] = b"rapport/v1/device-auth/A";
     pub const DEVICE_AUTH_CONTROLLER: &[u8] = b"rapport/v1/device-auth/C";
     pub const CONTROLLER_POP: &[u8] = b"rapport/v1/controller-pop";
+    /// The agent's signed controller list (trusted devices, allow list).
+    pub const CONTROLLER_LIST: &[u8] = b"rapport/v1/controller-list";
     pub const SEAL_C2A: &[u8] = b"rapport/v1/seal c2a";
     pub const SEAL_A2C: &[u8] = b"rapport/v1/seal a2c";
     pub const CONFIRM_C: &[u8] = b"rapport/v1/confirm c";
@@ -70,6 +72,7 @@ mod tests {
             DEVICE_AUTH_AGENT,
             DEVICE_AUTH_CONTROLLER,
             CONTROLLER_POP,
+            CONTROLLER_LIST,
         ];
         for (i, a) in signed.iter().enumerate() {
             for (j, b) in signed.iter().enumerate() {
@@ -89,6 +92,7 @@ mod tests {
             DEVICE_AUTH_AGENT,
             DEVICE_AUTH_CONTROLLER,
             CONTROLLER_POP,
+            CONTROLLER_LIST,
             SEAL_C2A,
             SEAL_A2C,
             CONFIRM_C,

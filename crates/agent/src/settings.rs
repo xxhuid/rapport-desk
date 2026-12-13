@@ -121,6 +121,8 @@ pub struct Settings {
     changed: watch::Sender<u64>,
     /// Changes are recorded; `GetAuditLog` reads it (audit design §5.2).
     audit: Arc<dyn AuditSink>,
+    /// Self-join goes off with TOTP (trusted-devices design §3.7).
+    controllers: Option<Arc<crate::controllers::ControllerList>>,
 }
 
 struct Inner {
@@ -163,7 +165,13 @@ impl Settings {
             }),
             changed: watch::channel(0).0,
             audit: Arc::new(LogAudit),
+            controllers: None,
         }
+    }
+
+    pub fn with_controllers(mut self, list: Arc<crate::controllers::ControllerList>) -> Self {
+        self.controllers = Some(list);
+        self
     }
 
     /// Records changes in `audit` (the run log otherwise).
@@ -461,6 +469,21 @@ impl Settings {
         inner.pending = None;
         tracing::info!("settings: TOTP turned off");
         note(&*self.audit, Event::TotpDisabled {});
+        // Self-join without TOTP would let a leaked password become a
+        // trusted device: it goes off too (design §3.7).
+        if let Some(list) = &self.controllers {
+            match list.on_totp_disabled() {
+                Ok(true) => note(
+                    &*self.audit,
+                    Event::ControllerListChanged {
+                        change: rapport_protocol::audit::ListChange::SelfJoinOff,
+                        controller: None,
+                    },
+                ),
+                Ok(false) => {}
+                Err(e) => tracing::warn!("cannot turn self-join off: {e}"),
+            }
+        }
         Ok(Body::Ok(IpcOk {}))
     }
 

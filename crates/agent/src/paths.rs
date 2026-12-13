@@ -52,6 +52,16 @@ impl AgentPaths {
     }
 
     /// The audit log (task 2.10).
+    /// The signed controller list (trusted devices, allow list).
+    pub fn controllers_file(&self) -> PathBuf {
+        self.dir().join("controllers.json")
+    }
+
+    /// Controllers that tried to connect recently (not signed: hints).
+    pub fn recent_controllers_file(&self) -> PathBuf {
+        self.dir().join("recent-controllers.json")
+    }
+
     pub fn audit_dir(&self) -> PathBuf {
         self.dir().join("audit")
     }

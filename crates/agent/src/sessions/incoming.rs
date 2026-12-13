@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rapport_crypto::identity::PUBLIC_KEY_LEN;
-use rapport_crypto::{PasswordRecord, SessionId};
+use rapport_crypto::{IdentityKey, PasswordRecord, SessionId};
 use rapport_keystore::SecretStore;
 use rapport_protocol::Channel;
 use rapport_protocol::v1::PathReport;
@@ -47,7 +47,9 @@ use super::arbiter::{InputArbiter, Refusal, Verdict};
 use super::hooks::{AuditSink, AuthLimiter, EndReason, fail_kind, note, session_hex};
 use super::host::{Host, InputJob};
 use super::limits::{AttemptId, AuthKind, Caller, Counted, Refusal as LimitRefusal};
+use super::trust::{ASK_TIMEOUT, Answer, Standing, Step, Trust, TrustNotice};
 use crate::auth_store::{CodeUsed, StoredSecondFactor};
+use crate::controllers::{Outcome, RecentControllers};
 use crate::media::quality::NATIVE;
 use crate::media::{DesktopState, MediaEvent, StreamLimits, Subscription};
 use crate::signal::SignalHandle;
@@ -142,6 +144,8 @@ pub enum Command {
     /// The local user ends this session: release input, tell the
     /// controller over DTLS, hang up (`ENDED_BY_LOCAL_USER`).
     EndByLocalUser,
+    /// The answer to this session's trust prompt.
+    TrustAnswer(Answer),
 }
 
 /// The manager's answer once the session authenticated.
@@ -168,7 +172,28 @@ pub enum FromSession {
     },
     /// The connection broke and the session waits for the controller's ICE
     /// restart (`true`), or is back (`false`); the banner says so.
-    Recovering { session: SessionId, on: bool },
+    Recovering {
+        session: SessionId,
+        on: bool,
+    },
+    /// Show the trust prompt (design §3.3); answered with
+    /// [`Command::TrustAnswer`].
+    TrustAsk {
+        session: SessionId,
+        name: String,
+        short_key: String,
+    },
+    /// The prompt is no longer needed (timed out).
+    TrustAskDone {
+        session: SessionId,
+    },
+    TrustNotice(TrustNotice),
+}
+
+/// A trust prompt this session is waiting for.
+pub struct TrustAsk {
+    name: String,
+    deadline: Instant,
 }
 
 /// The stored second factor, with every code counted as wrong before it
@@ -220,8 +245,14 @@ pub struct Incoming {
     /// The controller as the audit log records it.
     pub peer: audit::Peer,
     pub establish: AgentEstablish,
-    pub record: PasswordRecord,
+    /// `None` for a trusted device (DEVICE authentication).
+    pub record: Option<PasswordRecord>,
     pub second_factor: Option<StoredSecondFactor>,
+    /// Signs this side of DEVICE authentication.
+    pub agent_key: Arc<IdentityKey>,
+    pub trust: Trust,
+    pub recent: Arc<RecentControllers>,
+    pub trust_ask: Option<TrustAsk>,
     /// For the second-factor re-check (review L3).
     pub store: Arc<dyn SecretStore>,
     pub signal: SignalHandle,
@@ -323,20 +354,25 @@ impl Incoming {
         }
         // While waiting (a replaced session says goodbye first), this one
         // may itself be taken over or stopped (security review L1).
-        let admission = tokio::select! {
-            a = rx => a,
-            cmd = self.commands.recv() => match cmd {
-                Some(Command::TakeOver { done, .. }) => {
-                    let _ = done.send(());
-                    return End::new(EndReason::TakenOver, ErrorCode::TakenOver);
-                }
-                Some(Command::EndByLocalUser) => {
-                    return End::new(EndReason::LocalUser, ErrorCode::EndedByLocalUser);
-                }
-                Some(Command::Shutdown) | None => {
-                    return End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser);
-                }
-            },
+        let mut rx = rx;
+        let admission = loop {
+            tokio::select! {
+                a = &mut rx => break a,
+                cmd = self.commands.recv() => match cmd {
+                    Some(Command::TakeOver { done, .. }) => {
+                        let _ = done.send(());
+                        return End::new(EndReason::TakenOver, ErrorCode::TakenOver);
+                    }
+                    Some(Command::EndByLocalUser) => {
+                        return End::new(EndReason::LocalUser, ErrorCode::EndedByLocalUser);
+                    }
+                    Some(Command::Shutdown) | None => {
+                        return End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser);
+                    }
+                    // No prompt before the session is live.
+                    Some(Command::TrustAnswer(_)) => {}
+                },
+            }
         };
         match admission {
             Ok(Admission::Admit) => {}
@@ -373,8 +409,15 @@ impl Incoming {
         }
     }
 
+    fn device_auth(&self) -> bool {
+        self.establish.method() == rapport_protocol::v1::AuthMethod::AuthDevice
+    }
+
     /// How this login proved itself; a used recovery code is recorded.
     fn auth_method(&self) -> audit::AuthMethod {
+        if self.device_auth() {
+            return audit::AuthMethod::Device;
+        }
         match self
             .second_factor
             .as_ref()
@@ -397,6 +440,14 @@ impl Incoming {
     }
 
     fn fail(&self, f: &Failure) -> End {
+        if f.kind != FailureKind::Local {
+            self.recent.note(
+                &self.trust.pk,
+                &self.controller_device,
+                Outcome::Failed,
+                now_s(),
+            );
+        }
         note(
             &*self.audit,
             audit::Event::AuthFailed {
@@ -460,6 +511,8 @@ impl Incoming {
                     Some(Command::Shutdown) | None => {
                         return Err(End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser));
                     }
+                    // No prompt before the session is live.
+                    Some(Command::TrustAnswer(_)) => {}
                 },
                 _ = tick.tick() => {
                     let now = Instant::now();
@@ -513,13 +566,73 @@ impl Incoming {
                         ));
                     }
                 };
-                match self.establish.on_ke1(now, &self.record, &ke1, attempt) {
+                let Some(record) = &self.record else {
+                    // A DEVICE session: KE1 is out of order.
+                    return Err(self.fail(&Failure {
+                        code: ErrorCode::AuthFailed,
+                        kind: FailureKind::Protocol,
+                        reason: "KE1 in a DEVICE session",
+                    }));
+                };
+                match self.establish.on_ke1(now, record, &ke1, attempt) {
                     Ok(ke2) => {
                         self.send(peer_envelope::Body::OpaqueKe2(ke2));
                         Ok(None)
                     }
                     Err(f) => Err(self.fail(&f)),
                 }
+            }
+            Some(peer_envelope::Body::DeviceAuth1(raw)) => {
+                self.ke1_seen = true;
+                // Per-IP limit only (design §3.4): a trusted device is not
+                // locked out by someone else's wrong passwords.
+                let caller = Caller {
+                    pk: &pk,
+                    device_id: &self.controller_device,
+                    ip: None,
+                    kind: AuthKind::Device,
+                };
+                let attempt = match self.limiter.begin_attempt(&caller, now) {
+                    Ok(Counted { attempt, id }) => {
+                        self.attempt = Some(id);
+                        attempt
+                    }
+                    Err(LimitRefusal::Fault) => {
+                        return Err(End::new(EndReason::Error, ErrorCode::Internal));
+                    }
+                    Err(LimitRefusal::Locked(_)) => {
+                        self.audit.refused();
+                        return Err(End::new(
+                            EndReason::NotAuthenticated,
+                            ErrorCode::RateLimited,
+                        ));
+                    }
+                };
+                match self
+                    .establish
+                    .on_device_auth1(now, &self.agent_key, &raw, attempt)
+                {
+                    Ok(reply) => {
+                        self.send(peer_envelope::Body::DeviceAuth2(reply));
+                        Ok(None)
+                    }
+                    Err(f) => Err(self.fail(&f)),
+                }
+            }
+            Some(peer_envelope::Body::DeviceAuth3(raw)) => {
+                // Looked up again: it may have been removed since the
+                // request was accepted (review of PR #70, N2).
+                let Some(trusted) = self.trust.list.trusted_key(&pk) else {
+                    return Err(self.fail(&Failure {
+                        code: ErrorCode::AuthFailed,
+                        kind: FailureKind::Proof,
+                        reason: "no longer a trusted device",
+                    }));
+                };
+                if let Err(f) = self.establish.on_device_auth3(now, &trusted, &raw) {
+                    return Err(self.fail(&f));
+                }
+                self.on_sealed_list(env.piggyback_sealed)
             }
             Some(peer_envelope::Body::OpaqueKe3(ke3)) => {
                 if let Err(f) = self.establish.on_ke3(now, &ke3) {
@@ -599,7 +712,8 @@ impl Incoming {
     /// TOTP was off when the request was accepted; if it was turned on
     /// meanwhile, this login did not prove it (security review L3).
     fn recheck_second_factor(&self) -> Result<(), End> {
-        if self.second_factor.is_some() {
+        // DEVICE has no second factor (design §3.4).
+        if self.second_factor.is_some() || self.device_auth() {
             return Ok(());
         }
         match StoredSecondFactor::load(self.store.clone()) {
@@ -1003,7 +1117,62 @@ impl Incoming {
                 self.control_hangup(live, ErrorCode::EndedByLocalUser).await;
                 Some(End::new(EndReason::Shutdown, ErrorCode::EndedByLocalUser))
             }
+            Some(Command::TrustAnswer(answer)) => self.finish_trust_ask(live, answer).await,
         }
+    }
+
+    /// A `TrustRequest` from the controller (design §3.3).
+    async fn on_trust_request(&mut self, live: &mut Live, name: &str) -> Option<End> {
+        let standing = Standing {
+            password: !self.device_auth(),
+            operating: live.session.has(Permission::Input)
+                && self.shared.arbiter().holder() == Some(self.id),
+        };
+        match self.trust.on_request(name, standing) {
+            Step::Answer(outcome, notice) => {
+                if let Some(n) = notice {
+                    let _ = self.manager.send(FromSession::TrustNotice(n)).await;
+                }
+                let acts = live.session.trust_answer(outcome);
+                self.run_actions(live, acts).await
+            }
+            Step::Ask { name } => {
+                // The controller must not answer for the person here.
+                let acts = live.session.pause_input(true);
+                if let Some(end) = self.run_actions(live, acts).await {
+                    return Some(end);
+                }
+                self.trust_ask = Some(TrustAsk {
+                    name: name.clone(),
+                    deadline: Instant::now() + ASK_TIMEOUT,
+                });
+                let short_key = audit::hex(&self.trust.pk[..8]);
+                let _ = self
+                    .manager
+                    .send(FromSession::TrustAsk {
+                        session: self.id,
+                        name,
+                        short_key,
+                    })
+                    .await;
+                None
+            }
+        }
+    }
+
+    /// The prompt was answered, timed out or could not be shown.
+    async fn finish_trust_ask(&mut self, live: &mut Live, answer: Answer) -> Option<End> {
+        let ask = self.trust_ask.take()?;
+        if answer == Answer::Timeout {
+            let _ = self
+                .manager
+                .send(FromSession::TrustAskDone { session: self.id })
+                .await;
+        }
+        let outcome = self.trust.on_answer(&ask.name, answer);
+        let mut acts = live.session.trust_answer(outcome);
+        acts.extend(live.session.pause_input(false));
+        self.run_actions(live, acts).await
     }
 
     /// Protocol §6.9 rule 4, the old session's part: release input, tell
@@ -1179,6 +1348,11 @@ impl Incoming {
         if let Some(end) = self.run_actions(live, actions).await {
             return Some(end);
         }
+        if self.trust_ask.as_ref().is_some_and(|a| now >= a.deadline)
+            && let Some(end) = self.finish_trust_ask(live, Answer::Timeout).await
+        {
+            return Some(end);
+        }
         if live.secure_desktop
             && let Some(o) = live.session.secure_desktop(now)
         {
@@ -1296,6 +1470,18 @@ impl Incoming {
                     live.quality = Some((mode, q.max_bitrate_kbps));
                     if let Some(m) = &live.media {
                         m.set_quality(mode, q.max_bitrate_kbps);
+                    }
+                }
+                AgentAction::TrustRequest { name } => {
+                    if let Some(end) = Box::pin(self.on_trust_request(live, &name)).await {
+                        return Some(end);
+                    }
+                }
+                AgentAction::TrustRemoveSelf => {
+                    let outcome = self.trust.remove_self();
+                    let acts = live.session.trust_answer(outcome);
+                    if let Some(end) = Box::pin(self.run_actions(live, acts)).await {
+                        return Some(end);
                     }
                 }
                 AgentAction::SessionLost => return Some(End::quiet(EndReason::Lost)),

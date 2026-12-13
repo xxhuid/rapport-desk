@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::media::{Control, FrameSource, MediaPipeline, SourceOutput, VideoFrame};
 use crate::run::{ShellLink, version_info};
-use crate::sessions::hooks::{AllowAll, MemoryAudit};
+use crate::sessions::hooks::MemoryAudit;
 use crate::sessions::host::{Host, InputJob};
 use crate::sessions::incoming::SessionOptions;
 use crate::sessions::limits::{AuthLimits, MAX_FAILURES};
@@ -71,6 +71,8 @@ pub(crate) struct Agent {
     pub(crate) audit: Arc<MemoryAudit>,
     input: std::sync::mpsc::Receiver<InputJob>,
     captures: Arc<AtomicUsize>,
+    /// Trusted devices and the allow list.
+    pub(crate) controllers: Arc<crate::controllers::ControllerList>,
     /// What the tray and the indicator would show, and their commands.
     view: watch::Receiver<View>,
     shell: mpsc::UnboundedSender<ShellCommand>,
@@ -105,12 +107,14 @@ impl Agent {
             },
             input_tx,
         );
+        let controllers = Arc::new(crate::controllers::ControllerList::memory(key.clone()));
         let deps = Deps {
             key: key.clone(),
             store: store.clone() as Arc<dyn SecretStore>,
             version: version_info(),
             host: Some(Arc::new(host)),
-            access: Arc::new(AllowAll),
+            controllers: controllers.clone(),
+            recent: Arc::new(crate::controllers::RecentControllers::memory()),
             limiter: Arc::new(AuthLimits::memory()),
             audit: audit.clone(),
             options: SessionOptions {
@@ -159,6 +163,7 @@ impl Agent {
                 audit,
                 input,
                 captures,
+                controllers,
                 view,
                 shell,
                 _stop: stop,
@@ -225,6 +230,14 @@ pub(crate) struct Connected {
     pub(crate) events: mpsc::Receiver<Event>,
     pub(crate) seen: Vec<Event>,
     pub(crate) session: ControllerSession,
+}
+
+/// How the test controller logs in.
+#[derive(Clone, Copy)]
+enum Login<'a> {
+    Password(&'a [u8]),
+    /// As a trusted device of the agent with this key.
+    Device(&'a PublicKey),
 }
 
 /// What the test changes about the controller's offer.
@@ -314,8 +327,29 @@ impl Controller {
         password: &[u8],
         offer_kind: Offer,
     ) -> Result<Connected, Refused> {
-        let (mut est, req) =
-            ControllerEstablish::new(&self.key.public_key(), agent, version_info()).unwrap();
+        self.connect_as(agent, Login::Password(password), offer_kind)
+            .await
+    }
+
+    async fn connect_as(
+        &mut self,
+        agent: &str,
+        login: Login<'_>,
+        offer_kind: Offer,
+    ) -> Result<Connected, Refused> {
+        use rapport_protocol::v1::AuthMethod;
+        let (mut est, req) = match login {
+            Login::Password(_) => {
+                ControllerEstablish::new(&self.key.public_key(), agent, version_info()).unwrap()
+            }
+            Login::Device(_) => ControllerEstablish::with_preferred_auth(
+                rapport_crypto::SessionId::random().unwrap(),
+                &self.key.public_key(),
+                agent,
+                version_info(),
+                &[AuthMethod::AuthDevice, AuthMethod::AuthOpaque],
+            ),
+        };
         let sid = est.session_id().as_bytes().to_vec();
         self.send(
             &sid,
@@ -332,6 +366,13 @@ impl Controller {
             }
             other => panic!("expected ConnectAccept, got {other:?}"),
         };
+        let password = match login {
+            Login::Password(p) => p,
+            Login::Device(pin) => {
+                est.on_accept(&raw, Some(pin), PROTOCOL_MAJOR).unwrap();
+                return self.finish_device(est, sid, agent, offer_kind).await;
+            }
+        };
         est.on_accept(&raw, None::<&PublicKey>, PROTOCOL_MAJOR)
             .unwrap();
         let ke1 = est.start_password(password).unwrap();
@@ -345,7 +386,7 @@ impl Controller {
 
         let mut cfg = TransportConfig::new(Role::Controller);
         cfg.udp_addrs = vec!["127.0.0.1:0".into()];
-        let (peer, mut events) = Peer::new(cfg).await.unwrap();
+        let (peer, events) = Peer::new(cfg).await.unwrap();
         let sdp = peer.create_offer().await.unwrap();
         let mut fp = peer.local_fingerprint().await.unwrap();
         if offer_kind == Offer::WrongFingerprint {
@@ -377,9 +418,61 @@ impl Controller {
             peer_envelope::Body::OpaqueKe3(auth.ke3),
             auth.sealed,
         );
-        let mut channel = auth.channel;
+        self.webrtc(sid, agent, peer, events, auth.channel).await
+    }
 
-        // Answer and candidates both ways until DTLS is up.
+    /// DEVICE authentication (protocol §6.3.3) after `ConnectAccept`.
+    async fn finish_device(
+        &mut self,
+        mut est: ControllerEstablish,
+        sid: Vec<u8>,
+        agent: &str,
+        offer_kind: Offer,
+    ) -> Result<Connected, Refused> {
+        let a1 = est.start_device().unwrap();
+        self.send(
+            &sid,
+            agent,
+            peer_envelope::Body::DeviceAuth1(a1),
+            Vec::new(),
+        );
+        let env = self.envelope().await;
+        let a2 = match env.body {
+            Some(peer_envelope::Body::DeviceAuth2(a)) => a,
+            Some(peer_envelope::Body::Hangup(h)) => return Err(Refused::Hangup(h.reason())),
+            other => panic!("expected DeviceAuth2, got {other:?}"),
+        };
+        let mut cfg = TransportConfig::new(Role::Controller);
+        cfg.udp_addrs = vec!["127.0.0.1:0".into()];
+        let (peer, events) = Peer::new(cfg).await.unwrap();
+        let sdp = peer.create_offer().await.unwrap();
+        let mut fp = peer.local_fingerprint().await.unwrap();
+        if offer_kind == Offer::WrongFingerprint {
+            fp[0] ^= 1;
+        }
+        let offer = SessionDescription {
+            sdp,
+            dtls_fingerprint_sha256: fp.to_vec(),
+        };
+        let auth = est.on_device_auth2(&a2, &self.key, offer).unwrap();
+        self.send(
+            &sid,
+            agent,
+            peer_envelope::Body::DeviceAuth3(auth.device_auth3),
+            auth.sealed,
+        );
+        self.webrtc(sid, agent, peer, events, auth.channel).await
+    }
+
+    /// Answer and candidates both ways until DTLS is up.
+    async fn webrtc(
+        &mut self,
+        sid: Vec<u8>,
+        agent: &str,
+        peer: Peer,
+        mut events: mpsc::Receiver<Event>,
+        mut channel: SealedChannel,
+    ) -> Result<Connected, Refused> {
         let mut answer_fp: Option<[u8; 32]> = None;
         let mut seen = Vec::new();
         let deadline = tokio::time::Instant::now() + WAIT;
@@ -893,4 +986,278 @@ async fn the_indicator_shows_the_session_and_disconnect_ends_it() {
         matches!(ev, ControllerEvent::Hangup { reason } if reason == ErrorCode::EndedByLocalUser as i32)
     );
     agent.view_until(|v| v.sessions.is_empty()).await;
+}
+
+// -- trusted devices (docs/stage2-trusted-devices-design.md) -----------------
+
+fn now_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+impl Agent {
+    fn trust(&self, ctl: &Controller) {
+        self.controllers
+            .add_trusted(
+                &ctl.key.public_key().to_bytes(),
+                "test",
+                &ctl.device_id,
+                crate::controllers::AddedHow::LocalConfirm,
+                now_s(),
+            )
+            .unwrap();
+    }
+}
+
+impl Connected {
+    /// Waits for a raw control message matching `pred` (pings answered).
+    async fn raw_control(
+        &mut self,
+        pred: impl Fn(&rapport_protocol::v1::control_message::Body) -> bool,
+    ) -> rapport_protocol::v1::control_message::Body {
+        use prost::Message as _;
+        loop {
+            let Event::Data { data, .. } = self
+                .wait(|e| {
+                    matches!(
+                        e,
+                        Event::Data {
+                            channel: Channel::Control,
+                            ..
+                        }
+                    )
+                })
+                .await
+            else {
+                unreachable!()
+            };
+            let msg = rapport_protocol::v1::ControlMessage::decode(data.as_slice()).unwrap();
+            for ev in self.session.on_control(Instant::now(), &data).unwrap() {
+                if let ControllerEvent::Send(o) = ev {
+                    let _ = self.peer.send(o.channel, &o.data).await;
+                }
+            }
+            if let Some(b) = msg.body
+                && pred(&b)
+            {
+                return b;
+            }
+        }
+    }
+
+    async fn send_control(&self, body: rapport_protocol::v1::control_message::Body) {
+        use prost::Message as _;
+        let data = rapport_protocol::v1::ControlMessage { body: Some(body) }.encode_to_vec();
+        self.peer.send(Channel::Control, &data).await.unwrap();
+    }
+
+    async fn trust_result(&mut self) -> rapport_protocol::v1::TrustOutcome {
+        use rapport_protocol::v1::control_message::Body as C;
+        let C::TrustResult(r) = self.raw_control(|b| matches!(b, C::TrustResult(_))).await else {
+            unreachable!()
+        };
+        r.outcome()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trusted_device_connects_without_a_password() {
+    // No password set at all: only DEVICE can work.
+    let (agent, url) = Agent::start(false).await;
+    let mut ctl = Controller::new(&url).await;
+    agent.trust(&ctl);
+    let mut c = ctl
+        .connect_as(&agent.id, Login::Device(&agent.pk), Offer::Honest)
+        .await
+        .expect("connected");
+    c.start().await;
+    c.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+    let ev = agent
+        .audited(|e| matches!(e, AuditEvent::SessionStarted { .. }))
+        .await;
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        AuditEvent::SessionStarted {
+            auth: audit::AuthMethod::Device,
+            ..
+        }
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_removed_during_login_is_refused() {
+    let (agent, url) = Agent::start(true).await;
+    let mut ctl = Controller::new(&url).await;
+    agent.trust(&ctl);
+    // Accepted as DEVICE, then removed before DeviceAuth3 (review N2).
+    use rapport_protocol::v1::AuthMethod;
+    let (mut est, req) = ControllerEstablish::with_preferred_auth(
+        rapport_crypto::SessionId::random().unwrap(),
+        &ctl.key.public_key(),
+        &agent.id,
+        version_info(),
+        &[AuthMethod::AuthDevice, AuthMethod::AuthOpaque],
+    );
+    let sid = est.session_id().as_bytes().to_vec();
+    ctl.send(
+        &sid,
+        &agent.id,
+        peer_envelope::Body::ConnectRequest(req),
+        Vec::new(),
+    );
+    let Some(peer_envelope::Body::ConnectAccept(raw)) = ctl.envelope().await.body else {
+        panic!("not accepted");
+    };
+    est.on_accept(&raw, Some(&agent.pk), PROTOCOL_MAJOR)
+        .unwrap();
+    ctl.send(
+        &sid,
+        &agent.id,
+        peer_envelope::Body::DeviceAuth1(est.start_device().unwrap()),
+        Vec::new(),
+    );
+    let Some(peer_envelope::Body::DeviceAuth2(a2)) = ctl.envelope().await.body else {
+        panic!("no DeviceAuth2");
+    };
+    agent
+        .controllers
+        .remove(&ctl.key.public_key().to_bytes())
+        .unwrap();
+    let offer = SessionDescription {
+        sdp: "v=0".into(),
+        dtls_fingerprint_sha256: vec![0; 32],
+    };
+    let auth = est.on_device_auth2(&a2, &ctl.key, offer).unwrap();
+    ctl.send(
+        &sid,
+        &agent.id,
+        peer_envelope::Body::DeviceAuth3(auth.device_auth3),
+        auth.sealed,
+    );
+    let Some(peer_envelope::Body::Hangup(h)) = ctl.envelope().await.body else {
+        panic!("expected a hangup");
+    };
+    assert_eq!(h.reason(), ErrorCode::AuthFailed);
+    agent
+        .audited(|e| {
+            matches!(
+                e,
+                AuditEvent::AuthFailed {
+                    kind: audit::FailKind::Proof,
+                    ..
+                }
+            )
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_allowlist_refuses_unlisted_controllers() {
+    let (agent, url) = Agent::start(true).await;
+    agent.controllers.set_allowlist(true).unwrap();
+    let mut ctl = Controller::new(&url).await;
+    let r = ctl.connect(&agent.id, PASSWORD, Offer::Honest).await;
+    assert_eq!(r.err(), Some(Refused::Reject(ErrorCode::NotAllowed, 0)));
+    // Listed (password still needed): it gets in.
+    agent
+        .controllers
+        .add_allowed(&ctl.key.public_key().to_bytes(), "", &ctl.device_id, 0)
+        .unwrap();
+    assert!(
+        ctl.connect(&agent.id, PASSWORD, Offer::Honest)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trust_request_is_confirmed_locally_with_input_paused() {
+    use rapport_protocol::v1::control_message::Body as C;
+    use rapport_protocol::v1::{TrustOutcome, TrustRequest};
+    let (mut agent, url) = Agent::start(true).await;
+    let mut ctl = Controller::new(&url).await;
+    let mut c = ctl
+        .connect(&agent.id, PASSWORD, Offer::Honest)
+        .await
+        .unwrap();
+    c.start().await;
+
+    // Not operating yet (no input sent): refused.
+    c.send_control(C::TrustRequest(TrustRequest { name: "PC".into() }))
+        .await;
+    assert_eq!(c.trust_result().await, TrustOutcome::TrustNotAllowed);
+
+    let key = c.session.key(4, true, None);
+    c.send(key).await;
+    agent.injected(|j| matches!(j, InputJob::Cmd(_))).await;
+    c.send_control(C::TrustRequest(TrustRequest {
+        name: "Pat's\u{7} PC".into(),
+    }))
+    .await;
+    let v = agent.view_until(|v| v.trust_prompt.is_some()).await;
+    let prompt = v.trust_prompt.unwrap();
+    assert_eq!(prompt.name, "Pat's PC");
+    assert_eq!(prompt.device_id, ctl.device_id);
+    // Held keys were released, and remote input does nothing now.
+    agent.injected(|j| *j == InputJob::ReleaseAll).await;
+    let key = c.session.key(5, true, None);
+    c.send(key).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        agent
+            .input
+            .try_iter()
+            .all(|j| !matches!(j, InputJob::Cmd(_)))
+    );
+
+    agent
+        .shell
+        .send(ShellCommand::TrustAnswer {
+            session: prompt.session,
+            allow: true,
+        })
+        .unwrap();
+    assert_eq!(c.trust_result().await, TrustOutcome::TrustGranted);
+    agent.view_until(|v| v.trust_prompt.is_none()).await;
+    assert!(
+        agent
+            .controllers
+            .trusted_key(&ctl.key.public_key().to_bytes())
+            .is_some()
+    );
+    agent
+        .audited(|e| {
+            matches!(
+                e,
+                AuditEvent::TrustedDeviceAdded {
+                    how: audit::TrustAdded::LocalConfirm,
+                    ..
+                }
+            )
+        })
+        .await;
+    // Input works again.
+    let key = c.session.key(6, true, None);
+    c.send(key).await;
+    agent
+        .injected(|j| {
+            *j == InputJob::Cmd(rapport_session::agent::InputCommand::Key {
+                hid_usage: 6,
+                down: true,
+            })
+        })
+        .await;
+
+    // It removes itself again.
+    c.send_control(C::TrustRemoveSelf(rapport_protocol::v1::TrustRemoveSelf {}))
+        .await;
+    assert_eq!(c.trust_result().await, TrustOutcome::TrustRemoved);
+    assert!(
+        agent
+            .controllers
+            .trusted_key(&ctl.key.public_key().to_bytes())
+            .is_none()
+    );
 }

@@ -96,6 +96,9 @@ def signatures(seed: bytes, nonce: bytes, device_id: str, th: bytes) -> dict:
         "device_auth_agent": sk.sign(b"rapport/v1/device-auth/A" + th),
         "device_auth_controller": sk.sign(b"rapport/v1/device-auth/C" + th),
         "controller_possession": sk.sign(b"rapport/v1/controller-pop" + th),
+        # §3.2 of the trusted-devices design: signed over the stored body.
+        "controller_list_body": th + did,
+        "controller_list": sk.sign(b"rapport/v1/controller-list" + th + did),
     }
 
 

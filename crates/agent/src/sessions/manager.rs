@@ -14,6 +14,7 @@ use rapport_crypto::identity::PUBLIC_KEY_LEN;
 use rapport_crypto::{IdentityKey, SessionId};
 use rapport_keystore::SecretStore;
 use rapport_protocol::PROTOCOL_MAJOR;
+use rapport_protocol::v1::AuthMethod;
 use rapport_protocol::v1::{
     ConnectReject, ConnectRequest, ErrorCode, Hangup, IncomingSessionInfo, PeerEnvelope,
     TurnCredentials, VersionInfo, peer_envelope, signal_message,
@@ -22,14 +23,16 @@ use rapport_session::establish::{AgentEstablish, IncomingRequest};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
-use super::hooks::{AccessPolicy, AuditSink, AuthLimiter, EndReason, note, session_hex};
+use super::hooks::{AuditSink, AuthLimiter, EndReason, note, session_hex};
 use super::host::{Host, InputJob};
 use super::incoming::{
     Admission, CodeState, Command, FromSession, Incoming, SessionOptions, Shared, ToSession,
 };
 use super::limits::{AuthKind, Caller};
 use super::policy::{ActiveSession, Decision, ReplaceReason, decide};
+use super::trust::{Answer, Trust, TrustNotice};
 use crate::auth_store::{self, StoredSecondFactor};
+use crate::controllers::{ControllerList, Outcome, RecentControllers};
 use crate::router::{LocalId, Owner, Route, Router};
 use crate::signal::{SendError, SignalHandle, Status};
 use rapport_protocol::audit;
@@ -75,7 +78,9 @@ pub struct Deps {
     pub version: VersionInfo,
     /// `None`: this platform cannot be controlled yet; requests are refused.
     pub host: Option<Arc<Host>>,
-    pub access: Arc<dyn AccessPolicy>,
+    /// Trusted devices and the allow list (task 2.9).
+    pub controllers: Arc<ControllerList>,
+    pub recent: Arc<RecentControllers>,
     pub limiter: Arc<dyn AuthLimiter>,
     pub audit: Arc<dyn AuditSink>,
     pub options: SessionOptions,
@@ -104,6 +109,19 @@ struct Entry {
     recovering: bool,
 }
 
+/// A session asks the person at this computer to trust its controller
+/// (`docs/stage2-trusted-devices-design.md` §3.3); the shell shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustPrompt {
+    pub session: SessionId,
+    /// Cleaned by the agent; from the controller, so not trusted.
+    pub name: String,
+    /// The signed-in device ID at the signaling server.
+    pub device_id: String,
+    /// The first 8 bytes of the controller key, hex.
+    pub short_key: String,
+}
+
 pub struct Manager {
     deps: Deps,
     signal: SignalHandle,
@@ -114,6 +132,12 @@ pub struct Manager {
     known: HashMap<Who, Instant>,
     from_tx: mpsc::Sender<FromSession>,
     from_rx: mpsc::Receiver<FromSession>,
+    /// The open trust prompt; one at a time.
+    prompt: Option<TrustPrompt>,
+    /// Whether a shell can show prompts (false: every request is
+    /// answered `UNAVAILABLE`).
+    prompts: bool,
+    notices: Vec<TrustNotice>,
 }
 
 impl Manager {
@@ -128,7 +152,40 @@ impl Manager {
             known: HashMap::new(),
             from_tx,
             from_rx,
+            prompt: None,
+            prompts: false,
+            notices: Vec::new(),
         }
+    }
+
+    pub fn controllers(&self) -> Arc<ControllerList> {
+        self.deps.controllers.clone()
+    }
+
+    /// A shell that can show trust prompts is attached.
+    pub fn enable_prompts(&mut self) {
+        self.prompts = true;
+    }
+
+    /// The trust prompt to show, if any.
+    pub fn trust_prompt(&self) -> Option<&TrustPrompt> {
+        self.prompt.as_ref()
+    }
+
+    /// The person at this computer answered the prompt for `session`.
+    pub fn answer_trust(&mut self, session: &SessionId, allow: bool) {
+        if self.prompt.as_ref().is_some_and(|p| p.session == *session) {
+            self.prompt = None;
+            if let Some(e) = self.sessions.get(session) {
+                let answer = if allow { Answer::Allow } else { Answer::Deny };
+                let _ = e.commands.send(Command::TrustAnswer(answer));
+            }
+        }
+    }
+
+    /// Tray notices from sessions since the last call.
+    pub fn take_notices(&mut self) -> Vec<TrustNotice> {
+        std::mem::take(&mut self.notices)
     }
 
     /// The next message from a session (for the main loop's `select!`).
@@ -308,7 +365,10 @@ impl Manager {
                 .as_ref()
                 .map(|c| c.controller_country.as_str()),
         );
-        if !self.deps.access.allows(&device, &pk) {
+        if !self.deps.controllers.allows(&pk) {
+            self.deps
+                .recent
+                .note(&pk, &device, Outcome::NotAllowed, now_s());
             note(
                 &*self.deps.audit,
                 audit::Event::AuthFailed {
@@ -326,11 +386,24 @@ impl Manager {
             .peer_context
             .as_ref()
             .and_then(|c| c.controller_ip.parse().ok());
+        // DEVICE when the key is a trusted device and the controller
+        // offers it (design §3.4); chosen before the limiter, which treats
+        // DEVICE logins differently. The key is looked up again when the
+        // signature arrives (review of PR #70, N2).
+        let device_auth = self.deps.controllers.trusted_key(&pk).is_some()
+            && req
+                .request
+                .preferred_auth
+                .contains(&i32::from(AuthMethod::AuthDevice));
         let caller = Caller {
             pk: &pk,
             device_id: &device,
             ip,
-            kind: AuthKind::Password,
+            kind: if device_auth {
+                AuthKind::Device
+            } else {
+                AuthKind::Password
+            },
         };
         if let Err(retry) = self.deps.limiter.admit(&caller, Instant::now()) {
             self.deps.audit.refused();
@@ -347,7 +420,9 @@ impl Manager {
         };
         let agent_pk = self.deps.key.public_key();
         let record = match auth_store::load_password(&*self.deps.store, &agent_pk) {
-            Ok(Some(r)) => r,
+            // A trusted device needs no password record.
+            _ if device_auth => None,
+            Ok(Some(r)) => Some(r),
             Ok(None) => {
                 // No password set: nothing to log in with (design §6.2).
                 self.reject(&env, ErrorCode::AuthMethodUnavailable, 0);
@@ -360,6 +435,8 @@ impl Manager {
             }
         };
         let second_factor = match StoredSecondFactor::load(self.deps.store.clone()) {
+            // DEVICE has no second factor: the key is the proof.
+            _ if device_auth => None,
             Ok(sf) => sf,
             Err(e) => {
                 tracing::error!("cannot read the TOTP settings: {e}");
@@ -367,11 +444,17 @@ impl Manager {
                 return;
             }
         };
-        let (establish, accept) = match AgentEstablish::accept(
+        let method = if device_auth {
+            AuthMethod::AuthDevice
+        } else {
+            AuthMethod::AuthOpaque
+        };
+        let (establish, accept) = match AgentEstablish::accept_with(
             Instant::now(),
             &req,
             &agent_pk,
             self.deps.version.clone(),
+            method,
             second_factor.is_some(),
         ) {
             Ok(a) => a,
@@ -406,6 +489,16 @@ impl Manager {
             establish,
             record,
             second_factor,
+            agent_key: self.deps.key.clone(),
+            trust: Trust {
+                list: self.deps.controllers.clone(),
+                audit: self.deps.audit.clone(),
+                pk,
+                device_id: device.clone(),
+                peer: peer.clone(),
+            },
+            recent: self.deps.recent.clone(),
+            trust_ask: None,
             store: self.deps.store.clone(),
             signal: self.signal.clone(),
             limiter: self.deps.limiter.clone(),
@@ -460,12 +553,40 @@ impl Manager {
                 auth,
                 admit,
             } => self.admit(session, controller_pk, auth, admit),
+            FromSession::TrustAsk {
+                session,
+                name,
+                short_key,
+            } => {
+                let Some(e) = self.sessions.get(&session) else {
+                    return;
+                };
+                if !self.prompts || self.prompt.is_some() {
+                    let _ = e.commands.send(Command::TrustAnswer(Answer::Unavailable));
+                    return;
+                }
+                self.prompt = Some(TrustPrompt {
+                    session,
+                    name,
+                    device_id: e.device.clone(),
+                    short_key,
+                });
+            }
+            FromSession::TrustAskDone { session } => {
+                if self.prompt.as_ref().is_some_and(|p| p.session == session) {
+                    self.prompt = None;
+                }
+            }
+            FromSession::TrustNotice(n) => self.notices.push(n),
             FromSession::Recovering { session, on } => {
                 if let Some(e) = self.sessions.get_mut(&session) {
                     e.recovering = on;
                 }
             }
             FromSession::Ended { session, reason } => {
+                if self.prompt.as_ref().is_some_and(|p| p.session == session) {
+                    self.prompt = None;
+                }
                 let used_input = self.shared.take_input(&session);
                 // Failed authentications were recorded as such already;
                 // only sessions that started end in the log.
@@ -508,6 +629,13 @@ impl Manager {
         else {
             return;
         };
+        // Not part of the decision: a failed write only delays expiry.
+        if let Err(e) = self.deps.controllers.touch(&controller_pk, now_s()) {
+            tracing::warn!("cannot record the controller's last use: {e}");
+        }
+        self.deps
+            .recent
+            .note(&controller_pk, &new_device, Outcome::Succeeded, now_s());
         let who = (new_device.clone(), controller_pk);
         if self.known.len() < MAX_KNOWN || self.known.contains_key(&who) {
             self.known.insert(who, now);

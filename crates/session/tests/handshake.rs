@@ -477,3 +477,136 @@ fn no_path_report_before_the_session_starts() {
     assert!(!c.path_report_due(now));
     assert!(!a.path_report_due(now));
 }
+
+fn control_bytes(body: rapport_protocol::v1::control_message::Body) -> Vec<u8> {
+    use prost::Message;
+    rapport_protocol::v1::ControlMessage { body: Some(body) }.encode_to_vec()
+}
+
+fn trust_request(name: &str) -> Vec<u8> {
+    control_bytes(rapport_protocol::v1::control_message::Body::TrustRequest(
+        rapport_protocol::v1::TrustRequest { name: name.into() },
+    ))
+}
+
+fn trust_outcomes(actions: &[AgentAction]) -> Vec<rapport_protocol::v1::TrustOutcome> {
+    use prost::Message;
+    use rapport_protocol::v1::{ControlMessage, TrustOutcome, control_message::Body};
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            AgentAction::Send(Outgoing { data, .. }) => {
+                match ControlMessage::decode(data.as_slice()).ok()?.body {
+                    Some(Body::TrustResult(r)) => TrustOutcome::try_from(r.outcome).ok(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn hello_ack_advertises_trusted_device_features() {
+    let t0 = Instant::now();
+    let mut c = ControllerSession::new(t0, vec![Permission::View], 1);
+    let mut a = agent(t0, vec![Permission::View]);
+    let acts = a.on_control(t0, &c.hello(t0).data).unwrap();
+    use prost::Message;
+    let ack = acts
+        .iter()
+        .find_map(|x| match x {
+            AgentAction::Send(Outgoing { data, .. }) => {
+                match rapport_protocol::v1::ControlMessage::decode(data.as_slice())
+                    .ok()?
+                    .body
+                {
+                    Some(rapport_protocol::v1::control_message::Body::SessionHelloAck(a)) => {
+                        Some(a)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(ack.features.iter().any(|f| f == "trust.request"));
+    assert!(ack.features.iter().any(|f| f == "auth.device"));
+}
+
+#[test]
+fn trust_requests_wait_for_an_answer_and_are_limited() {
+    use rapport_protocol::v1::TrustOutcome;
+    let t0 = Instant::now();
+    let mut a = agent(t0, vec![Permission::Input]);
+    // Before the session started: ignored.
+    assert!(a.on_control(t0, &trust_request("x")).unwrap().is_empty());
+    let (_c, mut a, _) = handshake(t0, vec![Permission::Input]);
+    assert_eq!(
+        a.on_control(t0, &trust_request("Laptop")).unwrap(),
+        vec![AgentAction::TrustRequest {
+            name: "Laptop".into()
+        }]
+    );
+    assert!(a.trust_pending());
+    // A second one while the first is pending is refused at once.
+    let acts = a.on_control(t0, &trust_request("again")).unwrap();
+    assert_eq!(trust_outcomes(&acts), vec![TrustOutcome::TrustNotAllowed]);
+    assert_eq!(
+        trust_outcomes(&a.trust_answer(TrustOutcome::TrustDeclined)),
+        vec![TrustOutcome::TrustDeclined]
+    );
+    // No pending request: nothing to answer.
+    assert!(a.trust_answer(TrustOutcome::TrustGranted).is_empty());
+    for _ in 1..rapport_session::agent::MAX_TRUST_REQUESTS {
+        let acts = a.on_control(t0, &trust_request("n")).unwrap();
+        assert!(matches!(acts[..], [AgentAction::TrustRequest { .. }]));
+        a.trust_answer(TrustOutcome::TrustTimeout);
+    }
+    // The fourth in one session is refused.
+    let acts = a.on_control(t0, &trust_request("n")).unwrap();
+    assert_eq!(trust_outcomes(&acts), vec![TrustOutcome::TrustNotAllowed]);
+}
+
+#[test]
+fn trust_remove_self_is_answered() {
+    use rapport_protocol::v1::{TrustOutcome, TrustRemoveSelf, control_message::Body};
+    let t0 = Instant::now();
+    let (_c, mut a, _) = handshake(t0, vec![Permission::Input]);
+    let raw = control_bytes(Body::TrustRemoveSelf(TrustRemoveSelf {}));
+    assert_eq!(
+        a.on_control(t0, &raw).unwrap(),
+        vec![AgentAction::TrustRemoveSelf]
+    );
+    assert_eq!(
+        trust_outcomes(&a.trust_answer(TrustOutcome::TrustRemoved)),
+        vec![TrustOutcome::TrustRemoved]
+    );
+}
+
+#[test]
+fn paused_input_is_dropped_and_keys_are_released_once() {
+    let t0 = Instant::now();
+    let (c, mut a, _) = handshake(t0, vec![Permission::View, Permission::Input]);
+    assert_eq!(a.pause_input(true), vec![AgentAction::ReleaseAll]);
+    assert!(a.pause_input(true).is_empty());
+    assert!(a.input_paused());
+    assert!(
+        a.on_input(t0, &c.key(0x04, true, None).data)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        a.on_input(t0, &c.mouse_move(1, 5, 5).data)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(a.pause_input(false).is_empty());
+    assert_eq!(
+        a.on_input(t0, &c.key(0x04, true, None).data).unwrap(),
+        vec![AgentAction::Inject(InputCommand::Key {
+            hid_usage: 0x04,
+            down: true
+        })]
+    );
+}

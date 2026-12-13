@@ -16,7 +16,7 @@ use rapport_protocol::Channel;
 use rapport_protocol::v1::{
     ControlMessage, CursorMessage, CursorPosition, DisplayInfo, Hangup, InputMessage, Notice,
     NoticeKind, NoticeLevel, Permission, PermissionsUpdate, Pong, QualitySettings, SessionHelloAck,
-    control_message, cursor_message, input_message,
+    TrustOutcome, TrustResult, control_message, cursor_message, input_message,
 };
 use std::time::{Duration, Instant};
 
@@ -45,7 +45,23 @@ pub enum AgentAction {
     Hangup {
         reason: i32,
     },
+    /// The controller asks to become a trusted device
+    /// (`docs/stage2-trusted-devices-design.md` §3.3). The application
+    /// checks the rest and answers with [`AgentSession::trust_answer`].
+    /// `name` is as received: clean it before showing or storing it.
+    TrustRequest {
+        name: String,
+    },
+    /// The controller asks to be removed from the controller list (§3.5);
+    /// answer with [`AgentSession::trust_answer`].
+    TrustRemoveSelf,
 }
+
+/// Trust requests one session may make (design §3.3 rule 3).
+pub const MAX_TRUST_REQUESTS: u8 = 3;
+
+/// What this agent supports, in `SessionHelloAck.features`.
+pub const AGENT_FEATURES: [&str; 2] = ["auth.device", "trust.request"];
 
 /// One input operation, already validated and permission-checked.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +91,9 @@ pub struct AgentSession {
     last_secure_desktop: Option<Instant>,
     path_timer: crate::path::ReportTimer,
     peer_path: Option<rapport_protocol::v1::PathReport>,
+    trust_requests: u8,
+    trust_pending: bool,
+    input_paused: bool,
 }
 
 impl AgentSession {
@@ -99,6 +118,9 @@ impl AgentSession {
             last_secure_desktop: None,
             path_timer: crate::path::ReportTimer::new(now),
             peer_path: None,
+            trust_requests: 0,
+            trust_pending: false,
+            input_paused: false,
         }
     }
 
@@ -155,7 +177,7 @@ impl AgentSession {
                     self.active_display = preferred;
                 }
                 let ack = SessionHelloAck {
-                    features: Vec::new(),
+                    features: AGENT_FEATURES.iter().map(|f| (*f).to_owned()).collect(),
                     granted_permissions: self.granted.iter().map(|p| *p as i32).collect(),
                     displays: self.displays.clone(),
                     active_display_id: self.active_display,
@@ -188,6 +210,23 @@ impl AgentSession {
                 out.push(AgentAction::ReleaseAll);
                 out.push(AgentAction::Hangup { reason: h.reason });
             }
+            Some(Body::TrustRequest(r)) if self.started => {
+                if self.trust_pending || self.trust_requests >= MAX_TRUST_REQUESTS {
+                    out.push(trust_result(TrustOutcome::TrustNotAllowed));
+                } else {
+                    self.trust_requests += 1;
+                    self.trust_pending = true;
+                    out.push(AgentAction::TrustRequest { name: r.name });
+                }
+            }
+            Some(Body::TrustRemoveSelf(_)) if self.started => {
+                if self.trust_pending {
+                    out.push(trust_result(TrustOutcome::TrustNotAllowed));
+                } else {
+                    self.trust_pending = true;
+                    out.push(AgentAction::TrustRemoveSelf);
+                }
+            }
             // Unknown or not-yet-allowed messages are ignored (§3.4).
             _ => {}
         }
@@ -204,8 +243,10 @@ impl AgentSession {
             return Err(SessionError::NotStarted);
         }
         let msg: InputMessage = decode(bytes)?;
-        // Nothing is injected until the session is back (design §8 item 2).
-        if self.liveness != Liveness::Active {
+        // Nothing is injected until the session is back (design §8 item 2),
+        // nor while the local user is asked to trust this controller
+        // (trusted-devices design §3.3): it must not click "Allow" itself.
+        if self.liveness != Liveness::Active || self.input_paused {
             return Ok(Vec::new());
         }
         if !self.has(Permission::Input) {
@@ -309,6 +350,35 @@ impl AgentSession {
         out
     }
 
+    /// Answers the pending [`AgentAction::TrustRequest`] or
+    /// [`AgentAction::TrustRemoveSelf`]. Nothing is sent when none is
+    /// pending.
+    pub fn trust_answer(&mut self, outcome: TrustOutcome) -> Vec<AgentAction> {
+        if !std::mem::take(&mut self.trust_pending) {
+            return Vec::new();
+        }
+        vec![trust_result(outcome)]
+    }
+
+    pub fn trust_pending(&self) -> bool {
+        self.trust_pending
+    }
+
+    /// Stops (or resumes) injecting remote input; held keys and buttons
+    /// are released when it stops.
+    pub fn pause_input(&mut self, paused: bool) -> Vec<AgentAction> {
+        let was = std::mem::replace(&mut self.input_paused, paused);
+        if paused && !was {
+            vec![AgentAction::ReleaseAll]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn input_paused(&self) -> bool {
+        self.input_paused
+    }
+
     /// The local side ends the session.
     pub fn hangup(&mut self, reason: i32) -> Vec<AgentAction> {
         vec![
@@ -396,6 +466,12 @@ impl AgentSession {
             args: Default::default(),
         })))
     }
+}
+
+fn trust_result(outcome: TrustOutcome) -> AgentAction {
+    control(control_message::Body::TrustResult(TrustResult {
+        outcome: outcome as i32,
+    }))
 }
 
 fn control(body: control_message::Body) -> AgentAction {

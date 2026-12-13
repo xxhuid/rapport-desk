@@ -133,6 +133,26 @@ pub enum Event {
         to: Retention,
         source: PolicySource,
     },
+    /// A controller may now connect without a password (task 2.9).
+    TrustedDeviceAdded {
+        controller: Peer,
+        how: TrustAdded,
+    },
+    TrustedDeviceRemoved {
+        controller: Peer,
+        how: TrustRemoved,
+    },
+    /// The allow list or an option of the controller list changed.
+    ControllerListChanged {
+        change: ListChange,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller: Option<Peer>,
+    },
+    /// The stored controller list did not verify: nobody is trusted and
+    /// the allow list is off until the owner resets it.
+    ControllerListInvalid {
+        reason: ListInvalid,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -155,8 +175,12 @@ impl Event {
             | Event::RecoveryCodesRegenerated { .. }
             | Event::SettingsLocked { .. }
             | Event::InviteCodeSet {}
-            | Event::DeviceIdChanged { .. } => Category::Settings,
-            Event::AgentStarted { .. }
+            | Event::DeviceIdChanged { .. }
+            | Event::TrustedDeviceAdded { .. }
+            | Event::TrustedDeviceRemoved { .. }
+            | Event::ControllerListChanged { .. } => Category::Settings,
+            Event::ControllerListInvalid { .. }
+            | Event::AgentStarted { .. }
             | Event::AgentStopped {}
             | Event::AuditChainBroken { .. }
             | Event::AuditPruned { .. }
@@ -316,6 +340,64 @@ pub enum PasswordHow {
 pub enum PruneReason {
     Age,
     Size,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustAdded {
+    /// Someone at this computer clicked "Allow".
+    LocalConfirm,
+    /// Self-join was on.
+    SelfJoin,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustRemoved {
+    /// On this computer's settings page.
+    RemovedByUser,
+    /// The controller asked to be removed, in its session.
+    RemovedByController,
+    /// Unused for the configured number of days.
+    Expired,
+    /// "Also remove all trusted devices" when changing the password.
+    PasswordChanged,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListChange {
+    AllowlistOn,
+    AllowlistOff,
+    SelfJoinOn,
+    SelfJoinOff,
+    /// Added to the allow list (password still needed).
+    Allowed,
+    /// An allow-list entry removed.
+    Removed,
+    Renamed,
+    /// An invalid list replaced by an empty one.
+    Reset,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListInvalid {
+    Unreadable,
+    TooLarge,
+    Malformed,
+    BadSignature,
+    OtherDevice,
+    RolledBack,
+    Missing,
     #[serde(other)]
     Unknown,
 }

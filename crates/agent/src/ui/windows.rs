@@ -3,6 +3,10 @@
 //! rule 5). Runs on the main thread's message loop; the agent itself runs
 //! on a tokio runtime and is reached only through [`UiContext`].
 //!
+//! A trust prompt (`docs/stage2-trusted-devices-design.md` §3.3) is a small
+//! topmost window with "Allow" and "Deny"; closing it denies. Remote input
+//! is paused while it is open, and it is excluded from capture too.
+//!
 //! The indicator is excluded from screen capture
 //! (`WDA_EXCLUDEFROMCAPTURE`, design §8.2) so it does not cover the
 //! controller's view. Ignoring remote clicks on it (only physical input,
@@ -34,16 +38,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, HICON, HMENU, IDC_ARROW, KillTimer, LoadCursorW, MB_ICONERROR,
     MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSCREEN,
-    SM_CXSMICON, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow,
-    SetTimer, SetWindowDisplayAffinity, SetWindowTextW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW,
-    WS_BORDER, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED,
-    WS_POPUP, WS_VISIBLE,
+    SM_CXSMICON, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowTextW, ShowWindow,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE,
 };
 
 use super::UiContext;
-use crate::shell::{self, Notice, ShellCommand, Texts, View, ViewStatus};
+use crate::shell::{self, Notice, ShellCommand, Texts, TrustPrompt, View, ViewStatus};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
@@ -62,6 +67,11 @@ const SETTINGS_ARGS: &str = "--page unattended";
 const ID_BUTTON: u32 = 100;
 const INDICATOR_W: i32 = 480;
 const INDICATOR_H: i32 = 44;
+const ID_TRUST_ALLOW: u32 = 101;
+const ID_TRUST_DENY: u32 = 102;
+const PROMPT_W: i32 = 460;
+const PROMPT_H: i32 = 230;
+const PROMPT_CLASS: &str = "RapportAgentTrust";
 
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -172,6 +182,8 @@ struct Ui {
     /// The last balloon opens the settings when clicked.
     balloon_opens_settings: bool,
     taskbar_created: u32,
+    /// The open trust prompt: its session's prompt and its window.
+    prompt: Option<(TrustPrompt, HWND)>,
 }
 
 thread_local! {
@@ -236,6 +248,7 @@ impl Ui {
                 ShowWindow(self.indicator, SW_HIDE);
             },
         }
+        self.sync_prompt();
         if let Some((seq, n)) = self.view.notice.clone()
             && seq > self.shown_notice
         {
@@ -255,6 +268,40 @@ impl Ui {
         let text = l.format("agent-notice-no-client", None);
         self.balloon_opens_settings = false;
         self.balloon(&title, &text, true);
+    }
+
+    /// Opens, keeps or closes the trust prompt to match the view.
+    fn sync_prompt(&mut self) {
+        let wanted = self.view.trust_prompt.clone();
+        if self.prompt.as_ref().map(|(p, _)| p) == wanted.as_ref() {
+            return;
+        }
+        if let Some((_, hwnd)) = self.prompt.take() {
+            // SAFETY: a window this shell created; WM_DESTROY for it does
+            // not need `UI`.
+            unsafe { DestroyWindow(hwnd) };
+        }
+        if let Some(p) = wanted {
+            match prompt_window(&shell::prompt_texts(&self.ctx.localizer, &p)) {
+                Some(hwnd) => self.prompt = Some((p, hwnd)),
+                // Unanswered, it times out (and is refused) on its own.
+                None => tracing::warn!("cannot show the trust prompt"),
+            }
+        }
+    }
+
+    /// The person at this computer answered the prompt in window `hwnd`.
+    fn answer(&mut self, hwnd: HWND, allow: bool) {
+        if self.prompt.as_ref().is_some_and(|(_, h)| *h == hwnd)
+            && let Some((p, hwnd)) = self.prompt.take()
+        {
+            let _ = self.ctx.commands.send(ShellCommand::TrustAnswer {
+                session: p.session,
+                allow,
+            });
+            // SAFETY: as in `sync_prompt`.
+            unsafe { DestroyWindow(hwnd) };
+        }
     }
 
     fn end_sessions(&self) {
@@ -487,6 +534,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             with_ui(|ui| ui.command(ID_BUTTON));
             0
         }
+        WM_COMMAND if matches!((wp & 0xFFFF) as u32, ID_TRUST_ALLOW | ID_TRUST_DENY) => {
+            let allow = (wp & 0xFFFF) as u32 == ID_TRUST_ALLOW;
+            with_ui(|ui| ui.answer(hwnd, allow));
+            0
+        }
+        // Closing the prompt denies; any other window closes as usual.
+        WM_CLOSE
+            if with_ui(|ui| ui.prompt.as_ref().is_some_and(|(_, h)| *h == hwnd)) == Some(true) =>
+        {
+            with_ui(|ui| ui.answer(hwnd, false));
+            0
+        }
         WM_DESTROY => {
             let main = with_ui(|ui| {
                 if ui.hwnd == hwnd {
@@ -518,6 +577,80 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
+/// The trust prompt: the question, then "Deny" (first, the safe choice)
+/// and "Allow". `None` if it cannot be created.
+fn prompt_window(t: &shell::PromptTexts) -> Option<HWND> {
+    let class = wide(PROMPT_CLASS);
+    let (title, body) = (wide(&t.title), wide(&t.body));
+    let (allow, deny) = (wide(&t.allow), wide(&t.deny));
+    let (button_class, static_class) = (wide("BUTTON"), wide("STATIC"));
+    // SAFETY: Win32 window creation with a registered class and
+    // NUL-terminated strings; the handle is checked below.
+    unsafe {
+        let inst = GetModuleHandleW(std::ptr::null());
+        let x = (GetSystemMetrics(SM_CXSCREEN) - PROMPT_W) / 2;
+        let y = (GetSystemMetrics(SM_CYSCREEN) - PROMPT_H) / 3;
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_BORDER,
+            x.max(0),
+            y.max(0),
+            PROMPT_W,
+            PROMPT_H,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            inst,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return None;
+        }
+        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let label = CreateWindowExW(
+            0,
+            static_class.as_ptr(),
+            body.as_ptr(),
+            WS_CHILD | WS_VISIBLE,
+            16,
+            14,
+            PROMPT_W - 40,
+            PROMPT_H - 100,
+            hwnd,
+            std::ptr::null_mut(),
+            inst,
+            std::ptr::null(),
+        );
+        SendMessageW(label, WM_SETFONT, font as usize, 1);
+        for (i, (id, text)) in [(ID_TRUST_DENY, &deny), (ID_TRUST_ALLOW, &allow)]
+            .into_iter()
+            .enumerate()
+        {
+            let b = CreateWindowExW(
+                0,
+                button_class.as_ptr(),
+                text.as_ptr(),
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
+                PROMPT_W - 236 + 112 * i as i32,
+                PROMPT_H - 78,
+                100,
+                28,
+                hwnd,
+                id as usize as HMENU,
+                inst,
+                std::ptr::null(),
+            );
+            SendMessageW(b, WM_SETFONT, font as usize, 1);
+        }
+        // Not in the picture the controller sees.
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(hwnd);
+        Some(hwnd)
+    }
+}
+
 fn register(class: &[u16]) {
     // SAFETY: WNDCLASSW is plain data; the class name outlives the call
     // (it is a static-lifetime vector held by the caller during `run`).
@@ -537,8 +670,10 @@ fn register(class: &[u16]) {
 pub fn run(ctx: UiContext) {
     let main_class = wide("RapportAgentTray");
     let ind_class = wide("RapportAgentIndicator");
+    let prompt_class = wide(PROMPT_CLASS);
     register(&main_class);
     register(&ind_class);
+    register(&prompt_class);
     let title = wide("Rapport");
     let empty = wide("");
     let button_class = wide("BUTTON");
@@ -645,6 +780,7 @@ pub fn run(ctx: UiContext) {
         shown_notice: 0,
         balloon_opens_settings: false,
         taskbar_created,
+        prompt: None,
     };
     ui.tray(true);
     UI.with(|cell| *cell.borrow_mut() = Some(ui));
@@ -662,6 +798,9 @@ pub fn run(ctx: UiContext) {
     if let Some(ui) = UI.with(|cell| cell.borrow_mut().take()) {
         // SAFETY: windows and icons created above; destroyed once.
         unsafe {
+            if let Some((_, hwnd)) = ui.prompt {
+                DestroyWindow(hwnd);
+            }
             DestroyWindow(ui.indicator);
             for i in ui.icons {
                 DestroyIcon(i);

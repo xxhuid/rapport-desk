@@ -18,6 +18,7 @@ mod audit;
 mod auth_store;
 mod autostart;
 mod config;
+mod controllers;
 #[cfg(feature = "dev-setup")]
 mod dev_setup;
 // Design §10 decision 3: the developer commands never ship (security

@@ -48,6 +48,20 @@ agent-notice-second-factor-locked-title = 连接密码可能已泄露
 agent-notice-second-factor-locked = 验证码多次输错，说明有人可能知道了连接密码。24 小时内只接受受信任设备。点击这里修改密码。
 agent-notice-audit-unavailable-title = 无法写入审计日志
 agent-notice-audit-unavailable = 这台电脑的活动记录无法保存（磁盘满了吗？）。在恢复之前，其他设备无法远程控制这台电脑。
+agent-notice-trusted-added-title = 已添加受信任设备
+agent-notice-trusted-added = 设备 { $id } 已自助加入受信任设备，今后连接不再需要密码。可以在远程访问设置中移除。
+agent-notice-trusted-expired-title = 已移除受信任设备
+agent-notice-trusted-expired = { $count } 台受信任设备长时间未使用，已被移除，今后连接需要重新输入密码。
+agent-notice-list-invalid-title = 受信任设备已停用
+agent-notice-list-invalid = 这台电脑上的受信任设备名单被{ app-name }以外的程序修改或已损坏。在远程访问设置中重置之前，所有设备都需要输入密码。
+
+agent-trust-title = 信任这台设备？
+agent-trust-body = 设备 { $id } 请求今后连接这台电脑时不再输入密码。
+    它自称：{ $name }
+    密钥：{ $key }
+    只有认识这台设备时才允许。回答之前，远程键鼠操作已暂停。
+agent-trust-allow = 允许
+agent-trust-deny = 拒绝
 
 agent-already-running = { app-name }已在这台电脑上运行。
 agent-start-failed = { app-name }无法启动：{ $error }

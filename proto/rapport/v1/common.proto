@@ -67,6 +67,8 @@ enum ErrorCode {
   SETTINGS_LOCKED = 73;           // 本机设置因当前密码输错太多次被锁定；args.retry_after_s（只用于本机 IPC）
   TOTP_CODE_WRONG = 74;           // 开启验证码时输入的验证码不对（只用于本机 IPC）
   TOTP_SETUP_EXPIRED = 75;        // 开启验证码的暂存已过期或不存在（只用于本机 IPC）
+  REMOTE_SESSION_ACTIVE = 76;     // 有远程会话时不能做这项修改（只用于本机 IPC，stage2-trusted-devices-design 3.7）
+  TOTP_REQUIRED_FOR_SELF_JOIN = 77; // 开启"自助加入"前须先开启验证码（只用于本机 IPC）
 }
 
 message Error {
