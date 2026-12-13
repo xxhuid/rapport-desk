@@ -490,15 +490,30 @@ sudo ufw allow 49160:49359/udp      # 中继端口段，与配置里 min-port/ma
 
 ### 13.2 TURN 密钥（机密，与核心同一把）
 
-coturn 用信令核心第 4 节生成的**同一个** `turn_secret` 校验凭证。从普通线路 VPS 复制过来（不经第三方、不贴进聊天）：
+coturn 用信令核心第 4 节生成的**同一个** `turn_secret` 校验凭证。从普通线路 VPS 复制过来（不经第三方、不贴进聊天）。
+
+密钥目录是 `0500`、属主 65532，普通用户进不去，所以不能直接 `scp` 那个路径（新版 `scp` 这时会报 `No such file or directory`，其实是没有权限）。先在普通线路 VPS 上临时复制一份给自己的用户，传完立即删掉：
 
 ```bash
-# 在优化线路 VPS 上
-sudo mkdir -p /srv/rapport-turn/certs && sudo chmod 0700 /srv/rapport-turn
-sudo scp <你的用户>@<普通线路 VPS IP>:/srv/rapport/secrets/turn_secret /tmp/turn_secret
+# 1. 在普通线路 VPS 上（用你平时登录的用户）
+sudo ls -l /srv/rapport/secrets/          # 应看到 turn_secret
+sudo install -m 0400 -o "$USER" /srv/rapport/secrets/turn_secret ~/turn_secret
 ```
 
-（`scp` 读不了 `0400` 的文件时，先在普通线路 VPS 上 `sudo cat /srv/rapport/secrets/turn_secret`，在优化线路 VPS 上用 `sudo sh -c 'umask 077; cat > /tmp/turn_secret'` 粘贴后按 Ctrl+D。）
+```bash
+# 2. 在优化线路 VPS 上
+sudo mkdir -p /srv/rapport-turn/certs && sudo chmod 0700 /srv/rapport-turn
+sudo scp <你的用户>@<普通线路 VPS IP>:turn_secret /tmp/turn_secret
+sudo chmod 0400 /tmp/turn_secret
+sudo wc -c /tmp/turn_secret               # 应为 64
+```
+
+```bash
+# 3. 回到普通线路 VPS，删掉临时副本
+shred -u ~/turn_secret
+```
+
+（两台机器之间不能 `scp` 时，也可以在普通线路 VPS 上 `sudo cat /srv/rapport/secrets/turn_secret`，在优化线路 VPS 上用 `sudo sh -c 'umask 077; cat > /tmp/turn_secret'` 粘贴后按 Ctrl+D，再用 `wc -c` 核对是 64。）
 
 生成配置（把 `<VPS 公网 IP>` 和 `<入口域名>` 换成实际值；配置里含密钥，所以权限 `0400`）：
 
