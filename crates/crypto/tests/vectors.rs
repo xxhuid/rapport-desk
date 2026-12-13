@@ -56,6 +56,8 @@ struct SignatureCase {
     device_auth_agent: String,
     device_auth_controller: String,
     controller_possession: String,
+    controller_list_body: String,
+    controller_list: String,
 }
 
 fn load() -> Vectors {
@@ -214,5 +216,14 @@ fn signature_vectors() {
             );
             identity::verify_transcript(&pk, purpose, &th, &sig(expected)).expect("verifies");
         }
+
+        let body = h(&c.controller_list_body);
+        assert_eq!(
+            identity::sign_controller_list(&key, &body).expect("sign"),
+            sig(&c.controller_list),
+            "case {i} controller list"
+        );
+        identity::verify_controller_list(&pk, &body, &sig(&c.controller_list))
+            .expect("controller list verifies");
     }
 }

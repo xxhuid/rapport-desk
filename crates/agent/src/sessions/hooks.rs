@@ -15,23 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::audit::{AuditError, AuditLog};
 
-pub use super::limits::{AuthLimiter, Lockout, LockoutKind, Pk};
-
-/// Who may connect at all (allow list, task 2.7). Checked before any
-/// authentication (protocol §6.2 step 3).
-pub trait AccessPolicy: Send + Sync {
-    fn allows(&self, controller_device_id: &str, controller_pk: &Pk) -> bool;
-}
-
-/// Stage 2 default: no allow list.
-#[derive(Debug, Default)]
-pub struct AllowAll;
-
-impl AccessPolicy for AllowAll {
-    fn allows(&self, _: &str, _: &Pk) -> bool {
-        true
-    }
-}
+pub use super::limits::{AuthLimiter, Lockout, LockoutKind};
 
 /// Why a session ended, for the audit log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

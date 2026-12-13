@@ -50,15 +50,20 @@ pub enum SecretName {
     /// keys (`docs/stage2-client-design.md` §4.3). Not secret, but stored
     /// here for integrity: another user cannot swap a pinned key.
     AddressBook,
+    /// The agent's controller list write counter
+    /// (`docs/stage2-trusted-devices-design.md` §3.2): kept here so an old
+    /// copy of the signed list cannot be put back.
+    ControllerListCounter,
 }
 
 impl SecretName {
-    pub const ALL: [SecretName; 5] = [
+    pub const ALL: [SecretName; 6] = [
         SecretName::DeviceKey,
         SecretName::PasswordRecord,
         SecretName::Totp,
         SecretName::ControllerKey,
         SecretName::AddressBook,
+        SecretName::ControllerListCounter,
     ];
 
     /// File stem; also part of the protection entropy.
@@ -69,6 +74,7 @@ impl SecretName {
             SecretName::Totp => "totp",
             SecretName::ControllerKey => "controller-key",
             SecretName::AddressBook => "address-book",
+            SecretName::ControllerListCounter => "controller-list-counter",
         }
     }
 

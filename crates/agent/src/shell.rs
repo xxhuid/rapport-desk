@@ -9,6 +9,7 @@ use rapport_crypto::SessionId;
 use rapport_i18n::{Args, FluentValue, Localizer};
 use rapport_protocol::device_id::DeviceId;
 
+pub use crate::sessions::manager::TrustPrompt;
 use crate::signal::OfflineReason;
 
 /// The agent's state as the shell shows it.
@@ -22,6 +23,8 @@ pub struct View {
     pub notice: Option<(u64, Notice)>,
     /// A session's connection broke and it waits to reconnect.
     pub recovering: bool,
+    /// A controller asks to become a trusted device: the confirm window.
+    pub trust_prompt: Option<TrustPrompt>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -66,6 +69,17 @@ pub enum Notice {
     /// The audit log cannot be written: remote sessions are refused
     /// (audit design §3.2).
     AuditUnavailable,
+    /// Self-join added a trusted device (trusted-devices design §3.3).
+    TrustedDeviceSelfJoined {
+        device_id: String,
+    },
+    /// Trusted devices unused too long were removed (§3.5).
+    TrustedDevicesExpired {
+        count: u32,
+    },
+    /// The controller list did not verify: no trusted devices, no allow
+    /// list until it is reset (§3.2).
+    ControllerListInvalid,
 }
 
 impl Notice {
@@ -73,7 +87,10 @@ impl Notice {
     pub fn opens_settings(&self) -> bool {
         matches!(
             self,
-            Notice::NoPassword | Notice::Invite(_) | Notice::SecondFactorLocked
+            Notice::NoPassword
+                | Notice::Invite(_)
+                | Notice::SecondFactorLocked
+                | Notice::ControllerListInvalid
         )
     }
 }
@@ -98,6 +115,11 @@ impl From<&crate::sessions::limits::Lockout> for Notice {
 pub enum ShellCommand {
     /// The local user ends this session ("Disconnect"; security rule 5).
     EndSession(SessionId),
+    /// The answer to the trust prompt for `session`.
+    TrustAnswer {
+        session: SessionId,
+        allow: bool,
+    },
     Quit,
 }
 
@@ -268,6 +290,43 @@ pub fn notice_text(l: &Localizer, n: &Notice) -> (String, String) {
             l.format("agent-notice-audit-unavailable-title", None),
             l.format("agent-notice-audit-unavailable", None),
         ),
+        Notice::TrustedDeviceSelfJoined { device_id } => (
+            l.format("agent-notice-trusted-added-title", None),
+            l.format(
+                "agent-notice-trusted-added",
+                Some(&one("id", display_id(device_id))),
+            ),
+        ),
+        Notice::TrustedDevicesExpired { count } => (
+            l.format("agent-notice-trusted-expired-title", None),
+            l.format("agent-notice-trusted-expired", Some(&one("count", *count))),
+        ),
+        Notice::ControllerListInvalid => (
+            l.format("agent-notice-list-invalid-title", None),
+            l.format("agent-notice-list-invalid", None),
+        ),
+    }
+}
+
+/// Texts of the trust confirm window (trusted-devices design §3.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptTexts {
+    pub title: String,
+    pub body: String,
+    pub allow: String,
+    pub deny: String,
+}
+
+pub fn prompt_texts(l: &Localizer, p: &TrustPrompt) -> PromptTexts {
+    let mut args = Args::new();
+    args.set("id", display_id(&p.device_id));
+    args.set("name", p.name.clone());
+    args.set("key", p.short_key.clone());
+    PromptTexts {
+        title: l.format("agent-trust-title", None),
+        body: l.format("agent-trust-body", Some(&args)),
+        allow: l.format("agent-trust-allow", None),
+        deny: l.format("agent-trust-deny", None),
     }
 }
 
@@ -363,11 +422,37 @@ mod tests {
                 },
                 Notice::LoginsPaused { minutes: 10 },
                 Notice::SecondFactorLocked,
+                Notice::TrustedDeviceSelfJoined {
+                    device_id: id.clone(),
+                },
+                Notice::TrustedDevicesExpired { count: 2 },
+                Notice::ControllerListInvalid,
             ] {
                 let (title, text) = notice_text(&l, &n);
                 resolved(&title);
                 resolved(&text);
             }
+        }
+    }
+
+    #[test]
+    fn the_trust_prompt_names_the_device_and_key() {
+        for lang in ["en", "zh-CN"] {
+            let l = Localizer::new(lang);
+            let id = DeviceId::from_body("9876543210").unwrap();
+            let p = TrustPrompt {
+                session: sid(1),
+                name: "Laptop".into(),
+                device_id: id.as_str().to_owned(),
+                short_key: "0123456789abcdef".into(),
+            };
+            let t = prompt_texts(&l, &p);
+            for s in [&t.title, &t.body, &t.allow, &t.deny] {
+                resolved(s);
+            }
+            assert!(t.body.contains(&id.to_string()));
+            assert!(t.body.contains("Laptop"));
+            assert!(t.body.contains("0123456789abcdef"));
         }
     }
 

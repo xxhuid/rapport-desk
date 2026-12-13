@@ -69,7 +69,30 @@ message ControlMessage {
     PathReport path_report = 14;
     Notice notice = 15;
     Hangup hangup = 16;
+    // 受信任设备（stage2-trusted-devices-design 第 3.3、3.5 节）
+    TrustRequest trust_request = 17;      // C → A
+    TrustResult trust_result = 18;        // A → C
+    TrustRemoveSelf trust_remove_self = 19; // C → A
   }
+}
+
+// 请求把本控制端加入被控端的受信任设备（之后连接不用密码）。只在用密码登录、
+// 正在操作的会话中有效。
+message TrustRequest {
+  string name = 1;                // 控制端建议的名称；被控端会清理并截断到 64 字符
+}
+// 把本会话的控制端从被控端的控制端名单中移除（只移除自己）。
+message TrustRemoveSelf {}
+message TrustResult { TrustOutcome outcome = 1; }
+enum TrustOutcome {
+  TRUST_OUTCOME_UNSPECIFIED = 0;
+  TRUST_GRANTED = 1;              // 已加入（或本来就是受信任设备）
+  TRUST_DECLINED = 2;             // 被控端前的人点了"拒绝"
+  TRUST_TIMEOUT = 3;              // 60 秒内没人回答
+  TRUST_NOT_ALLOWED = 4;          // 本会话不能请求（非密码登录、未在操作、请求过多等）
+  TRUST_LIST_FULL = 5;
+  TRUST_UNAVAILABLE = 6;          // 名单无效或无法保存
+  TRUST_REMOVED = 7;              // TrustRemoveSelf 的回答（不在名单里也回答这个）
 }
 
 message SessionHello {

@@ -180,6 +180,42 @@ pub fn verify_login(
 }
 
 // ---------------------------------------------------------------------------
+// Local data: the agent's controller list (docs/stage2-trusted-devices-design.md §3.2)
+// ---------------------------------------------------------------------------
+
+/// The longest controller list body that is signed or checked.
+pub const MAX_CONTROLLER_LIST_LEN: usize = 256 * 1024;
+
+fn controller_list_message(body: &[u8]) -> Result<Vec<u8>> {
+    if body.len() > MAX_CONTROLLER_LIST_LEN {
+        return Err(CryptoError::TooLong {
+            what: "controller list",
+            limit: MAX_CONTROLLER_LIST_LEN,
+            actual: body.len(),
+        });
+    }
+    let mut m = Vec::with_capacity(labels::CONTROLLER_LIST.len() + body.len());
+    m.extend_from_slice(labels::CONTROLLER_LIST);
+    m.extend_from_slice(body);
+    Ok(m)
+}
+
+/// Signs the agent's controller list with the device key. `body` is the
+/// exact bytes stored next to the signature.
+pub fn sign_controller_list(device_key: &IdentityKey, body: &[u8]) -> Result<Signature> {
+    Ok(device_key.sign(&controller_list_message(body)?))
+}
+
+/// Checks a stored controller list against this device's own key.
+pub fn verify_controller_list(
+    device_pk: &PublicKey,
+    body: &[u8],
+    signature: &Signature,
+) -> Result<()> {
+    device_pk.verify(&controller_list_message(body)?, signature)
+}
+
+// ---------------------------------------------------------------------------
 // Peer authentication: signatures over the transcript hash (§6.3.3, §6.3.4)
 // ---------------------------------------------------------------------------
 
@@ -355,6 +391,35 @@ mod tests {
             Err(CryptoError::BadSignature)
         );
         assert!(Signature::from_bytes(&raw[..63]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn controller_list_signature() -> Result<()> {
+        let k = IdentityKey::generate()?;
+        let body = br#"{"counter":3}"#;
+        let sig = sign_controller_list(&k, body)?;
+        verify_controller_list(&k.public_key(), body, &sig)?;
+        // Another body, another key, or a transcript signature over the
+        // same bytes do not verify.
+        assert_eq!(
+            verify_controller_list(&k.public_key(), br#"{"counter":4}"#, &sig),
+            Err(CryptoError::BadSignature)
+        );
+        let other = IdentityKey::generate()?;
+        assert_eq!(
+            verify_controller_list(&other.public_key(), body, &sig),
+            Err(CryptoError::BadSignature)
+        );
+        let too_long = vec![b'x'; MAX_CONTROLLER_LIST_LEN + 1];
+        assert!(matches!(
+            sign_controller_list(&k, &too_long),
+            Err(CryptoError::TooLong { .. })
+        ));
+        assert!(matches!(
+            verify_controller_list(&k.public_key(), &too_long, &sig),
+            Err(CryptoError::TooLong { .. })
+        ));
         Ok(())
     }
 

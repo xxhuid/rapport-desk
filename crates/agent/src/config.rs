@@ -31,6 +31,10 @@ autostart = true
 # [audit]
 # keep_days = 180
 # max_mb = 50
+
+# Trusted devices unused this many days are removed (7 to 365).
+# [trust]
+# expire_days = 90
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +49,30 @@ pub struct AgentConfig {
     pub invite_code: Option<InviteField>,
     #[serde(default)]
     pub audit: AuditConfig,
+    #[serde(default)]
+    pub trust: TrustConfig,
+}
+
+/// `[trust]`: trusted devices (`docs/stage2-trusted-devices-design.md`
+/// §3.5). Out of range values are moved to the nearest bound.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustConfig {
+    pub expire_days: Option<u32>,
+}
+
+impl TrustConfig {
+    pub fn expire_days(&self) -> u32 {
+        use crate::controllers::{DEFAULT_EXPIRE_DAYS, MAX_EXPIRE_DAYS, MIN_EXPIRE_DAYS};
+        let wanted = self.expire_days.unwrap_or(DEFAULT_EXPIRE_DAYS);
+        let d = wanted.clamp(MIN_EXPIRE_DAYS, MAX_EXPIRE_DAYS);
+        if d != wanted {
+            tracing::warn!(
+                "agent.toml [trust]: using expire_days = {d} (allowed {MIN_EXPIRE_DAYS}..={MAX_EXPIRE_DAYS})"
+            );
+        }
+        d
+    }
 }
 
 /// `[audit]`: retention (audit design §3.4). Out of range values are

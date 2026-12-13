@@ -17,9 +17,10 @@ use tokio::sync::{mpsc, watch};
 
 use crate::audit::AuditLog;
 use crate::config::AgentConfig;
+use crate::controllers::{ControllerList, InvalidReason, RecentControllers};
 use crate::ipc::{Accepted, Hub};
 use crate::paths::AgentPaths;
-use crate::sessions::hooks::{AllowAll, AuditSink, lockout_event, note};
+use crate::sessions::hooks::{AuditSink, lockout_event, note};
 use crate::sessions::host::Host;
 use crate::sessions::incoming::SessionOptions;
 use crate::sessions::limits::{AuthLimits, NoticeGate};
@@ -136,12 +137,19 @@ pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    let controllers = Arc::new(ControllerList::open(
+        &paths.controllers_file(),
+        key.clone(),
+        store.clone(),
+        cfg.trust.expire_days(),
+    ));
     let deps = Deps {
         key: key.clone(),
         store: store.clone(),
         version: version_info(),
         host: platform_host(),
-        access: Arc::new(AllowAll),
+        controllers: controllers.clone(),
+        recent: Arc::new(RecentControllers::open(&paths.recent_controllers_file())),
         limiter: Arc::new(AuthLimits::open(&paths.auth_limits_file())),
         audit: audit.clone(),
         options: SessionOptions::default(),
@@ -155,7 +163,8 @@ pub fn run(args: &[String], logs: &LogFiles) -> Res<()> {
             Some(invite),
             paths.settings_file(),
         )
-        .with_audit(audit),
+        .with_audit(audit)
+        .with_controllers(controllers),
     );
     let stop = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -409,6 +418,21 @@ pub async fn serve(
         link: shell,
         notices: 0,
     };
+    if keeper.link.is_some() {
+        manager.enable_prompts();
+    }
+    let controllers = manager.controllers();
+    if let Some(reason) = controllers.invalid() {
+        note(
+            &*audit,
+            rapport_protocol::audit::Event::ControllerListInvalid {
+                reason: invalid_reason(reason),
+            },
+        );
+        keeper.notice(Notice::ControllerListInvalid);
+    }
+    // At start, then daily (design §3.5).
+    let mut expiry = tokio::time::interval(std::time::Duration::from_secs(24 * 3600));
     let ipc = match ipc {
         Ok(rx) => Some(rx),
         Err(IpcError::NameTaken) => {
@@ -432,6 +456,9 @@ pub async fn serve(
             cmd = next_command(&mut keeper.link) => match cmd {
                 Some(ShellCommand::EndSession(id)) => {
                     manager.end_by_local_user(&id);
+                }
+                Some(ShellCommand::TrustAnswer { session, allow }) => {
+                    manager.answer_trust(&session, allow);
                 }
                 Some(ShellCommand::Quit) | None => break,
             },
@@ -476,7 +503,20 @@ pub async fn serve(
                 }
             }
             ev = hub.next() => hub.handle(ev, &mut manager),
+            _ = expiry.tick() => {
+                if let Some(n) = expire(&controllers, &*audit) {
+                    keeper.notice(n);
+                }
+            }
         }
+        for n in manager.take_notices() {
+            match n {
+                crate::sessions::trust::TrustNotice::SelfJoined { device_id } => {
+                    keeper.notice(Notice::TrustedDeviceSelfJoined { device_id });
+                }
+            }
+        }
+        keeper.view.trust_prompt = manager.trust_prompt().cloned();
         keeper.view.sessions = manager.active();
         keeper.view.recovering = manager.recovering();
         keeper.publish();
@@ -520,6 +560,45 @@ async fn next_problem(rx: &mut Option<mpsc::Receiver<()>>) -> Option<()> {
             }
         },
         None => std::future::pending().await,
+    }
+}
+
+/// Removes trusted devices unused too long; a notice if any were.
+fn expire(list: &ControllerList, audit: &dyn AuditSink) -> Option<Notice> {
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let gone = match list.expire(now_s) {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::warn!("cannot remove expired trusted devices: {e}");
+            return None;
+        }
+    };
+    for e in &gone {
+        note(
+            audit,
+            rapport_protocol::audit::Event::TrustedDeviceRemoved {
+                controller: e.peer(),
+                how: rapport_protocol::audit::TrustRemoved::Expired,
+            },
+        );
+    }
+    (!gone.is_empty()).then(|| Notice::TrustedDevicesExpired {
+        count: u32::try_from(gone.len()).unwrap_or(u32::MAX),
+    })
+}
+
+fn invalid_reason(r: InvalidReason) -> rapport_protocol::audit::ListInvalid {
+    use rapport_protocol::audit::ListInvalid as L;
+    match r {
+        InvalidReason::Unreadable => L::Unreadable,
+        InvalidReason::TooLarge => L::TooLarge,
+        InvalidReason::Malformed => L::Malformed,
+        InvalidReason::BadSignature => L::BadSignature,
+        InvalidReason::OtherDevice => L::OtherDevice,
+        InvalidReason::RolledBack => L::RolledBack,
+        InvalidReason::Missing => L::Missing,
     }
 }
 

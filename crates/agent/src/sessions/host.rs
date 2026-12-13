@@ -4,6 +4,7 @@
 //! session logic and its tests do not see it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rapport_protocol::v1::DisplayInfo;
 use rapport_session::agent::InputCommand;
@@ -21,6 +22,40 @@ pub enum InputJob {
     ReleaseAll,
 }
 
+/// Stops remote input at the injector while the agent asks the person at
+/// the computer something (the trust prompt, design §3.3). The session
+/// stops forwarding input too, but jobs already queued for the injector
+/// thread (text waits between messages) would still run: a controller
+/// could queue a click on "Allow" behind seconds of text (review of
+/// PR #72, H1). The injector checks this right before every job.
+#[derive(Clone, Default)]
+pub struct InputGate(Arc<AtomicUsize>);
+
+impl InputGate {
+    /// Closes the gate until the returned guard is dropped.
+    pub fn close(&self) -> GateClosed {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        GateClosed(self.0.clone())
+    }
+
+    /// Whether `job` may be injected now. Releasing keys and the layout
+    /// always pass; remote input only while no prompt is open.
+    // Only the Windows injector and the tests check it so far.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn admits(&self, job: &InputJob) -> bool {
+        !matches!(job, InputJob::Cmd(_)) || self.0.load(Ordering::SeqCst) == 0
+    }
+}
+
+/// Keeps an [`InputGate`] closed while alive.
+pub struct GateClosed(Arc<AtomicUsize>);
+
+impl Drop for GateClosed {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 type Displays = dyn Fn() -> Result<Vec<DisplayInfo>, String> + Send + Sync;
 
 /// Shared by every session of the process.
@@ -28,6 +63,7 @@ pub struct Host {
     pub pipeline: MediaPipeline,
     displays: Arc<Displays>,
     input: std::sync::mpsc::Sender<InputJob>,
+    gate: InputGate,
 }
 
 impl Host {
@@ -37,12 +73,19 @@ impl Host {
         pipeline: MediaPipeline,
         displays: impl Fn() -> Result<Vec<DisplayInfo>, String> + Send + Sync + 'static,
         input: std::sync::mpsc::Sender<InputJob>,
+        gate: InputGate,
     ) -> Self {
         Self {
             pipeline,
             displays: Arc::new(displays),
             input,
+            gate,
         }
+    }
+
+    /// The gate the injector checks before every job.
+    pub fn input_gate(&self) -> &InputGate {
+        &self.gate
     }
 
     /// The displays now (listed per session: they may change in between).
@@ -71,7 +114,8 @@ pub mod windows {
 
     pub fn host() -> Host {
         let pipeline = MediaPipeline::new(|| Box::new(DxgiSource::new(FPS)));
-        Host::new(pipeline, list_displays, spawn_injector())
+        let gate = InputGate::default();
+        Host::new(pipeline, list_displays, spawn_injector(gate.clone()), gate)
     }
 
     fn list_displays() -> Result<Vec<DisplayInfo>, String> {
@@ -95,7 +139,7 @@ pub mod windows {
 
     /// One injector thread for the process (text input sleeps between
     /// characters, so it does not run on the async runtime).
-    fn spawn_injector() -> std::sync::mpsc::Sender<InputJob> {
+    fn spawn_injector(gate: InputGate) -> std::sync::mpsc::Sender<InputJob> {
         let (tx, rx) = std::sync::mpsc::channel::<InputJob>();
         std::thread::spawn(move || {
             let Ok(mut inj) = rapport_input::create() else {
@@ -103,6 +147,9 @@ pub mod windows {
                 return;
             };
             for job in rx {
+                if !gate.admits(&job) {
+                    continue;
+                }
                 let r = match job {
                     InputJob::Layout(displays) => {
                         let rects: Vec<DisplayRect> = displays
@@ -133,5 +180,30 @@ pub mod windows {
             let _ = inj.release_all();
         });
         tx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rapport_session::agent::InputCommand;
+
+    #[test]
+    fn a_closed_gate_stops_remote_input_but_not_releases() {
+        let gate = InputGate::default();
+        let click = InputJob::Cmd(InputCommand::Key {
+            hid_usage: 0x28,
+            down: true,
+        });
+        assert!(gate.admits(&click));
+        let first = gate.close();
+        let second = gate.clone().close();
+        assert!(!gate.admits(&click));
+        assert!(gate.admits(&InputJob::ReleaseAll));
+        assert!(gate.admits(&InputJob::Layout(Vec::new())));
+        drop(first);
+        assert!(!gate.admits(&click), "still closed by the second guard");
+        drop(second);
+        assert!(gate.admits(&click));
     }
 }

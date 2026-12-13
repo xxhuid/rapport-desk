@@ -14,7 +14,7 @@
 use rapport_crypto::SessionId;
 use rapport_input::DisplayRect;
 use rapport_protocol::Channel;
-use rapport_protocol::v1::{DisplayInfo, ErrorCode, Permission, QualityMode};
+use rapport_protocol::v1::{DisplayInfo, ErrorCode, Permission, QualityMode, TrustOutcome};
 use rapport_session::agent::InputCommand;
 use rapport_session::dev_lan;
 use rapport_session::{AgentAction, AgentSession};
@@ -413,6 +413,14 @@ impl LanSession<'_> {
                     if let Some(m) = &self.media {
                         m.set_quality(mode, q.max_bitrate_kbps);
                         println!("  quality mode: {}", m.quality_mode().as_str_name());
+                    }
+                }
+                // The LAN test has no controller list: nobody can be trusted.
+                AgentAction::TrustRequest { .. } | AgentAction::TrustRemoveSelf => {
+                    for a in self.session.trust_answer(TrustOutcome::TrustNotAllowed) {
+                        if let AgentAction::Send(o) = a {
+                            self.peer.send(o.channel, &o.data).await?;
+                        }
                     }
                 }
                 AgentAction::SessionLost => {
