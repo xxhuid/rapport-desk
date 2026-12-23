@@ -22,6 +22,7 @@ use rtc::peer_connection::configuration::interceptor_registry::{
     CongestionFeedback, configure_congestion_control, register_default_interceptors,
 };
 use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MediaEngine};
+use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::{
     RTCIceCandidate, RTCIceCandidateInit, RTCIceCandidateType, RTCIceServer,
@@ -393,9 +394,17 @@ impl Peer {
             routes: routes.clone(),
             hide_loopback,
         };
+        // An ICE restart opens new sockets and allocates relays anew (design
+        // §12.2): the old allocations may be gone from the server, and the
+        // computer may be on another network. The old path is given up as
+        // the restart begins.
+        let settings = SettingEngineBuilder::new()
+            .with_discard_local_candidates_during_ice_restart(true)
+            .build();
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
                 .with_configuration(config)
+                .with_setting_engine(settings)
                 .with_media_engine(me)
                 .with_interceptor_registry(registry)
                 .with_handler(Arc::new(handler))
@@ -658,12 +667,14 @@ impl Peer {
     }
 
     /// Controller: starts an ICE restart and returns the new offer SDP
-    /// (`docs/protocol.md` §9.1).
+    /// (`docs/protocol.md` §9.1). Its candidates follow as events.
     pub async fn ice_restart_offer(&self) -> Result<String, TransportError> {
         self.require(Role::Controller)?;
         self.pc.restart_ice().await?;
         let offer = self.pc.create_offer(None).await?;
-        let sdp = offer.sdp.clone();
+        // The library still lists the candidates of the sockets that close
+        // with the next line: the agent would only waste checks on them.
+        let sdp = without_candidates(&offer.sdp);
         self.pc.set_local_description(offer).await?;
         Ok(sdp)
     }
@@ -848,6 +859,12 @@ fn cand(c: &RTCIceCandidate) -> Cand {
     }
 }
 
+fn without_candidates(sdp: &str) -> String {
+    sdp.split_inclusive('\n')
+        .filter(|l| !l.starts_with("a=candidate:") && !l.starts_with("a=end-of-candidates"))
+        .collect()
+}
+
 /// TCP/TLS TURN servers bridged per connection; more are ignored.
 const MAX_BRIDGES: usize = 8;
 
@@ -901,6 +918,7 @@ async fn ice_servers(
                 port: t.port,
                 tls,
                 reconnect_interval: crate::turn_bridge::RECONNECT_INTERVAL,
+                sender_idle: crate::turn_bridge::SENDER_IDLE,
                 allow_loopback,
             };
             match TurnBridge::start(dial).await {

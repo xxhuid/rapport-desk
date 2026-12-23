@@ -29,9 +29,10 @@ no-tlsv1_1
 no-dtls
 
 # Quotas: credentials reach anyone the agent answered (security.md 6.2), so
-# never leave these unlimited. Per user: a few allocations are
-# plenty (one per network interface and transport); 20 Mbit/s per session.
-user-quota=10
+# never leave these unlimited. Per user: one allocation per network interface
+# and transport, and again at every ICE restart; those of a broken path stay
+# until they expire (design 12.2). 20 Mbit/s per session.
+user-quota=30
 total-quota=200
 max-bps=2500000
 
