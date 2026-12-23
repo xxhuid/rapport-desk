@@ -12,6 +12,9 @@ pub const RECOVERY_LIMIT: Duration = Duration::from_secs(30);
 pub const AGENT_RECOVERY_LIMIT: Duration = Duration::from_secs(40);
 /// Controller: an ICE restart not answered within this time is sent again.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(4);
+/// The same once an answer came too late in this recovery: signaling is
+/// slow, and a new offer every [`ANSWER_WAIT`] would outrun every answer.
+pub const SLOW_ANSWER_WAIT: Duration = Duration::from_secs(8);
 /// Controller: an answered one gets this long to connect.
 pub const CONNECT_WAIT: Duration = Duration::from_secs(8);
 /// Controller: no two restarts are closer than this, whatever the agent
@@ -35,6 +38,7 @@ pub struct Attempts {
     last: Option<Instant>,
     /// When the next one is due.
     next: Instant,
+    answer_wait: Duration,
 }
 
 impl Attempts {
@@ -44,11 +48,12 @@ impl Attempts {
             made: 0,
             last: None,
             next: started,
+            answer_wait: ANSWER_WAIT,
         }
     }
 
     /// True when the next restart should be sent now: the first at once,
-    /// the next [`ANSWER_WAIT`] later or [`CONNECT_WAIT`] after the answer,
+    /// the next [`ANSWER_WAIT`] (or [`SLOW_ANSWER_WAIT`]) later or [`CONNECT_WAIT`] after the answer,
     /// until [`RECOVERY_LIMIT`] (design §12.3).
     pub fn due(&mut self, now: Instant) -> bool {
         if self.expired(now) || now < self.next {
@@ -56,7 +61,7 @@ impl Attempts {
         }
         self.made += 1;
         self.last = Some(now);
-        self.next = now + ANSWER_WAIT;
+        self.next = now + self.answer_wait;
         true
     }
 
@@ -67,9 +72,11 @@ impl Attempts {
 
     /// The last attempt cannot succeed (its answer came too late to be
     /// applied): the next one is due at once, but never within
-    /// [`MIN_ATTEMPT_INTERVAL`] of the last.
+    /// [`MIN_ATTEMPT_INTERVAL`] of the last. From then on answers get more
+    /// time.
     pub fn retry_now(&mut self, now: Instant) {
         self.next = self.last.map_or(now, |t| t + MIN_ATTEMPT_INTERVAL);
+        self.answer_wait = SLOW_ANSWER_WAIT;
     }
 
     pub fn made(&self) -> u32 {
@@ -165,6 +172,44 @@ mod tests {
             assert!(!a.due(t), "{ms}");
         }
         assert!(a.due(t0 + secs(4)));
+    }
+
+    /// When a recovery succeeds whose answers all arrive `delay` after their
+    /// offers. As WebRTC does it, an answer is applied to the latest offer
+    /// if that has none yet, and only connects if it belongs to it.
+    fn recovered_after(delay: Duration) -> Option<Duration> {
+        let t0 = Instant::now();
+        let mut a = Attempts::new(t0);
+        let mut offers: Vec<Instant> = Vec::new();
+        let mut arrived = 0;
+        let mut waiting = false;
+        for ms in (0..30_000).step_by(100) {
+            let now = t0 + Duration::from_millis(ms);
+            if offers.get(arrived).is_some_and(|t| *t + delay <= now) {
+                arrived += 1;
+                if !std::mem::take(&mut waiting) {
+                    a.retry_now(now);
+                } else if arrived == offers.len() {
+                    return Some(now - t0);
+                } else {
+                    a.answered(now);
+                }
+            }
+            if a.due(now) {
+                offers.push(now);
+                waiting = true;
+            }
+        }
+        None
+    }
+
+    /// Review of PR #79, finding 1.
+    #[test]
+    fn slow_signaling_does_not_keep_answers_and_offers_apart() {
+        for ms in [500, 3900, 4100, 5000, 6000, 7000, 7900] {
+            let t = recovered_after(Duration::from_millis(ms));
+            assert!(t.is_some(), "answers after {ms} ms");
+        }
     }
 
     #[test]
