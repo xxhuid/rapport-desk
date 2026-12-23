@@ -996,6 +996,7 @@ impl Incoming {
                 return Ok(());
             }
         };
+        live.session.restart_accepted();
         let fingerprint = match live.peer.local_fingerprint().await {
             Ok(f) => f,
             Err(_) => return Err(End::new(EndReason::Error, ErrorCode::Internal)),
@@ -1250,6 +1251,15 @@ impl Incoming {
                     Err(_) => Some(self.fingerprint_mismatch("DTLS certificate does not match")),
                 }
             }
+            // The end of an ICE restart (design §12.12); not if the next one
+            // already began. The DTLS session is still the verified one.
+            Event::Connected => {
+                if !live.peer.has_path().await {
+                    return None;
+                }
+                let actions = live.session.reconnected(Instant::now());
+                self.run_actions(live, actions).await
+            }
             // Nothing from the data channels is processed before the
             // fingerprint checked out; a little is kept for afterwards.
             Event::Data { channel, data } if !live.verified => {
@@ -1277,6 +1287,7 @@ impl Incoming {
             // ICE may recover; the session heartbeat decides (3 s).
             Event::Disconnected => {
                 tracing::debug!("session {:?}: connection interrupted", self.id);
+                live.session.end_grace();
                 None
             }
             _ => None,
@@ -1428,6 +1439,9 @@ impl Incoming {
                     // that is down; the session itself stays.
                     live.media = None;
                     live.interrupted_at = Some(Instant::now());
+                    // The restart comes over signaling, which may have
+                    // broken too (design §12.4).
+                    self.signal.probe();
                     tracing::info!("session {:?}: connection interrupted, waiting", self.id);
                     let _ = self
                         .manager

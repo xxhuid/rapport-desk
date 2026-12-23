@@ -78,8 +78,8 @@ impl Restarter {
         self.attempts.is_some()
     }
 
-    /// Sends the next ICE restart offer if one is due (every 8 s, at most 3;
-    /// design §5.2 step 5). `Ok(true)`: one went out.
+    /// Sends the next ICE restart offer if one is due (design §12.3).
+    /// `Ok(true)`: ICE was restarted, tell the session layer.
     pub async fn tick(
         &mut self,
         now: Instant,
@@ -211,11 +211,13 @@ impl Restarter {
                     // Not the error text: it may quote the SDP. No offer
                     // pending: an earlier answer, perhaps a late one, was
                     // applied to the latest offer, whose own answer cannot be
-                    // applied now. The next attempt goes out at once.
+                    // applied now. The next attempt goes out without waiting.
                     tracing::debug!("ICE restart answer not applied");
                     if let Some(a) = self.attempts.as_mut() {
-                        a.retry_now();
+                        a.retry_now(Instant::now());
                     }
+                } else if let Some(a) = self.attempts.as_mut() {
+                    a.answered(Instant::now());
                 }
                 Ok(())
             }

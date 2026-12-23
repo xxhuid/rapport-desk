@@ -22,7 +22,7 @@ use rapport_protocol::v1::{
 };
 use thiserror::Error;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -83,6 +83,12 @@ pub struct Timing {
     pub upgrade_retry: Duration,
     /// While waiting for an invite code: how often to look for a new one.
     pub invite_poll: Duration,
+    /// A session message goes out and the server was silent for this long:
+    /// check the connection with a heartbeat of its own (recovery design
+    /// §12.4).
+    pub quiet_before_probe: Duration,
+    /// The server must send something this soon after such a heartbeat.
+    pub probe_answer: Duration,
 }
 
 impl Default for Timing {
@@ -93,6 +99,8 @@ impl Default for Timing {
             stable_after: Duration::from_secs(60),
             upgrade_retry: Duration::from_secs(30 * 60),
             invite_poll: Duration::from_secs(10),
+            quiet_before_probe: Duration::from_secs(5),
+            probe_answer: Duration::from_secs(4),
         }
     }
 }
@@ -158,6 +166,7 @@ pub enum SendError {
 pub struct SignalHandle {
     out: mpsc::Sender<Body>,
     status: watch::Receiver<Status>,
+    probe: Arc<Notify>,
 }
 
 impl SignalHandle {
@@ -169,6 +178,12 @@ impl SignalHandle {
             mpsc::error::TrySendError::Full(_) => SendError::Full,
             mpsc::error::TrySendError::Closed(_) => SendError::Offline,
         })
+    }
+
+    /// A session lost its connection: checks now whether the server still
+    /// answers, instead of at the next heartbeats, and reconnects if not.
+    pub fn probe(&self) {
+        self.probe.notify_one();
     }
 
     pub fn status(&self) -> watch::Receiver<Status> {
@@ -186,6 +201,7 @@ pub fn spawn(
 ) -> (SignalHandle, tokio::task::JoinHandle<()>) {
     let (out_tx, out_rx) = mpsc::channel(OUTGOING_QUEUE);
     let (status_tx, status_rx) = watch::channel(Status::Connecting);
+    let probe = Arc::new(Notify::new());
     let client = Client {
         cfg,
         key,
@@ -193,6 +209,7 @@ pub fn spawn(
         events,
         out: out_rx,
         status: status_tx,
+        probe: probe.clone(),
         previous_id: None,
         sent_invite: None,
     };
@@ -201,6 +218,7 @@ pub fn spawn(
         SignalHandle {
             out: out_tx,
             status: status_rx,
+            probe,
         },
         task,
     )
@@ -234,6 +252,7 @@ struct Client {
     events: mpsc::Sender<SignalEvent>,
     out: mpsc::Receiver<Body>,
     status: watch::Sender<Status>,
+    probe: Arc<Notify>,
     /// The ID before a forced re-registration, to report a change.
     previous_id: Option<String>,
     /// The invite code the last `Register` carried.
@@ -528,11 +547,20 @@ impl Client {
             why,
         };
         let mut last_ack = Instant::now();
+        let mut last_heard = Instant::now();
+        // Set while a probe is unanswered.
+        let mut probe_until: Option<tokio::time::Instant> = None;
+        let timing = self.cfg.timing.clone();
         let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
         loop {
             tokio::select! {
                 frame = ws.next() => {
-                    let body = match frame_body(frame) {
+                    let body = frame_body(frame);
+                    if body.is_ok() {
+                        last_heard = Instant::now();
+                        probe_until = None;
+                    }
+                    let body = match body {
                         Ok(Some(b)) => b,
                         Ok(None) => continue,
                         Err(e) => return ended(e),
@@ -572,10 +600,28 @@ impl Client {
                         return ended(e);
                     }
                 }
-                msg = self.out.recv() => match msg {
-                    Some(body) => if let Err(e) = send(ws, body).await {
+                () = self.probe.notified(), if probe_until.is_none() => {
+                    if let Err(e) = send(ws, Body::Heartbeat(Heartbeat {})).await {
                         return ended(e);
-                    },
+                    }
+                    probe_until = Some(tokio::time::Instant::now() + timing.probe_answer);
+                }
+                () = sleep_until(probe_until) => {
+                    return ended("no answer to a connection check".into());
+                }
+                msg = self.out.recv() => match msg {
+                    Some(body) => {
+                        // Such as the controller's ICE restart: it must not
+                        // vanish in a dead connection for a minute.
+                        if matches!(body, Body::Peer(_))
+                            && last_heard.elapsed() > timing.quiet_before_probe
+                        {
+                            self.probe.notify_one();
+                        }
+                        if let Err(e) = send(ws, body).await {
+                            return ended(e);
+                        }
+                    }
                     None => {
                         let _ = ws.close(None).await;
                         return Outcome::Shutdown;
@@ -583,6 +629,14 @@ impl Client {
                 },
             }
         }
+    }
+}
+
+/// Never, without a time.
+async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
     }
 }
 

@@ -44,8 +44,9 @@ pub(crate) const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 /// included).
 const MAX_CONNECTIONS: u32 = 10;
 /// Connections one bridge opens within [`DIAL_WINDOW`], all senders
-/// together (design §12.2).
-const MAX_DIALS: usize = 12;
+/// together (design §12.2): the 12 ICE restarts an agent accepts in that
+/// time, and some reconnects.
+const MAX_DIALS: usize = 20;
 const DIAL_WINDOW: Duration = Duration::from_secs(60);
 /// Local senders one bridge serves at a time, each on its own connection:
 /// TURN over TCP ties an allocation to its connection (RFC 6062 §2), so

@@ -727,6 +727,16 @@ impl Peer {
         Ok(())
     }
 
+    /// Whether ICE has a path now. An ICE restart takes it away at once, so
+    /// a `Connected` event still queued from before one is told apart.
+    pub async fn has_path(&self) -> bool {
+        let Some(sctp) = self.pc.sctp().await else {
+            return false;
+        };
+        let ice = sctp.transport().ice_transport();
+        matches!(ice.get_selected_candidate_pair().await, Ok(Some(_)))
+    }
+
     /// The path in use now (design §4.2); `None` before ICE has selected a
     /// candidate pair.
     pub async fn path(&self) -> Option<PathInfo> {
