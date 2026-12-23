@@ -14,8 +14,8 @@
       - outages starting in the Beijing evening peak (20:00-23:00).
 
     Lines used (crates/agent/src/signal/client.rs, crates/agent/src/main.rs):
-      rapport-agent <version>                          agent started
-      shutting down                                    agent stopped
+      rapport-agent <version>[, data directory ...]    agent started
+      shutting down[: <reason>]                        agent stopped
       signaling: online at <url> as <device id>        attempt succeeded
       signaling: <url>: <error>                        attempt failed
       signaling: disconnected from <url> after N s: <why>
@@ -95,7 +95,8 @@ function Test-BeijingPeak([datetime] $utc) {
 # --- Parse ----------------------------------------------------------------
 
 $lineRe     = '^(?<ts>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)\s+(?<lvl>[A-Z]+)\s+(?<msg>.*)$'
-$startRe    = '^rapport-agent \S+$'
+# Since 0.2.0 the line goes on with ", data directory ...".
+$startRe    = '^rapport-agent [^\s,]+(,.*)?$'
 $stopRe     = '^shutting down'
 $onlineRe   = '^signaling: online at (?<url>\S+) as (?<id>\S+)'
 $discRe     = '^signaling: disconnected from (?<url>\S+) after (?<secs>\d+) s: (?<why>.*)$'
@@ -103,10 +104,23 @@ $replacedRe = '^signaling: another connection logged in'
 $failRe     = '^signaling: (?<url>wss?://\S+?): (?<why>.*)$'
 $refusedRe  = '^signaling: (?<url>wss?://\S+) (?<why>requires a newer version|refused the registration.*|does not know this device.*)$'
 
+# A running agent keeps today's file open for writing, which ReadAllLines
+# (FileShare.Read) refuses.
+function Read-LogLines([string] $file) {
+    $fs = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+        ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    $reader = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
+    try {
+        while ($null -ne ($line = $reader.ReadLine())) { $line }
+    } finally {
+        $reader.Dispose()
+    }
+}
+
 $files = Get-LogFiles $Path
 $events = New-Object System.Collections.Generic.List[object]
 foreach ($f in $files) {
-    foreach ($line in [IO.File]::ReadAllLines($f.FullName)) {
+    foreach ($line in (Read-LogLines $f.FullName)) {
         $m = [regex]::Match($line, $lineRe)
         if (-not $m.Success) { continue }
         $ts = [DateTimeOffset]::Parse($m.Groups['ts'].Value, $Inv,

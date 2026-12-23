@@ -116,11 +116,11 @@ pub enum ShellCommand {
     /// The local user ends this session ("Disconnect"; security rule 5).
     EndSession(SessionId),
     /// The answer to the trust prompt for `session`.
-    TrustAnswer {
-        session: SessionId,
-        allow: bool,
-    },
+    TrustAnswer { session: SessionId, allow: bool },
+    /// "Quit" in the tray menu.
     Quit,
+    /// Windows is signing the user out, shutting down or restarting.
+    SessionEnding,
 }
 
 /// The single-instance mutex name (design §8.3): `Local\rapport-agent`, or
