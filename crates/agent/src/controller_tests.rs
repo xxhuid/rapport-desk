@@ -537,6 +537,36 @@ async fn recoverable(local: &Local, agent: &Agent) -> (Connected, LocalSession, 
     (s, c.session, c.recovery)
 }
 
+/// Half a second of what the client does while recovering: the candidates
+/// of the restart, all of them new, go both ways. Everything else that
+/// arrives is dropped.
+async fn exchange_candidates(
+    s: &mut Connected,
+    signal: &mut LocalSession,
+    recovery: &mut Restarter,
+) {
+    let until = tokio::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        tokio::select! {
+            e = s.events.recv() => match e.expect("peer running") {
+                Event::LocalCandidate(c) => {
+                    recovery.on_local_candidate(c, signal).await.unwrap();
+                }
+                Event::GatheringComplete => {
+                    recovery.on_gathering_complete(signal).await.unwrap();
+                }
+                _ => {}
+            },
+            msg = signal.recv() => {
+                let msg = msg.expect("session open");
+                recovery.on_inbound(&s.peer, msg).await.unwrap();
+            }
+            () = tokio::time::sleep_until(until) => break,
+        }
+    }
+    s.seen.clear();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ice_restart_pauses_the_stream_and_the_next_control_message_resumes_it() {
     // Recovery design §5.2 and §5.3: the controller restarts ICE over
@@ -574,10 +604,8 @@ async fn an_ice_restart_pauses_the_stream_and_the_next_control_message_resumes_i
         .await
         .expect("answer accepted");
 
+    exchange_candidates(&mut s, &mut signal, &mut recovery).await;
     // The agent paused (design §5.3 step 1): no more video ...
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    s.seen.clear();
-    while s.events.try_recv().is_ok() {}
     tokio::time::sleep(Duration::from_millis(500)).await;
     let mut late = Vec::new();
     while let Ok(e) = s.events.try_recv() {
@@ -680,9 +708,7 @@ async fn recovery_survives_a_lost_and_a_forged_signaling_message() {
         .await
         .expect("answer accepted");
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    s.seen.clear();
-    while s.events.try_recv().is_ok() {}
+    exchange_candidates(&mut s, &mut signal, &mut recovery).await;
     let o = s
         .session
         .quality(rapport_protocol::v1::QualityMode::QualityAuto);
