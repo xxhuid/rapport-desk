@@ -6,7 +6,8 @@
 
 mod common;
 
-use common::{PASSWORD, Path, To, TurnServer, USER};
+use common::path::{Path, To};
+use common::{PASSWORD, TurnServer, USER};
 use rapport_transport::{Channel, Event, IceCandidate, IceServer, Peer, Role, TransportConfig};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Receiver;
@@ -146,8 +147,13 @@ async fn a_restarted_relay(transport: &str) {
     p.restart().await;
     assert!(
         p.delivers(&Via::Relay, b"after", TIMEOUT).await,
-        "connected through new allocations"
+        "connected again"
     );
+    // Not over a direct path the SDP may have named.
+    for peer in [&p.ctrl, &p.agent] {
+        let path = peer.path().await.expect("a path");
+        assert!(path.relay.is_some(), "through new allocations: {path:?}");
+    }
     p.close().await;
 }
 

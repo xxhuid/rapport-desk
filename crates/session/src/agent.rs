@@ -9,8 +9,8 @@
 //!   peer hangs up, or input permission is revoked.
 
 use crate::cursor::ShapeSender;
-use crate::recovery::{Liveness, RECOVERY_LIMIT};
-use crate::{HeartbeatMonitor, Outgoing, Pinger, SessionError, decode};
+use crate::recovery::{AGENT_RECOVERY_LIMIT, CONTROL_GRACE, Liveness};
+use crate::{FEATURE_INPUT_RESYNC, HeartbeatMonitor, Outgoing, Pinger, SessionError, decode};
 use rapport_input::{LockState, MouseButton, MouseEvent};
 use rapport_protocol::Channel;
 use rapport_protocol::v1::{
@@ -36,10 +36,12 @@ pub enum AgentAction {
     /// No control message for `HEARTBEAT_TIMEOUT` (or ICE failed): stop
     /// streaming and wait for the controller's ICE restart (design §5.3).
     Interrupted,
-    /// A control message arrived again: force a keyframe and stream again.
+    /// A control message arrived again, or ICE reconnected after a restart:
+    /// force a keyframe and stream again.
     Resumed,
-    /// Not recovered within [`RECOVERY_LIMIT`](crate::recovery::RECOVERY_LIMIT):
-    /// the session is over.
+    /// Not recovered within
+    /// [`AGENT_RECOVERY_LIMIT`](crate::recovery::AGENT_RECOVERY_LIMIT): the
+    /// session is over.
     SessionLost,
     /// The controller ended the session (authoritative: it came over DTLS).
     Hangup {
@@ -94,6 +96,12 @@ pub struct AgentSession {
     trust_requests: u8,
     trust_pending: bool,
     input_paused: bool,
+    /// ICE was restarted and has not connected since.
+    restart_pending: bool,
+    /// The controller supports [`FEATURE_INPUT_RESYNC`].
+    input_resync: bool,
+    /// Input is from before the last ICE restart until a `ReleaseAll`.
+    input_stale: bool,
 }
 
 impl AgentSession {
@@ -121,6 +129,9 @@ impl AgentSession {
             trust_requests: 0,
             trust_pending: false,
             input_paused: false,
+            restart_pending: false,
+            input_resync: false,
+            input_stale: false,
         }
     }
 
@@ -172,6 +183,7 @@ impl AgentSession {
         match msg.body {
             Some(Body::SessionHello(hello)) if !self.started => {
                 self.started = true;
+                self.input_resync = hello.features.iter().any(|f| f == FEATURE_INPUT_RESYNC);
                 let preferred = hello.preferred_display_id;
                 if self.displays.iter().any(|d| d.display_id == preferred) {
                     self.active_display = preferred;
@@ -193,7 +205,9 @@ impl AgentSession {
                 seq: p.seq,
                 echo_sent_at_ms: p.sent_at_ms,
             }))),
-            Some(Body::Pong(p)) => self.pinger.on_pong(now, &p),
+            Some(Body::Pong(p)) => {
+                self.pinger.on_pong(now, &p);
+            }
             Some(Body::SelectDisplay(s)) if self.started => {
                 if self.displays.iter().any(|d| d.display_id == s.display_id) {
                     self.active_display = s.display_id;
@@ -243,6 +257,14 @@ impl AgentSession {
             return Err(SessionError::NotStarted);
         }
         let msg: InputMessage = decode(bytes)?;
+        // Keys and clicks that were on their way when the path broke must
+        // not act seconds later (design §12.13).
+        if self.input_stale {
+            if !matches!(msg.body, Some(input_message::Body::ReleaseAll(_))) {
+                return Ok(Vec::new());
+            }
+            self.input_stale = false;
+        }
         // Nothing is injected until the session is back (design §8 item 2),
         // nor while the local user is asked to trust this controller
         // (trusted-devices design §3.3): it must not click "Allow" itself.
@@ -310,7 +332,7 @@ impl AgentSession {
         match self.liveness {
             Liveness::Active if !self.heartbeat.is_alive(now) => out.extend(self.interrupt(now)),
             Liveness::Recovering(since)
-                if now.saturating_duration_since(since) >= RECOVERY_LIMIT =>
+                if now.saturating_duration_since(since) >= AGENT_RECOVERY_LIMIT =>
             {
                 self.liveness = Liveness::Lost;
                 out.push(AgentAction::SessionLost);
@@ -327,7 +349,34 @@ impl AgentSession {
             return Vec::new();
         }
         self.liveness = Liveness::Recovering(now);
+        self.end_grace();
         vec![AgentAction::ReleaseAll, AgentAction::Interrupted]
+    }
+
+    /// The controller's ICE restart was accepted: the old path is gone.
+    pub fn restart_accepted(&mut self) {
+        self.restart_pending = true;
+        self.input_stale = self.input_resync;
+    }
+
+    /// ICE has a path now. After a restart that ends the recovery (design
+    /// §12.12): only the controller could have sent it, sealed. `control`
+    /// may need some seconds more, which count as no new interruption.
+    pub fn reconnected(&mut self, now: Instant) -> Vec<AgentAction> {
+        if !std::mem::take(&mut self.restart_pending) {
+            return Vec::new();
+        }
+        self.heartbeat.grace(now, CONTROL_GRACE);
+        if !self.is_recovering() {
+            return Vec::new();
+        }
+        self.liveness = Liveness::Active;
+        vec![AgentAction::Resumed]
+    }
+
+    /// ICE lost the path: silence counts at once.
+    pub fn end_grace(&mut self) {
+        self.heartbeat.end_grace();
     }
 
     pub fn is_recovering(&self) -> bool {

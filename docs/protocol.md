@@ -194,7 +194,7 @@ PeerEnvelope{ session_id, from_device_id, to_device_id, body(oneof) }
 | `protocol_minor` | `0` | 兼容新增（新字段、新消息），可以互通 |
 | `client_version` | `0.3.2` | 客户端软件版本（SemVer），用于"最低版本"紧急停用 |
 
-另外每端声明一组**特性标记**（`features`，字符串），例如 `video.h264`、`video.av1`、`input.text`、`clipboard.text`、`file.v1`、`auth.opaque`、`auth.spake2`、`auth.device`。特性名的格式为 `类别.名称`，只增不改。
+另外每端声明一组**特性标记**（`features`，字符串），例如 `video.h264`、`video.av1`、`input.text`、`clipboard.text`、`file.v1`、`auth.opaque`、`auth.spake2`、`auth.device`、`input.resync`（9.1）。特性名的格式为 `类别.名称`，只增不改。
 
 ### 5.2 与信令协商
 
@@ -523,7 +523,7 @@ ciphertext = ChaCha20-Poly1305(k_dir, nonce, aad, SealedPayload 的序列化字�
 1. C → A：`SessionHello{features, path_policy, requested_permissions, display_preference}`
 2. A → C：`SessionHelloAck{features, granted_permissions, displays[], active_display_id, restore_token}`
 
-**会话心跳**：双方每 1 秒发 `Ping{seq, sent_at_ms}`，对方立即回 `Pong{seq, echo_sent_at_ms}`。3 秒没收到任何 `control` 消息即判定会话异常，进入第 9 节的恢复流程。
+**会话心跳**：双方每 1 秒发 `Ping{seq, sent_at_ms}`，对方立即回 `Pong{seq, echo_sent_at_ms}`。3 秒没收到任何 `control` 消息即判定会话异常，进入第 9 节的恢复流程。C 另有一条：连续 6 秒没收到自己 `Ping` 的 `Pong`，也判定异常，即使还收得到 A 的其他消息（只有 C → A 不通时，C 只能这样发现）。
 
 **其他消息**
 
@@ -610,7 +610,11 @@ FileCancel{ transfer_id, reason }
   - 对方离线 → 等 `Presence{online}` 后走 9.2。
   - 自己连不上信令 → 本机断网，界面提示，信令恢复后再判断。
 - 重启期间 A 保持会话状态（显示器、画质、权限），**已执行 `ReleaseAll`**。
-- ICE 重启 30 秒内未成功 → 转 9.2。
+- **重试**：C 发出重启后 4 秒没收到应答就再发一次；收到应答后等 8 秒，没连上再发。A 每会话每分钟最多接受 12 次，多的丢弃。
+- **何时算恢复**：重启之后 ICE 重新连上，两端各自立即恢复。没有重启、自己接上的情况：C 收到中断**之后**发出的 `Ping` 的 `Pong`，A 收到任何 `control` 消息。
+- **宽限**：重启恢复后，`control` 可能还要等 SCTP 重传才通，所以 16 秒内收不到消息不算新的中断；收到第一条消息，或 ICE 报告断开、失败，宽限立即结束。
+- **过时的输入**（特性 `input.resync`，C 在 `SessionHello.features` 里声明）：C 在一次用过 ICE 重启的恢复之后，先在 `input` 通道发一条 `ReleaseAll`，再发新的输入；A 接受重启后，丢弃 `input` 通道上的消息，直到收到 `ReleaseAll`。C 没有声明时 A 不丢弃。
+- C 在 30 秒内没恢复 → 转 9.2。A 等 40 秒：两端发现中断的时间可能差几秒，而只有 C 能发起重启。
 
 ### 9.2 恢复令牌
 
@@ -694,7 +698,8 @@ FileCancel{ transfer_id, reason }
 | 握手完成时限 | 10 秒 |
 | 建立阶段无进展 | 60 秒销毁会话 |
 | 设备 ↔ 信令心跳 / TTL | 30 秒 / 90 秒 |
-| 会话心跳 / 超时 | 1 秒 / 3 秒 |
+| 会话心跳 / 超时 | 1 秒 / 3 秒（C 的 `Pong` 超时 6 秒） |
+| 断线恢复 | C 30 秒，A 40 秒 |
 | TURN 凭证有效期 | 10 分钟 |
 | 恢复令牌 | 断线后 10 分钟，进行中每 10 分钟轮换 |
 | 用户确认弹窗 | 30 秒 |

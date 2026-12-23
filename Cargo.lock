@@ -4186,6 +4186,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "rapport-protocol",
+ "rapport-session",
  "rcgen",
  "rtc",
  "rustls",

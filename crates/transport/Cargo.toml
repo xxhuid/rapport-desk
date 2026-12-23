@@ -28,5 +28,6 @@ tracing = "0.1.44"
 webrtc = "0.21.2"
 
 [dev-dependencies]
+rapport-session = { version = "0.2.0", path = "../session" }
 # Test certificates for the TLS bridge tests (already in the tree via webrtc).
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }

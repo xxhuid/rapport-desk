@@ -4,19 +4,28 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// A session that has not recovered this long after the interruption ends
-/// (design §5.2 step 7, §5.3 step 5; protocol §9.1).
+/// Controller: a session that has not recovered this long after the
+/// interruption ends (design §5.2 step 7; protocol §9.1).
 pub const RECOVERY_LIMIT: Duration = Duration::from_secs(30);
-/// Controller: one ICE restart attempt lasts this long before the next.
-pub const ATTEMPT_INTERVAL: Duration = Duration::from_secs(8);
-/// Controller: restart attempts within [`RECOVERY_LIMIT`].
-pub const MAX_ATTEMPTS: u32 = 3;
+/// Agent: the same, longer because the two sides may notice the break some
+/// seconds apart and only the controller can restart ICE (design §12.3).
+pub const AGENT_RECOVERY_LIMIT: Duration = Duration::from_secs(40);
+/// Controller: an ICE restart not answered within this time is sent again.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(4);
+/// Controller: an answered one gets this long to connect.
+pub const CONNECT_WAIT: Duration = Duration::from_secs(8);
+/// Controller: no two restarts are closer than this, whatever the agent
+/// answers.
+pub const MIN_ATTEMPT_INTERVAL: Duration = Duration::from_secs(1);
+/// Both: once ICE connected again after a restart, `control` may stay
+/// blocked this long, until SCTP retransmits what was lost (design §12.12).
+pub const CONTROL_GRACE: Duration = Duration::from_secs(16);
 /// Controller: refresh TURN credentials first when they expire sooner.
 pub const TURN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 /// Controller: how long to wait for refreshed credentials.
 pub const TURN_REFRESH_WAIT: Duration = Duration::from_secs(2);
 /// Agent: restart offers accepted per session per minute (design §5.3).
-pub const AGENT_RESTARTS_PER_MINUTE: usize = 6;
+pub const AGENT_RESTARTS_PER_MINUTE: usize = 12;
 
 /// The controller's restart attempts in one recovery.
 #[derive(Debug)]
@@ -24,6 +33,8 @@ pub struct Attempts {
     started: Instant,
     made: u32,
     last: Option<Instant>,
+    /// When the next one is due.
+    next: Instant,
 }
 
 impl Attempts {
@@ -32,31 +43,33 @@ impl Attempts {
             started,
             made: 0,
             last: None,
+            next: started,
         }
     }
 
     /// True when the next restart should be sent now: the first at once,
-    /// then every [`ATTEMPT_INTERVAL`], at most [`MAX_ATTEMPTS`], never
-    /// after [`RECOVERY_LIMIT`].
+    /// the next [`ANSWER_WAIT`] later or [`CONNECT_WAIT`] after the answer,
+    /// until [`RECOVERY_LIMIT`] (design §12.3).
     pub fn due(&mut self, now: Instant) -> bool {
-        if self.made >= MAX_ATTEMPTS || self.expired(now) {
-            return false;
-        }
-        if self
-            .last
-            .is_some_and(|t| now.saturating_duration_since(t) < ATTEMPT_INTERVAL)
-        {
+        if self.expired(now) || now < self.next {
             return false;
         }
         self.made += 1;
         self.last = Some(now);
+        self.next = now + ANSWER_WAIT;
         true
     }
 
+    /// The answer to the last attempt was applied.
+    pub fn answered(&mut self, now: Instant) {
+        self.next = now + CONNECT_WAIT;
+    }
+
     /// The last attempt cannot succeed (its answer came too late to be
-    /// applied): the next one, if any is left, is due at once.
-    pub fn retry_now(&mut self) {
-        self.last = None;
+    /// applied): the next one is due at once, but never within
+    /// [`MIN_ATTEMPT_INTERVAL`] of the last.
+    pub fn retry_now(&mut self, now: Instant) {
+        self.next = self.last.map_or(now, |t| t + MIN_ATTEMPT_INTERVAL);
     }
 
     pub fn made(&self) -> u32 {
@@ -109,18 +122,49 @@ pub(crate) enum Liveness {
 mod tests {
     use super::*;
 
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
     #[test]
-    fn three_attempts_eight_seconds_apart_within_thirty() {
+    fn unanswered_attempts_repeat_every_four_seconds_for_thirty() {
+        let t0 = Instant::now();
+        let mut a = Attempts::new(t0);
+        let made: Vec<u64> = (0..60).filter(|s| a.due(t0 + secs(*s))).collect();
+        assert_eq!(made, [0, 4, 8, 12, 16, 20, 24, 28]);
+        assert_eq!(a.made(), 8);
+        // The agent accepts them all.
+        assert!(made.len() <= AGENT_RESTARTS_PER_MINUTE);
+        assert!(!a.expired(t0 + secs(29)));
+        assert!(a.expired(t0 + RECOVERY_LIMIT));
+    }
+
+    #[test]
+    fn an_answered_attempt_gets_eight_seconds_to_connect() {
         let t0 = Instant::now();
         let mut a = Attempts::new(t0);
         assert!(a.due(t0));
-        assert!(!a.due(t0 + Duration::from_secs(7)));
-        assert!(a.due(t0 + Duration::from_secs(8)));
-        assert!(a.due(t0 + Duration::from_secs(16)));
-        assert_eq!(a.made(), 3);
-        assert!(!a.due(t0 + Duration::from_secs(24)));
-        assert!(!a.expired(t0 + Duration::from_secs(29)));
-        assert!(a.expired(t0 + RECOVERY_LIMIT));
+        a.answered(t0 + secs(1));
+        assert!(!a.due(t0 + secs(8)));
+        assert!(a.due(t0 + secs(9)));
+        // The next one is unanswered again.
+        assert!(!a.due(t0 + secs(12)));
+        assert!(a.due(t0 + secs(13)));
+    }
+
+    #[test]
+    fn answers_that_cannot_be_applied_do_not_cause_a_flood() {
+        let t0 = Instant::now();
+        let mut a = Attempts::new(t0);
+        assert!(a.due(t0));
+        a.retry_now(t0 + secs(3));
+        assert!(a.due(t0 + secs(3)));
+        for ms in [0, 10, 500, 999] {
+            let t = t0 + secs(3) + Duration::from_millis(ms);
+            a.retry_now(t);
+            assert!(!a.due(t), "{ms}");
+        }
+        assert!(a.due(t0 + secs(4)));
     }
 
     #[test]
@@ -132,16 +176,16 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_accepts_six_restarts_a_minute() {
+    fn the_agent_accepts_twelve_restarts_a_minute() {
         let t0 = Instant::now();
         let mut g = RestartGate::default();
-        for i in 0..6 {
-            assert!(g.allow(t0 + Duration::from_secs(i)), "{i}");
+        for i in 0..12 {
+            assert!(g.allow(t0 + secs(i)), "{i}");
         }
-        assert!(!g.allow(t0 + Duration::from_secs(10)));
-        assert!(!g.allow(t0 + Duration::from_secs(59)));
+        assert!(!g.allow(t0 + secs(12)));
+        assert!(!g.allow(t0 + secs(59)));
         // The first one ages out.
-        assert!(g.allow(t0 + Duration::from_secs(60)));
-        assert!(!g.allow(t0 + Duration::from_secs(60)));
+        assert!(g.allow(t0 + secs(60)));
+        assert!(!g.allow(t0 + secs(60)));
     }
 }
