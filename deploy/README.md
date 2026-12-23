@@ -15,7 +15,7 @@ coturn（中继，以后部署）：优化线路 VPS（第 13 节）
 - 大陆经**优化线路 VPS 上的入口**（nginx 或 Caddy）转发到核心（大陆到优化线路实测晚高峰约 145 ms、1% 丢包；到普通线路 16–20%）。入口不保存任何状态，第 11 节**必做**。
 - 两台 VPS 不要搞反：第 1–7 节在**普通线路 VPS** 上做，第 11 节在**优化线路 VPS** 上做。
 
-**不在本次范围**（2.13 其余部分，以后再做）：完整的主机加固自动化（fail2ban、自动安全更新、chrony、SSH 只用密钥）、TURN 的 TLS 443（先用 5349）。见第 13.6 节。coturn 中继见第 13 节。
+**不在本次范围**（2.13 其余部分，以后再做）：完整的主机加固自动化（fail2ban、自动安全更新、chrony、SSH 只用密钥）、TURN 的 TLS 443（先用 5349）。见第 13.7 节。coturn 中继见第 13 节。
 
 ## 目录
 
@@ -608,7 +608,19 @@ cd /opt/rapport/src/deploy/signal && sudo docker compose restart signal
 
 然后两台电脑重新连接一次：控制端视频窗口的工具栏会显示当前路径（"直连 · IPv4""中继 · 美国西部 · TLS"等），两边日志里每次路径变化有一行 `path ... -> ...`，每分钟一行 `path summary`。
 
-### 13.6 以后再做
+### 13.6 已经部署过的：把 `user-quota` 改为 30
+
+2026-12-23 起，断线恢复时客户端每次都会重新申请中继，旧的 `user-quota=10` 可能不够用（设计 12.2）。在优化线路 VPS 上执行（会让正在走中继的会话中断一次，挑没人用的时候做）：
+
+```bash
+sudo sed -i 's/^user-quota=.*/user-quota=30/' /srv/rapport-turn/turnserver.conf
+sudo grep '^user-quota' /srv/rapport-turn/turnserver.conf      # 应为 user-quota=30
+sudo ls -l /srv/rapport-turn/turnserver.conf                   # 仍应为 -r-------- 65534 65534
+cd /opt/rapport/src/deploy/turn && sudo docker compose up -d --force-recreate turn
+sudo docker compose logs --tail 30 turn
+```
+
+### 13.7 以后再做
 
 - TURN 的 TLS 改用 443：443 已被入口占用，需要在前面加一个按 SNI 分流的四层代理（nginx `stream`），或者给 TURN 另一个 IP。先用 5349，被干扰再改（设计 3.5）。
 - 主机加固（`security.md` 6.3）：SSH 只用密钥、禁止 root 密码登录、`fail2ban`、`unattended-upgrades`、chrony。

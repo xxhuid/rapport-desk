@@ -138,6 +138,7 @@ fn tcp_dial(port: u16) -> Dial {
         port,
         tls: None,
         reconnect_interval: Duration::ZERO,
+        sender_idle: SENDER_IDLE,
         allow_loopback: true,
     }
 }
@@ -251,6 +252,67 @@ async fn senders_beyond_the_limit_are_ignored() {
     late.send_to(&stun(0), bridge.local).await.unwrap();
     let again = tokio::time::timeout(Duration::from_millis(500), server.accept()).await;
     assert!(again.is_err(), "no connection for a fifth sender");
+}
+
+/// A sender that fell silent makes room; one in use never does.
+#[tokio::test]
+async fn a_new_sender_replaces_one_that_fell_silent() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut dial = tcp_dial(server.local_addr().unwrap().port());
+    dial.sender_idle = Duration::from_millis(600);
+    let bridge = TurnBridge::start(dial).await.unwrap();
+    let mut open = Vec::new();
+    for _ in 0..MAX_SENDERS {
+        let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        s.send_to(&stun(0), bridge.local).await.unwrap();
+        let (mut conn, _) = server.accept().await.unwrap();
+        read_exact(&mut conn, STUN_HEADER).await;
+        open.push((s, conn));
+    }
+    // All but the first stay in use.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for (s, conn) in &mut open[1..] {
+            s.send_to(&stun(0), bridge.local).await.unwrap();
+            read_exact(conn, STUN_HEADER).await;
+        }
+    }
+    let late = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    late.send_to(&stun(0), bridge.local).await.unwrap();
+    let (mut conn, _) = tokio::time::timeout(Duration::from_secs(5), server.accept())
+        .await
+        .expect("the new sender's connection")
+        .unwrap();
+    read_exact(&mut conn, STUN_HEADER).await;
+    // The silent one's connection is closed, the others still work.
+    let mut b = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(5), open[0].1.read(&mut b))
+        .await
+        .expect("closed in time")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+    for (s, conn) in &mut open[1..] {
+        s.send_to(&stun(0), bridge.local).await.unwrap();
+        read_exact(conn, STUN_HEADER).await;
+    }
+    // Everyone is in use now: no room for another.
+    let sixth = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sixth.send_to(&stun(0), bridge.local).await.unwrap();
+    let again = tokio::time::timeout(Duration::from_millis(200), server.accept()).await;
+    assert!(again.is_err(), "no connection while all are in use");
+}
+
+#[test]
+fn a_bridge_opens_few_connections_a_minute() {
+    let t0 = Instant::now();
+    let mut g = DialGate::default();
+    for i in 0..MAX_DIALS {
+        assert!(g.allow(t0 + Duration::from_secs(i as u64)), "{i}");
+    }
+    assert!(!g.allow(t0 + Duration::from_secs(59)));
+    // The first one ages out.
+    assert!(g.allow(t0 + DIAL_WINDOW));
+    assert!(!g.allow(t0 + DIAL_WINDOW));
 }
 
 #[test]
@@ -385,6 +447,7 @@ async fn tls_bridge(port: u16, client: Arc<rustls::ClientConfig>) -> TurnBridge 
         port,
         tls: Some(client),
         reconnect_interval: Duration::ZERO,
+        sender_idle: SENDER_IDLE,
         allow_loopback: true,
     })
     .await
