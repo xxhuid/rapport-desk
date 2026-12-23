@@ -537,14 +537,46 @@ async fn recoverable(local: &Local, agent: &Agent) -> (Connected, LocalSession, 
     (s, c.session, c.recovery)
 }
 
+/// What the client does while recovering: the candidates of the restart,
+/// all of them new, go both ways. Until video flows again.
+async fn reconnect(s: &mut Connected, signal: &mut LocalSession, recovery: &mut Restarter) {
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut held = std::mem::take(&mut s.seen).into_iter();
+    loop {
+        let e = match held.next() {
+            Some(e) => e,
+            None => tokio::select! {
+                e = s.events.recv() => e.expect("peer running"),
+                msg = signal.recv() => {
+                    let msg = msg.expect("session open");
+                    recovery.on_inbound(&s.peer, msg).await.unwrap();
+                    continue;
+                }
+                () = tokio::time::sleep_until(until) => panic!("no video in time"),
+            },
+        };
+        match e {
+            Event::LocalCandidate(c) => {
+                recovery.on_local_candidate(c, signal).await.unwrap();
+            }
+            Event::GatheringComplete => {
+                recovery.on_gathering_complete(signal).await.unwrap();
+            }
+            Event::VideoFrame { .. } => return,
+            _ => {}
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_ice_restart_pauses_the_stream_and_the_next_control_message_resumes_it() {
+async fn an_ice_restart_pauses_the_stream_until_ice_connects_again() {
     // Recovery design §5.2 and §5.3: the controller restarts ICE over
     // sealed signaling; the agent answers with the same certificate.
     let (agent, url) = Agent::start(true).await;
     let local = Local::start(&url).await;
     let (mut s, mut signal, mut recovery) = recoverable(&local, &agent).await;
 
+    s.seen.clear();
     recovery.begin(Instant::now());
     assert!(
         recovery
@@ -552,7 +584,7 @@ async fn an_ice_restart_pauses_the_stream_and_the_next_control_message_resumes_i
             .await
             .unwrap()
     );
-    // Not again before 8 s.
+    // Not again while the answer is awaited.
     assert!(
         !recovery
             .tick(Instant::now(), &s.peer, &mut signal)
@@ -574,25 +606,21 @@ async fn an_ice_restart_pauses_the_stream_and_the_next_control_message_resumes_i
         .await
         .expect("answer accepted");
 
-    // The agent paused (design §5.3 step 1): no more video ...
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    s.seen.clear();
-    while s.events.try_recv().is_ok() {}
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let mut late = Vec::new();
-    while let Ok(e) = s.events.try_recv() {
-        late.push(e);
+    // The agent paused (design §5.3 step 1): no video, once the frames on
+    // their way arrived. The candidates wait until then.
+    let quiet = tokio::time::Instant::now() + Duration::from_millis(500);
+    let until = quiet + Duration::from_millis(500);
+    while let Ok(e) = tokio::time::timeout_at(until, s.events.recv()).await {
+        match e.expect("peer running") {
+            Event::VideoFrame { .. } => assert!(
+                tokio::time::Instant::now() < quiet,
+                "video while interrupted"
+            ),
+            e => s.seen.push(e),
+        }
     }
-    assert!(
-        !late.iter().any(|e| matches!(e, Event::VideoFrame { .. })),
-        "video while interrupted"
-    );
-    // ... until the next control message.
-    let o = s
-        .session
-        .quality(rapport_protocol::v1::QualityMode::QualityAuto);
-    s.peer.send(o.channel, &o.data).await.unwrap();
-    s.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+    // It streams again as ICE connects, without a control message (§12.12).
+    reconnect(&mut s, &mut signal, &mut recovery).await;
     assert_eq!(recovery.end(), Some(1));
     let ev = agent.audit.events();
     assert!(
@@ -659,6 +687,7 @@ async fn recovery_survives_a_lost_and_a_forged_signaling_message() {
         .await
         .unwrap();
 
+    s.seen.clear();
     recovery.begin(Instant::now());
     assert!(
         recovery
@@ -680,14 +709,15 @@ async fn recovery_survives_a_lost_and_a_forged_signaling_message() {
         .await
         .expect("answer accepted");
 
+    s.seen.retain(|e| !matches!(e, Event::VideoFrame { .. }));
+    // Frames from before the restart: the agent paused as it answered.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    s.seen.clear();
-    while s.events.try_recv().is_ok() {}
-    let o = s
-        .session
-        .quality(rapport_protocol::v1::QualityMode::QualityAuto);
-    s.peer.send(o.channel, &o.data).await.unwrap();
-    s.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+    while let Ok(e) = s.events.try_recv() {
+        if !matches!(e, Event::VideoFrame { .. }) {
+            s.seen.push(e);
+        }
+    }
+    reconnect(&mut s, &mut signal, &mut recovery).await;
     let ev = agent.audit.events();
     assert!(
         !ev.iter()

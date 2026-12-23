@@ -13,7 +13,7 @@
 //! never logs message contents or credentials.
 
 use bytes::{Buf, BytesMut};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
@@ -40,13 +40,23 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// After a connection ends, the next datagram from the same sender opens a
 /// new one at most this often.
 pub(crate) const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
-/// Connections one sender may open in the bridge's lifetime (one per TURN
-/// allocation; reconnects included).
+/// Connections one sender may open (one per TURN allocation; reconnects
+/// included).
 const MAX_CONNECTIONS: u32 = 10;
-/// Local senders one bridge serves, each on its own connection: TURN over
-/// TCP ties an allocation to its connection (RFC 6062 §2), so senders never
-/// share one. Later senders are ignored.
+/// Connections one bridge opens within [`DIAL_WINDOW`], all senders
+/// together (design §12.2): the 12 ICE restarts an agent accepts in that
+/// time, and some reconnects.
+const MAX_DIALS: usize = 20;
+const DIAL_WINDOW: Duration = Duration::from_secs(60);
+/// Local senders one bridge serves at a time, each on its own connection:
+/// TURN over TCP ties an allocation to its connection (RFC 6062 §2), so
+/// senders never share one. Each ICE restart brings a new sender, which
+/// takes the place of one that fell silent (see [`SENDER_IDLE`]).
 const MAX_SENDERS: usize = 4;
+/// A sender keeps its place until it has sent nothing for this long, so
+/// that another program on this computer cannot push out a relay in use
+/// (one carries a packet at least every second).
+pub(crate) const SENDER_IDLE: Duration = Duration::from_secs(10);
 const STUN_HEADER: usize = 20;
 const CHANNEL_HEADER: usize = 4;
 /// Largest message either kind can describe in its 16-bit length.
@@ -188,6 +198,7 @@ pub(crate) struct Dial {
     /// `Some` for TLS.
     pub tls: Option<Arc<rustls::ClientConfig>>,
     pub reconnect_interval: Duration,
+    pub sender_idle: Duration,
     /// Tests only: allow a server on this computer.
     pub allow_loopback: bool,
 }
@@ -273,10 +284,48 @@ struct Sender {
     conn: Option<mpsc::Sender<Vec<u8>>>,
     last_dial: Option<Instant>,
     dials: u32,
+    last_seen: Instant,
+}
+
+/// Makes room for a new sender: the one silent the longest goes, and its
+/// connection with it, if it has been silent for `idle`.
+fn make_room(senders: &mut HashMap<SocketAddr, Sender>, idle: Duration, now: Instant) -> bool {
+    if senders.len() < MAX_SENDERS {
+        return true;
+    }
+    let oldest = senders
+        .iter()
+        .min_by_key(|(_, s)| s.last_seen)
+        .filter(|(_, s)| now.saturating_duration_since(s.last_seen) >= idle)
+        .map(|(a, _)| *a);
+    // Dropping the sender ends its connection task.
+    oldest.is_some_and(|a| senders.remove(&a).is_some())
+}
+
+/// At most [`MAX_DIALS`] connections in any [`DIAL_WINDOW`].
+#[derive(Default)]
+struct DialGate(VecDeque<Instant>);
+
+impl DialGate {
+    fn allow(&mut self, now: Instant) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= DIAL_WINDOW)
+        {
+            self.0.pop_front();
+        }
+        if self.0.len() >= MAX_DIALS {
+            return false;
+        }
+        self.0.push_back(now);
+        true
+    }
 }
 
 async fn run(sock: Arc<UdpSocket>, dial: Dial) {
     let mut senders: HashMap<SocketAddr, Sender> = HashMap::new();
+    let mut gate = DialGate::default();
     let mut warned_full = false;
     // Owned here, so stopping the bridge stops every connection.
     let mut tasks = JoinSet::new();
@@ -299,8 +348,9 @@ async fn run(sock: Arc<UdpSocket>, dial: Dial) {
         let Some(frame) = outgoing_frame(&buf[..n]) else {
             continue;
         };
+        let now = Instant::now();
         if !senders.contains_key(&from) {
-            if senders.len() >= MAX_SENDERS {
+            if !make_room(&mut senders, dial.sender_idle, now) {
                 if !warned_full {
                     warned_full = true;
                     tracing::warn!("TURN bridge: ignoring further local senders");
@@ -313,24 +363,27 @@ async fn run(sock: Arc<UdpSocket>, dial: Dial) {
                     conn: None,
                     last_dial: None,
                     dials: 0,
+                    last_seen: now,
                 },
             );
         }
         let Some(s) = senders.get_mut(&from) else {
             continue;
         };
+        s.last_seen = now;
         if s.conn.as_ref().is_some_and(mpsc::Sender::is_closed) {
             s.conn = None;
         }
         if s.conn.is_none() {
             let allowed = s.dials < MAX_CONNECTIONS
                 && s.last_dial
-                    .is_none_or(|t| t.elapsed() >= dial.reconnect_interval);
+                    .is_none_or(|t| t.elapsed() >= dial.reconnect_interval)
+                && gate.allow(now);
             if !allowed {
                 continue;
             }
             s.dials += 1;
-            s.last_dial = Some(Instant::now());
+            s.last_dial = Some(now);
             let (tx, rx) = mpsc::channel(QUEUE);
             tasks.spawn(connection(dial.clone(), rx, sock.clone(), from));
             s.conn = Some(tx);

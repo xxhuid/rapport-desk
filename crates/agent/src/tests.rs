@@ -56,6 +56,7 @@ pub(crate) fn client_config(urls: &[String]) -> ClientConfig {
             stable_after: Duration::from_secs(60),
             upgrade_retry: Duration::from_secs(3600),
             invite_poll: Duration::from_millis(50),
+            ..Timing::default()
         },
         invite: Arc::new(NoInvite),
     }
@@ -401,6 +402,72 @@ async fn heartbeats_and_reconnect_when_unacknowledged() {
     assert!(start.elapsed() < Duration::from_secs(6));
     log_in(&mut again, 30).await;
     online(&h).await;
+}
+
+async fn ack(ws: &mut ServerWs) {
+    let ack = HeartbeatAck {
+        server_time_s: now_s(),
+    };
+    put(ws, Body::HeartbeatAck(ack)).await;
+}
+
+/// A client that checks its connection quickly, online at a server whose
+/// ordinary heartbeats are 30 s apart.
+async fn probing_client() -> (
+    SignalHandle,
+    mpsc::Receiver<SignalEvent>,
+    mpsc::Receiver<ServerWs>,
+    ServerWs,
+) {
+    let (url, mut conns) = fake_server().await;
+    let mut cfg = client_config(&[url]);
+    cfg.timing.quiet_before_probe = Duration::from_millis(500);
+    cfg.timing.probe_answer = Duration::from_secs(1);
+    let key = Arc::new(IdentityKey::generate().unwrap());
+    let (tx, rx) = mpsc::channel(16);
+    let (h, _task) = spawn(cfg, key, known_ids(), tx);
+    let mut ws = accept(&mut conns).await;
+    log_in(&mut ws, 30).await;
+    online(&h).await;
+    (h, rx, conns, ws)
+}
+
+/// Field test 2026-12-13, 15:01 (recovery design §12.4): a session broke
+/// together with signaling, which was noticed 16 s later.
+#[tokio::test]
+async fn an_unanswered_check_reconnects_and_an_answered_one_does_not() {
+    let (h, _rx, mut conns, mut ws) = probing_client().await;
+    h.probe();
+    assert!(matches!(take(&mut ws).await, Some(Body::Heartbeat(_))));
+    ack(&mut ws).await;
+    let again = tokio::time::timeout(Duration::from_millis(1500), conns.recv()).await;
+    assert!(again.is_err(), "still connected");
+    // Nor any further heartbeat.
+    let more = tokio::time::timeout(Duration::from_millis(10), ws.next()).await;
+    assert!(more.is_err(), "{more:?}");
+
+    h.probe();
+    assert!(matches!(take(&mut ws).await, Some(Body::Heartbeat(_))));
+    let mut again = accept(&mut conns).await;
+    log_in(&mut again, 30).await;
+    online(&h).await;
+}
+
+#[tokio::test]
+async fn a_session_message_after_a_silence_checks_the_connection() {
+    let (h, _rx, mut conns, mut ws) = probing_client().await;
+    let peer = || Body::Peer(PeerEnvelope::default());
+    // The server was just heard: nothing extra.
+    ack(&mut ws).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.send(peer()).unwrap();
+    assert!(matches!(take(&mut ws).await, Some(Body::Peer(_))));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    h.send(peer()).unwrap();
+    assert!(matches!(take(&mut ws).await, Some(Body::Peer(_))));
+    assert!(matches!(take(&mut ws).await, Some(Body::Heartbeat(_))));
+    // Not answered: reconnects.
+    accept(&mut conns).await;
 }
 
 #[tokio::test]

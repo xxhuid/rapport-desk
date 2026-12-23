@@ -450,9 +450,9 @@ pub async fn serve(
     let mut hub = Hub::new(ipc, version, settings);
     keeper.publish();
     tokio::pin!(shutdown);
-    loop {
+    let why = loop {
         tokio::select! {
-            () = &mut shutdown => break,
+            () = &mut shutdown => break "interrupted",
             cmd = next_command(&mut keeper.link) => match cmd {
                 Some(ShellCommand::EndSession(id)) => {
                     manager.end_by_local_user(&id);
@@ -460,11 +460,16 @@ pub async fn serve(
                 Some(ShellCommand::TrustAnswer { session, allow }) => {
                     manager.answer_trust(&session, allow);
                 }
-                Some(ShellCommand::Quit) | None => break,
+                Some(ShellCommand::Quit) => break "quit from the tray menu",
+                Some(ShellCommand::SessionEnding) => {
+                    break "Windows is signing out or shutting down";
+                }
+                // Closed by another program, or never created.
+                None => break "the tray window is gone",
             },
             changed = status.changed() => {
                 if changed.is_err() {
-                    break;
+                    break "the signaling client stopped";
                 }
                 let s = status.borrow_and_update().clone();
                 keeper.on_status(&s);
@@ -482,7 +487,7 @@ pub async fn serve(
                         keeper.notice(n);
                     }
                 }
-                None => break,
+                None => break "the signaling client stopped",
             },
             Some(msg) = manager.next() => manager.on_session(msg),
             Some(l) = next_lockout(&mut lockouts) => {
@@ -525,8 +530,9 @@ pub async fn serve(
             keeper.view.device_id.as_deref(),
             manager.active_info(),
         ));
-    }
-    tracing::info!("shutting down");
+    };
+    // `deploy/tools/agent-log-stats.ps1` looks for "shutting down".
+    tracing::info!("shutting down: {why}");
     manager.shutdown().await;
     audit.stop();
     keeper.view.sessions.clear();

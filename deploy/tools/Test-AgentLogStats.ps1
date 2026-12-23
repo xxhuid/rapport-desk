@@ -87,6 +87,27 @@ try {
     Check 'killed: urls'            $k.ByUrl.Count 2
     Check 'killed: refusal reason'  $k.FailureReasons.ContainsKey('refused the registration: an invite code is required (--invite, or invite_code in agent.toml)') 'True'
 
+    # Lines as written since 0.2.0, in a file the agent still has open.
+    $open = Join-Path $tmp 'open'
+    New-Item -ItemType Directory -Path $open | Out-Null
+    $file = Join-Path $open 'agent-2026-12-13.log'
+    $lines = @(
+        '2026-12-13T00:00:00.000000Z  INFO rapport-agent 0.2.0, data directory D:\Rapport\data\machine (started at sign-in)'
+        '2026-12-13T00:00:01.000000Z  INFO signaling: online at wss://sig.example.com/v1/ws as 111-222-333-44'
+        '2026-12-13T01:00:00.000000Z  INFO shutting down: quit from the tray menu'
+        '2026-12-13T05:00:00.000000Z  INFO rapport-agent 0.2.0, data directory D:\Rapport\data\machine'
+        '2026-12-13T05:00:01.000000Z  INFO signaling: online at wss://sig.example.com/v1/ws as 111-222-333-44'
+    )
+    [IO.File]::WriteAllLines($file, $lines)
+    $writer = New-Object IO.FileStream($file, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    try {
+        $o = & $script -Path $open -PassThru
+    } finally {
+        $writer.Dispose()
+    }
+    Check 'open file: starts'          $o.AgentStarts 2
+    Check 'open file: running seconds' ([int]$o.RunningTime.TotalSeconds) (3600 + 1)
+
     # The printed report runs without errors and names the state.
     $text = (& $script -Path $tmp | Out-String)
     Check 'report: state line' ($text -match 'State at end:\s+OFFLINE') 'True'

@@ -360,9 +360,13 @@ impl Ctx<'_> {
         );
     }
 
-    /// The session layer's `Interrupted` / `Resumed` (design §5.2).
-    async fn on_liveness(&self, e: &ControllerEvent, recovery: &mut Option<Restarter>) {
+    /// The session layer's messages, `Interrupted` and `Resumed` (design
+    /// §5.2); the rest is the caller's.
+    async fn on_recovery(&self, e: &ControllerEvent, recovery: &mut Option<Restarter>) {
         match e {
+            ControllerEvent::Send(o) => {
+                let _ = self.peer.send(o.channel, &o.data).await;
+            }
             ControllerEvent::Interrupted => {
                 tracing::info!("connection interrupted; recovering");
                 if let Some(r) = recovery {
@@ -427,6 +431,13 @@ async fn net_loop(
                             }
                             tracing::info!("connected (DTLS fingerprint verified)");
                         }
+                        // The end of an ICE restart (design §12.12); not if
+                        // the next one already began.
+                        if peer.has_path().await {
+                            for e in session.reconnected(Instant::now()) {
+                                ctx.on_recovery(&e, recovery).await;
+                            }
+                        }
                     }
                     Event::ChannelOpen(Channel::Control) => {
                         let o = session.hello(Instant::now());
@@ -436,9 +447,6 @@ async fn net_loop(
                         let Ok(evs) = session.on_control(Instant::now(), &data) else { continue };
                         for e in evs {
                             match e {
-                                ControllerEvent::Send(o) => {
-                                    let _ = peer.send(o.channel, &o.data).await;
-                                }
                                 ControllerEvent::Ready { displays, active_display: a, granted } => {
                                     active_display = a;
                                     let (w, h) = displays.iter().find(|d| d.display_id == a).map_or((1920, 1080), |d| (d.width, d.height));
@@ -460,8 +468,7 @@ async fn net_loop(
                                 }
                                 ControllerEvent::Hangup { reason } => return Some(hangup_failure(reason)),
                                 ControllerEvent::SessionLost => return Some(Failure::new(Reason::SessionLost)),
-                                e @ (ControllerEvent::Interrupted | ControllerEvent::Resumed) => ctx.on_liveness(&e, recovery).await,
-                                _ => {}
+                                e => ctx.on_recovery(&e, recovery).await,
                             }
                         }
                     }
@@ -501,7 +508,10 @@ async fn net_loop(
                     }
                     // Often back within a second by itself; the heartbeat
                     // decides (design §5.1).
-                    Event::Disconnected => tracing::debug!("ICE disconnected"),
+                    Event::Disconnected => {
+                        tracing::debug!("ICE disconnected");
+                        session.end_grace();
+                    }
                     Event::Failed => {
                         let evs = session.interrupt(Instant::now());
                         if evs.is_empty() && session.recovering_since().is_none() {
@@ -510,7 +520,7 @@ async fn net_loop(
                             return Some(Failure::with(Reason::ConnectionLost, "Failed"));
                         }
                         for e in evs {
-                            ctx.on_liveness(&e, recovery).await;
+                            ctx.on_recovery(&e, recovery).await;
                         }
                     }
                     Event::Closed => {
@@ -589,20 +599,18 @@ async fn net_loop(
             _ = tick.tick() => {
                 for e in session.tick(Instant::now()) {
                     match e {
-                        ControllerEvent::Send(o) => {
-                            let _ = peer.send(o.channel, &o.data).await;
-                        }
                         ControllerEvent::SessionLost => return Some(Failure::new(Reason::SessionLost)),
-                        e @ (ControllerEvent::Interrupted | ControllerEvent::Resumed) => ctx.on_liveness(&e, recovery).await,
-                        _ => {}
+                        e => ctx.on_recovery(&e, recovery).await,
                     }
                 }
                 let now = Instant::now();
                 if let Some(since) = session.recovering_since() {
-                    if let (Some(r), Some(s)) = (recovery.as_mut(), signal.as_mut())
-                        && let Err(e) = r.tick(now, peer, s).await
-                    {
-                        return Some(Failure::with(Reason::Internal, e.to_string()));
+                    if let (Some(r), Some(s)) = (recovery.as_mut(), signal.as_mut()) {
+                        match r.tick(now, peer, s).await {
+                            Ok(true) => session.restart_sent(),
+                            Ok(false) => {}
+                            Err(e) => return Some(Failure::with(Reason::Internal, e.to_string())),
+                        }
                     }
                     if last_rtt.elapsed() >= Duration::from_secs(1) {
                         ctx.recovering(true, now.saturating_duration_since(since));

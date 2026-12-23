@@ -27,6 +27,14 @@ use thiserror::Error;
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// No control message for this long means the session path is broken.
 pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Controller: no answer to its own pings for this long means the agent
+/// does not hear it, even if the agent is still heard (recovery design
+/// §12.5).
+pub const PONG_TIMEOUT: Duration = Duration::from_secs(6);
+/// `SessionHello.features`: the controller sends `ReleaseAll` on `input`
+/// first after a recovery with an ICE restart, so that the agent can tell
+/// input from before the break (recovery design §12.13).
+pub const FEATURE_INPUT_RESYNC: &str = "input.resync";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SessionError {
@@ -70,25 +78,45 @@ pub fn decode<M: Message + Default>(bytes: &[u8]) -> Result<M, SessionError> {
 pub struct HeartbeatMonitor {
     last_seen: Instant,
     timeout: Duration,
+    /// Silence is no sign of a break until then.
+    grace_until: Option<Instant>,
 }
 
 impl HeartbeatMonitor {
     pub fn new(now: Instant) -> Self {
+        Self::with_timeout(now, HEARTBEAT_TIMEOUT)
+    }
+
+    pub fn with_timeout(now: Instant, timeout: Duration) -> Self {
         Self {
             last_seen: now,
-            timeout: HEARTBEAT_TIMEOUT,
+            timeout,
+            grace_until: None,
         }
     }
 
     /// Call on every message received on the `control` channel.
     pub fn on_message(&mut self, now: Instant) {
+        self.grace_until = None;
         if now > self.last_seen {
             self.last_seen = now;
         }
     }
 
+    /// The path is known to be back, but `control` may stay blocked for a
+    /// while (recovery design §12.12): until the next message, at most
+    /// `limit`, silence is accepted.
+    pub fn grace(&mut self, now: Instant, limit: Duration) {
+        self.grace_until = Some(now + limit);
+    }
+
+    pub fn end_grace(&mut self) {
+        self.grace_until = None;
+    }
+
     pub fn is_alive(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.last_seen) < self.timeout
+        self.grace_until.is_some_and(|t| now < t)
+            || now.saturating_duration_since(self.last_seen) < self.timeout
     }
 }
 
@@ -128,12 +156,21 @@ impl Pinger {
         })
     }
 
-    pub fn on_pong(&mut self, now: Instant, pong: &rapport_protocol::v1::Pong) {
+    /// False if it answers no ping of ours.
+    pub fn on_pong(&mut self, now: Instant, pong: &rapport_protocol::v1::Pong) -> bool {
         let sent = pong.echo_sent_at_ms;
         let now_ms = self.ms(now);
-        if pong.seq <= self.seq && sent <= now_ms {
+        let ours = pong.seq <= self.seq && sent <= now_ms;
+        if ours {
             self.rtt = Some(Duration::from_millis(now_ms - sent));
         }
+        ours
+    }
+
+    /// Makes a ping due now and returns its `seq`.
+    pub fn hurry(&mut self, now: Instant) -> u64 {
+        self.next = now;
+        self.seq + 1
     }
 }
 
@@ -151,6 +188,23 @@ mod tests {
         m.on_message(t0 + Duration::from_secs(2));
         assert!(m.is_alive(t0 + Duration::from_millis(4999)));
         assert!(!m.is_alive(t0 + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn grace_lasts_until_the_next_message_or_its_limit() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut m = HeartbeatMonitor::new(t0);
+        m.grace(t0 + s(10), s(16));
+        assert!(m.is_alive(t0 + s(25)));
+        assert!(!m.is_alive(t0 + s(26)));
+        // A message ends it: the usual limit counts again.
+        m.on_message(t0 + s(12));
+        assert!(m.is_alive(t0 + s(14)));
+        assert!(!m.is_alive(t0 + s(15)));
+        m.grace(t0 + s(15), s(16));
+        m.end_grace();
+        assert!(!m.is_alive(t0 + s(15)));
     }
 
     #[test]

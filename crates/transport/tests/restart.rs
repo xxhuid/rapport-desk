@@ -99,9 +99,9 @@ async fn a_restart_keeps_the_connection_and_its_fingerprint() {
         assert_eq!(sdp_fingerprint(&offer).unwrap(), fp, "attempt {attempt}");
         let answer = agent.accept_ice_restart(&offer).await.unwrap();
         ctrl.accept_answer(&answer).await.unwrap();
-        // The library reuses its gathered candidates and puts them in the
-        // restart SDPs; trickled ones, if any, are still exchanged.
-        assert!(offer.contains("a=candidate") && answer.contains("a=candidate"));
+        // New sockets each time: the old candidates are gone, the new ones
+        // are trickled (design §12.2).
+        assert!(!offer.contains("a=candidate") && !answer.contains("a=candidate"));
         pump_quietly(&ctrl, &mut crx, &agent, &mut arx).await;
         round_trip(&ctrl, &mut arx, format!("after {attempt}").as_bytes()).await;
     }
