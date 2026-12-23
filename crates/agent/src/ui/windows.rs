@@ -15,6 +15,7 @@
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, HWND, LPARAM, LRESULT,
@@ -42,10 +43,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowTextW, ShowWindow,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
-    WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_DISABLED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
-    WS_VISIBLE,
+    WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP,
+    WS_SYSMENU, WS_VISIBLE,
 };
 
 use super::UiContext;
@@ -78,6 +79,9 @@ const PROMPT_CLASS: &str = "RapportAgentTrust";
 /// (review of PR #72, H1).
 const PROMPT_ARM_TIMER: usize = 2;
 const PROMPT_ARM_MS: u32 = 1000;
+/// How long the end of the Windows session waits for the agent to stop.
+/// Windows ends a program that takes longer than about 5 seconds.
+const END_SESSION_WAIT: Duration = Duration::from_millis(4500);
 
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -481,6 +485,27 @@ fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     UI.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
+/// Windows is ending the session and may end this process as soon as the
+/// window procedure returns: tells the agent to stop and waits until it has
+/// (sessions hung up, input released, `agent_stopped` in the audit log).
+fn end_session() {
+    let Some(view) = with_ui(|ui| {
+        let _ = ui.ctx.commands.send(ShellCommand::SessionEnding);
+        ui.ctx.view.clone()
+    }) else {
+        return;
+    };
+    let deadline = Instant::now() + END_SESSION_WAIT;
+    // The agent drops its side of the view when it has stopped.
+    while view.has_changed().is_ok() {
+        if Instant::now() >= deadline {
+            tracing::warn!("the agent did not stop before the Windows session ended");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_TIMER if wp == PROMPT_ARM_TIMER => {
@@ -561,6 +586,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if with_ui(|ui| ui.prompt.as_ref().is_some_and(|(_, h)| *h == hwnd)) == Some(true) =>
         {
             with_ui(|ui| ui.answer(hwnd, false));
+            0
+        }
+        // `wp` is 0 when the shutdown was cancelled.
+        WM_ENDSESSION => {
+            if wp != 0 {
+                end_session();
+            }
             0
         }
         WM_DESTROY => {
@@ -832,5 +864,81 @@ pub fn run(ctx: UiContext) {
                 DestroyIcon(i);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::sync::{mpsc, watch};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
+
+    use super::*;
+
+    unsafe extern "system" fn collect(hwnd: HWND, out: LPARAM) -> i32 {
+        // SAFETY: `out` is the vector passed by `windows_of`.
+        unsafe { (*(out as *mut Vec<usize>)).push(hwnd as usize) };
+        1
+    }
+
+    /// Only this test's windows: an installed agent may be running too.
+    fn windows_of(thread: u32) -> Vec<usize> {
+        let mut v: Vec<usize> = Vec::new();
+        // SAFETY: `collect` only uses the vector during the call.
+        unsafe { EnumThreadWindows(thread, Some(collect), &raw mut v as LPARAM) };
+        v
+    }
+
+    #[test]
+    fn end_of_the_windows_session_waits_for_the_agent() {
+        let (commands, mut rx) = mpsc::unbounded_channel();
+        let (view_tx, view) = watch::channel(View::default());
+        let stopped = Arc::new(AtomicBool::new(false));
+        // SAFETY: no preconditions.
+        let ui_thread = unsafe { GetCurrentThreadId() };
+
+        let agent_stopped = stopped.clone();
+        let agent = std::thread::spawn(move || {
+            let first = rx.blocking_recv();
+            std::thread::sleep(Duration::from_millis(300));
+            agent_stopped.store(true, Ordering::SeqCst);
+            drop(view_tx);
+            first
+        });
+        let system = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // The tray window and the indicator.
+            while windows_of(ui_thread).len() < 2 {
+                assert!(Instant::now() < deadline, "no windows");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let windows = windows_of(ui_thread);
+            let send = |wp: WPARAM| {
+                for w in &windows {
+                    // SAFETY: a plain message; a closed window ignores it.
+                    unsafe { SendMessageW(*w as HWND, WM_ENDSESSION, wp, 0) };
+                }
+            };
+            // Cancelled: nothing happens.
+            send(0);
+            std::thread::sleep(Duration::from_millis(400));
+            let early = stopped.load(Ordering::SeqCst);
+            send(1);
+            (early, stopped.load(Ordering::SeqCst))
+        });
+        run(UiContext {
+            commands,
+            view,
+            localizer: rapport_i18n::Localizer::new("en"),
+            logs_dir: Default::default(),
+            config_file: Default::default(),
+            autostart: false,
+            manages_autostart: false,
+        });
+        assert_eq!(agent.join().unwrap(), Some(ShellCommand::SessionEnding));
+        assert_eq!(system.join().unwrap(), (false, true));
     }
 }
