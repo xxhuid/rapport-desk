@@ -179,10 +179,15 @@ impl Agent {
 
     /// Waits for an audit record matching `pred`; returns all so far.
     pub(crate) async fn audited(&self, pred: impl Fn(&AuditEvent) -> bool) -> Vec<AuditEvent> {
+        self.audited_times(1, pred).await
+    }
+
+    /// Waits until `n` audit records match `pred`.
+    async fn audited_times(&self, n: usize, pred: impl Fn(&AuditEvent) -> bool) -> Vec<AuditEvent> {
         let deadline = Instant::now() + WAIT;
         loop {
             let ev = self.audit.events();
-            if ev.iter().any(&pred) {
+            if ev.iter().filter(|e| pred(e)).count() >= n {
                 return ev;
             }
             assert!(
@@ -726,9 +731,11 @@ async fn wrong_passwords_lock_the_controller_out() {
         Err(Refused::Reject(ErrorCode::RateLimited, retry)) => assert!(retry > 60),
         other => panic!("expected RATE_LIMITED, got {:?}", other.err()),
     }
-    // Each wrong password is recorded, then the lockout; the refused
-    // request only counts towards the minute's summary.
-    let ev = agent
+    // The lockout and each wrong password are recorded; the refused
+    // request only counts towards the minute's summary. The last failure
+    // may come after the lockout: an attempt is counted when it begins,
+    // but recorded when the controller hangs up.
+    agent
         .audited(|e| {
             matches!(
                 e,
@@ -739,18 +746,17 @@ async fn wrong_passwords_lock_the_controller_out() {
             )
         })
         .await;
-    let wrong = ev
-        .iter()
-        .filter(|e| {
-            matches!(
-                e,
-                AuditEvent::AuthFailed {
-                    kind: audit::FailKind::Abandoned,
-                    ..
-                }
-            )
-        })
-        .count();
+    let abandoned = |e: &AuditEvent| {
+        matches!(
+            e,
+            AuditEvent::AuthFailed {
+                kind: audit::FailKind::Abandoned,
+                ..
+            }
+        )
+    };
+    let ev = agent.audited_times(MAX_FAILURES as usize, abandoned).await;
+    let wrong = ev.iter().filter(|e| abandoned(e)).count();
     assert_eq!(wrong, MAX_FAILURES as usize);
     assert!(!format!("{ev:?}").contains("wrong password"));
     // Another controller is not affected.
