@@ -8,6 +8,11 @@
 
 listening-port=3478
 tls-listening-port=5349
+# Listen and relay on the public address only. Without these coturn uses
+# every local address, including Docker's bridge (172.17.0.1) and ::1, and
+# hands out relays bound there that nobody outside can reach.
+listening-ip=PUBLIC_IP
+relay-ip=PUBLIC_IP
 # Relay ports: one per allocation. Open the same range in the firewall.
 min-port=49160
 max-port=49359
@@ -20,11 +25,10 @@ use-auth-secret
 # static-auth-secret=...   (appended by the README command; during a key
 # rotation list the new one first and keep the old one on a second line)
 
-# TLS for turns: (TCP 5349). Old protocol versions off.
+# TLS for turns: (TCP 5349). coturn 4.7 allows TLS 1.2 and 1.3 only (the
+# old no-tlsv1 / no-tlsv1_1 options are gone and only cause a warning).
 cert=/certs/fullchain.pem
 pkey=/certs/privkey.pem
-no-tlsv1
-no-tlsv1_1
 # DTLS over UDP is not used by the clients.
 no-dtls
 
