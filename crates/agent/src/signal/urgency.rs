@@ -7,7 +7,7 @@
 //! ordinary, patient pace.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -16,8 +16,12 @@ use tokio::time::Instant;
 /// A sealed message of a session shows for this long that it needs
 /// signaling: a controller tries again every 4 s, at most 8 s.
 const RELAY_WINDOW: Duration = Duration::from_secs(10);
+/// Such messages count only this long after signaling was lost, twice what
+/// a controller spends on a recovery: any program of this user could send
+/// them all day.
+const RELAY_LIMIT: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Urgency {
     /// Sessions controlling this computer that are recovering.
     recovering: AtomicUsize,
@@ -25,21 +29,38 @@ pub(super) struct Urgency {
     /// computer's own controller sessions report no recovery, but their ICE
     /// restarts pass through here.
     relayed: Mutex<Option<Instant>>,
+    /// Since when signaling is lost; `None` while online.
+    offline_since: Mutex<Option<Instant>>,
     changed: Notify,
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Urgency {
+    /// Not online yet.
+    pub fn new() -> Self {
+        Self {
+            recovering: AtomicUsize::new(0),
+            relayed: Mutex::new(None),
+            offline_since: Mutex::new(Some(Instant::now())),
+            changed: Notify::new(),
+        }
+    }
+
     pub fn is_urgent(&self) -> bool {
         self.recovering.load(Ordering::SeqCst) > 0
-            || self
-                .relayed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_some_and(|t| t.elapsed() < RELAY_WINDOW)
+            || (lock(&self.relayed).is_some_and(|t| t.elapsed() < RELAY_WINDOW)
+                && lock(&self.offline_since).is_none_or(|t| t.elapsed() < RELAY_LIMIT))
+    }
+
+    pub fn set_online(&self, online: bool) {
+        *lock(&self.offline_since) = (!online).then(Instant::now);
     }
 
     pub fn relayed(&self) {
-        *self.relayed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        *lock(&self.relayed) = Some(Instant::now());
         self.changed.notify_one();
     }
 
@@ -97,7 +118,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn it_is_urgent_while_any_session_recovers() {
-        let u = Arc::new(Urgency::default());
+        let u = Arc::new(Urgency::new());
         assert!(!u.is_urgent());
         let (a, b) = (Hurry::new(&u), Hurry::new(&u));
         drop(a);
@@ -109,7 +130,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_relayed_message_counts_for_ten_seconds() {
-        let u = Urgency::default();
+        let u = Urgency::new();
         u.relayed();
         tokio::time::advance(S * 9).await;
         assert!(u.is_urgent());
@@ -121,8 +142,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn relayed_messages_count_only_a_minute_after_signaling_was_lost() {
+        let u = Arc::new(Urgency::new());
+        u.set_online(true);
+        tokio::time::advance(S * 1000).await;
+        u.set_online(false);
+        for s in 0..90 {
+            u.relayed();
+            assert_eq!(u.is_urgent(), s < 60, "at {s} s");
+            tokio::time::advance(S).await;
+        }
+        // A session that recovers here is no message: it always counts.
+        let hurry = Hurry::new(&u);
+        assert!(u.is_urgent());
+        drop(hurry);
+        u.set_online(true);
+        u.set_online(false);
+        u.relayed();
+        assert!(u.is_urgent());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_time_limit_shrinks_when_it_becomes_urgent() {
-        let u = Arc::new(Urgency::default());
+        let u = Arc::new(Urgency::new());
         let started = Instant::now();
         let never = std::future::pending::<()>;
         assert_eq!(u.within(S * 10, S * 4, never()).await, None);

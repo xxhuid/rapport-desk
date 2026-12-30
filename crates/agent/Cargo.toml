@@ -80,6 +80,8 @@ sha1 = "0.11.0"
 # The real controller in the end to end tests (task 2.6).
 rapport-controller = { version = "0.2.0", path = "../controller" }
 rapport-signal-server = { version = "0.2.0", path = "../signal-server" }
+# A certificate for the TLS tests, as in rapport-transport.
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }
 tempfile = "3"
 # Paused clock for the IPC timeout tests.
 tokio = { version = "1.54.1", features = ["test-util"] }

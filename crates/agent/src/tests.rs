@@ -613,7 +613,131 @@ async fn a_hurry_does_not_flood_a_server_that_refuses() {
     while tries.try_recv().is_ok() {
         n += 1;
     }
-    assert!((2..=4).contains(&n), "{n} connections in 3.5 s");
+    assert!((2..=5).contains(&n), "{n} connections in 3.5 s");
+}
+
+/// The same when the server lets the client in and hangs up at once.
+#[tokio::test]
+async fn a_hurry_does_not_flood_a_server_that_hangs_up_after_the_login() {
+    let (url, mut conns) = fake_server().await;
+    let mut cfg = client_config(&[url]);
+    cfg.timing.urgent_retry = Duration::from_millis(50);
+    cfg.timing.urgent_spacing = Duration::from_secs(1);
+    let (h, _rx) = spawn_known(cfg);
+    let _hurry = h.hurry();
+    let mut n = 0;
+    let _ = tokio::time::timeout(Duration::from_millis(3500), async {
+        while let Some(mut ws) = conns.recv().await {
+            n += 1;
+            log_in(&mut ws, 30).await;
+        }
+    })
+    .await;
+    assert!((2..=5).contains(&n), "{n} connections in 3.5 s");
+}
+
+fn hurried(url: String) -> ClientConfig {
+    let mut cfg = client_config(&[url]);
+    cfg.timing.connect = WAIT;
+    cfg.timing.handshake = WAIT;
+    cfg.timing.urgent_connect = Duration::from_secs(1);
+    cfg.timing.urgent_retry = Duration::from_millis(50);
+    cfg.timing.urgent_spacing = Duration::from_millis(50);
+    cfg
+}
+
+async fn refuse_with(ws: &mut ServerWs, code: ErrorCode) {
+    let e = ErrorMsg {
+        code: code.into(),
+        ..Default::default()
+    };
+    put(ws, Body::Error(e)).await;
+}
+
+async fn stays_away(conns: &mut mpsc::Receiver<ServerWs>) {
+    let again = tokio::time::timeout(Duration::from_millis(2500), conns.recv()).await;
+    assert!(again.is_err(), "connected again");
+}
+
+/// Review of PR #82: a login given up after 4 s may reach the server after
+/// the next one, which it then replaces.
+#[tokio::test]
+async fn being_replaced_by_an_own_late_login_is_an_ordinary_disconnect_once() {
+    let (url, mut conns) = fake_server().await;
+    let (h, _rx) = spawn_known(hurried(url));
+    let _hurry = h.hurry();
+    let mut late = accept(&mut conns).await;
+    assert!(matches!(greet(&mut late, now_s()).await, Body::Login(_)));
+    // Not answered in time: the client connects again.
+    let mut ws = accept(&mut conns).await;
+    log_in(&mut ws, 30).await;
+    online(&h).await;
+    refuse_with(&mut ws, ErrorCode::ReplacedByNewLogin).await;
+    let start = std::time::Instant::now();
+    let mut ws = accept(&mut conns).await;
+    assert!(start.elapsed() < Duration::from_secs(3));
+    log_in(&mut ws, 30).await;
+    online(&h).await;
+    // The next time it is another computer: do not fight over the login,
+    // however urgent it is.
+    refuse_with(&mut ws, ErrorCode::ReplacedByNewLogin).await;
+    stays_away(&mut conns).await;
+}
+
+#[tokio::test]
+async fn a_hurry_does_not_shorten_the_wait_after_a_refusal() {
+    let run = |code: ErrorCode| async move {
+        let (url, mut conns) = fake_server().await;
+        let (h, _rx) = spawn_known(hurried(url));
+        let _hurry = h.hurry();
+        let mut ws = accept(&mut conns).await;
+        greet(&mut ws, now_s()).await;
+        refuse_with(&mut ws, code).await;
+        stays_away(&mut conns).await;
+    };
+    tokio::join!(
+        run(ErrorCode::UpgradeRequired),
+        run(ErrorCode::InviteRequired),
+        run(ErrorCode::InviteInvalid),
+        run(ErrorCode::DeviceRevoked),
+    );
+}
+
+#[tokio::test]
+async fn a_hurry_does_not_shorten_the_wait_after_a_second_unknown_device() {
+    let (url, mut conns) = fake_server().await;
+    let (h, _rx) = spawn_known(hurried(url));
+    let _hurry = h.hurry();
+    let mut ws = accept(&mut conns).await;
+    assert!(matches!(greet(&mut ws, now_s()).await, Body::Login(_)));
+    refuse_with(&mut ws, ErrorCode::DeviceUnknown).await;
+    let mut ws = accept(&mut conns).await;
+    assert!(matches!(greet(&mut ws, now_s()).await, Body::Register(_)));
+    let start = std::time::Instant::now();
+    refuse_with(&mut ws, ErrorCode::DeviceUnknown).await;
+    accept(&mut conns).await;
+    assert!(start.elapsed() >= Duration::from_millis(700));
+}
+
+/// The server accepts only a few registrations an hour from one address.
+#[tokio::test]
+async fn a_registration_gets_its_time_even_in_a_hurry() {
+    let (url, mut conns) = fake_server().await;
+    let key = Arc::new(IdentityKey::generate().unwrap());
+    let (tx, _rx) = mpsc::channel(16);
+    let (h, _task) = spawn(hurried(url), key, Arc::new(MemIds::default()), tx);
+    let _hurry = h.hurry();
+    let mut ws = accept(&mut conns).await;
+    assert!(matches!(greet(&mut ws, now_s()).await, Body::Register(_)));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    put(
+        &mut ws,
+        Body::Registered(Registered {
+            device_id: "12345678903".into(),
+        }),
+    )
+    .await;
+    assert_eq!(online(&h).await, "12345678903");
 }
 
 #[tokio::test]

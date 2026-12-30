@@ -94,6 +94,10 @@ pub struct Timing {
     /// Then the least time between the starts of two tries that reached a
     /// server: it accepts 60 new connections a minute from one address.
     pub urgent_spacing: Duration,
+    /// How long after its connection opened an unanswered login may still
+    /// take effect: the server waits 10 s for one, and its notice to the
+    /// connection it replaces needs a moment.
+    pub late_login: Duration,
 }
 
 impl Default for Timing {
@@ -110,6 +114,7 @@ impl Default for Timing {
             second_after: Duration::from_secs(1),
             urgent_retry: Duration::from_secs(1),
             urgent_spacing: Duration::from_secs(4),
+            late_login: Duration::from_secs(12),
         }
     }
 }
@@ -223,7 +228,7 @@ pub fn spawn(
     let (out_tx, out_rx) = mpsc::channel(OUTGOING_QUEUE);
     let (status_tx, status_rx) = watch::channel(Status::Connecting);
     let probe = Arc::new(Notify::new());
-    let urgency = Arc::new(Urgency::default());
+    let urgency = Arc::new(Urgency::new());
     let client = Client {
         cfg,
         key,
@@ -235,6 +240,8 @@ pub fn spawn(
         urgency: urgency.clone(),
         previous_id: None,
         sent_invite: None,
+        login_unanswered: false,
+        late_login_until: None,
     };
     let task = tokio::spawn(client.run());
     (
@@ -265,7 +272,9 @@ enum Outcome {
     /// Registration refused for want of a usable invite code.
     Invite(OfflineReason),
     /// Another connection logged in with this device key.
-    Replaced,
+    Replaced {
+        online_for: Duration,
+    },
     Shutdown,
 }
 
@@ -308,6 +317,11 @@ struct Client {
     previous_id: Option<String>,
     /// The invite code the last `Register` carried.
     sent_invite: Option<InviteCode>,
+    /// A `Login` or `Register` went out and no answer came yet.
+    login_unanswered: bool,
+    /// Until then, a login that we gave up may still arrive at the server
+    /// and end the connection we made after it.
+    late_login_until: Option<tokio::time::Instant>,
 }
 
 impl Client {
@@ -383,7 +397,24 @@ impl Client {
                         Pause::None
                     }
                 }
-                Outcome::Replaced => {
+                Outcome::Replaced { online_for }
+                    if self
+                        .late_login_until
+                        .take()
+                        .is_some_and(|t| tokio::time::Instant::now() < t) =>
+                {
+                    // Once only: if it was another computer after all, the
+                    // next time counts.
+                    tracing::info!(
+                        "signaling: disconnected from {ep} after {} s: replaced, probably by our own late login",
+                        online_for.as_secs()
+                    );
+                    self.status
+                        .send_replace(Status::Offline(OfflineReason::Disconnected));
+                    idx = 0;
+                    Pause::Retry(Some(backoff.next(backoff::random_u32())))
+                }
+                Outcome::Replaced { .. } => {
                     tracing::warn!("signaling: another connection logged in with this device key");
                     self.status
                         .send_replace(Status::Offline(OfflineReason::Disconnected));
@@ -523,11 +554,22 @@ impl Client {
 
     async fn log_in(&mut self, mut ws: Ws, endpoint: usize) -> Outcome {
         let ep = self.cfg.endpoints[endpoint].clone();
-        let (patient, hurried) = (self.cfg.timing.handshake, self.cfg.timing.urgent_connect);
+        let patient = self.cfg.timing.handshake;
+        let hurried = if self.ids.device_id().is_some() {
+            self.cfg.timing.urgent_connect
+        } else {
+            // The server accepts few registrations an hour from one address.
+            patient
+        };
+        let opened = tokio::time::Instant::now();
+        self.login_unanswered = false;
         let urgency = self.urgency.clone();
         let done = urgency
             .within(patient, hurried, self.handshake(&mut ws))
             .await;
+        if self.login_unanswered {
+            self.late_login_until = Some(opened + self.cfg.timing.late_login);
+        }
         let (device_id, heartbeat) = match done {
             Some(Ok(v)) => v,
             Some(Err(HandshakeError::Ended(outcome))) => return outcome,
@@ -542,7 +584,10 @@ impl Client {
         };
         tracing::info!("signaling: online at {ep} as {device_id}");
         self.status.send_replace(Status::Online { device_id });
-        self.online(&mut ws, heartbeat).await
+        self.urgency.set_online(true);
+        let outcome = self.online(&mut ws, heartbeat).await;
+        self.urgency.set_online(false);
+        outcome
     }
 
     /// `ServerHello` → `ClientHello` → `Register`/`Login` (§4.1, §4.2).
@@ -605,9 +650,12 @@ impl Client {
                     .unwrap_or_default(),
             }),
         };
+        self.login_unanswered = true;
         send(ws, request).await.map_err(HandshakeError::Failed)?;
+        let answer = recv(ws).await;
+        self.login_unanswered = answer.is_err();
 
-        match recv(ws).await {
+        match answer {
             Ok(Body::LoggedIn(l)) if known.as_deref() == Some(l.device_id.as_str()) => {
                 let s = if l.heartbeat_interval_s == 0 {
                     DEFAULT_HEARTBEAT_S
@@ -695,7 +743,11 @@ impl Client {
                         Body::Presence(p) => SignalEvent::Presence(p),
                         Body::Error(e) if !e.session_id.is_empty() => SignalEvent::SessionError(e),
                         Body::Error(e) => match e.code() {
-                            ErrorCode::ReplacedByNewLogin => return Outcome::Replaced,
+                            ErrorCode::ReplacedByNewLogin => {
+                                return Outcome::Replaced {
+                                    online_for: since.elapsed(),
+                                };
+                            }
                             ErrorCode::DeviceRevoked => return Outcome::Revoked,
                             code => {
                                 tracing::warn!("signaling error {}", code.as_str_name());

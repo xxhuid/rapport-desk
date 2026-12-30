@@ -8,13 +8,13 @@
 //! connections with the same device key.
 
 use std::fmt;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use rapport_protocol::MAX_MESSAGE_BYTES;
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -113,12 +113,20 @@ impl Tracker {
     }
 }
 
-/// One attempt under way.
+/// One attempt under way, in a task of its own: checking a certificate may
+/// block for seconds on Windows, and must not hold up the other attempt.
+/// Dropping it gives it up.
 struct Attempt {
     endpoint: usize,
     started: Instant,
     tracker: Tracker,
-    opening: Pin<Box<dyn Future<Output = Result<Ws, String>> + Send>>,
+    opening: JoinHandle<Result<Ws, String>>,
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        self.opening.abort();
+    }
 }
 
 impl Attempt {
@@ -129,7 +137,7 @@ impl Attempt {
             endpoint,
             started: Instant::now(),
             tracker,
-            opening: Box::pin(async move { open(&ep, &t).await }),
+            opening: tokio::spawn(async move { open(&ep, &t).await }),
         }
     }
 }
@@ -137,7 +145,9 @@ impl Attempt {
 /// The attempt's result, never without one.
 async fn result(slot: &mut Option<Attempt>) -> Result<Ws, String> {
     match slot {
-        Some(a) => (&mut a.opening).await,
+        Some(a) => (&mut a.opening)
+            .await
+            .unwrap_or_else(|_| Err("the attempt was cancelled".into())),
         None => std::future::pending().await,
     }
 }
@@ -256,6 +266,19 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
         .clone()
 }
 
+/// The certificate must be valid for `host`, the name in the address.
+async fn tls_connect(
+    host: &str,
+    tcp: TcpStream,
+    config: Arc<rustls::ClientConfig>,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    let name = ServerName::try_from(host.to_owned()).map_err(|e| e.to_string())?;
+    tokio_rustls::TlsConnector::from(config)
+        .connect(name, tcp)
+        .await
+        .map_err(|e| format!("TLS: {e}"))
+}
+
 async fn open(ep: &Endpoint, tracker: &Tracker) -> Result<Ws, String> {
     let mut req = ep
         .as_str()
@@ -277,19 +300,20 @@ async fn open(ep: &Endpoint, tracker: &Tracker) -> Result<Ws, String> {
     let tcp = TcpStream::connect(&addrs[..])
         .await
         .map_err(|e| e.to_string())?;
+    // From here on the server counts the connection.
+    tracker.lock().enter(if ep.is_tls() {
+        Stage::Tls
+    } else {
+        Stage::WebSocket
+    });
     tcp.set_nodelay(true).map_err(|e| e.to_string())?;
     let stream = if ep.is_tls() {
-        tracker.lock().enter(Stage::Tls);
-        let name = ServerName::try_from(ep.host().to_owned()).map_err(|e| e.to_string())?;
-        let tls = tokio_rustls::TlsConnector::from(tls_config()?)
-            .connect(name, tcp)
-            .await
-            .map_err(|e| format!("TLS: {e}"))?;
+        let tls = tls_connect(ep.host(), tcp, tls_config()?).await?;
+        tracker.lock().enter(Stage::WebSocket);
         MaybeTlsStream::Rustls(tls)
     } else {
         MaybeTlsStream::Plain(tcp)
     };
-    tracker.lock().enter(Stage::WebSocket);
     let (ws, resp) = tokio_tungstenite::client_async_with_config(req, stream, Some(ws_cfg))
         .await
         .map_err(|e| e.to_string())?;
@@ -327,5 +351,62 @@ mod tests {
             p.describe(),
             "DNS 3 ms, TCP 150 ms, TLS 3847 ms, WebSocket 20 ms"
         );
+    }
+
+    /// A TLS server with a certificate of its own for `signal.test`, and a
+    /// client configuration that trusts only it.
+    async fn tls_server() -> (std::net::SocketAddr, Arc<rustls::ClientConfig>) {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cert = rcgen::generate_simple_self_signed(vec!["signal.test".into()]).unwrap();
+        let der = cert.cert.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(der.clone()).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let server = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![der], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                // The client sees the certificate; nothing more is needed.
+                let _ = acceptor.accept(tcp).await;
+            }
+        });
+        (addr, Arc::new(client))
+    }
+
+    #[tokio::test]
+    async fn the_certificate_must_name_the_host_of_the_address() {
+        let (addr, client) = tls_server().await;
+        for (host, ok) in [
+            ("signal.test", true),
+            ("other.test", false),
+            ("127.0.0.1", false),
+        ] {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let r = tls_connect(host, tcp, client.clone()).await;
+            assert_eq!(r.is_ok(), ok, "{host}: {:?}", r.err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_certificate_the_system_does_not_trust_is_refused() {
+        let (addr, _) = tls_server().await;
+        let ep = crate::signal::url::parse(&format!("wss://{addr}/v1/ws")).unwrap();
+        let tracker = Tracker::new();
+        let e = open(&ep, &tracker).await.err().unwrap();
+        assert!(e.starts_with("TLS: "), "{e}");
+        // The upgrade request was never sent.
+        assert_eq!(tracker.lock().stage, Stage::Tls);
     }
 }

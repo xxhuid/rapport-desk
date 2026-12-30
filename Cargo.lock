@@ -3960,6 +3960,7 @@ dependencies = [
  "rapport-session",
  "rapport-signal-server",
  "rapport-transport",
+ "rcgen",
  "rustls",
  "rustls-platform-verifier",
  "serde",
