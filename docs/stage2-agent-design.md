@@ -152,7 +152,7 @@ Disconnected ──连接──▶ Handshaking ──ServerHello/ClientHello─�
   - ID 变了时，在托盘和日志里提示。身份是公钥，ID 只是门牌号，所以这样做不影响安全。
 - `DEVICE_REVOKED`：停止重连，托盘提示。
 - `UPGRADE_REQUIRED` / `PROTOCOL_UNSUPPORTED`：托盘提示更新，之后每 30 分钟才重试一次。
-- `REPLACED_BY_NEW_LOGIN`：有另一个进程用同一把密钥登录了。单实例检查（第 8.3 节）正常情况下能防住这种事，所以按普通断线处理，用最长退避，避免两边来回挤掉对方。
+- `REPLACED_BY_NEW_LOGIN`：有另一个进程用同一把密钥登录了。单实例检查（第 8.3 节）正常情况下能防住这种事，所以按普通断线处理，用最长退避，避免两边来回挤掉对方。例外：刚放弃过一次没有应答的登录时，第一次被顶掉很可能是自己迟到的登录，按平时的退避重连（`stage2-ice-recovery-design.md` 13.12）。
 
 **心跳**
 - 每 `heartbeat_interval_s` 发一次 `Heartbeat`；连续 2 个周期没收到 `HeartbeatAck` 就判定断开（协议 4.3）。
@@ -160,6 +160,7 @@ Disconnected ──连接──▶ Handshaking ──ServerHello/ClientHello─�
 **重连**
 - 地址列表从头到尾轮一遍都失败后才退避：1s、2s、4s…，上限 30s，加 ±20% 随机抖动。
 - 连接保持 60 秒以上后，退避时间清零。
+- 有会话正在恢复时改用更快的方式：两个地址并行、固定等 1 秒（`stage2-ice-recovery-design.md` 13.5）。
 
 **统计**
 - 记录连接成功和断开的次数与原因，写日志，供 T2-9、T2-11 统计。

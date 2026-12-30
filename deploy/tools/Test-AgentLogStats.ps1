@@ -108,6 +108,27 @@ try {
     Check 'open file: starts'          $o.AgentStarts 2
     Check 'open file: running seconds' ([int]$o.RunningTime.TotalSeconds) (3600 + 1)
 
+    # Since the times of each step are logged, too (recovery design 13.6).
+    $timed = Join-Path $tmp 'timed'
+    New-Item -ItemType Directory -Path $timed | Out-Null
+    $lines = @(
+        '2026-12-14T00:00:00.000000Z  INFO rapport-agent 0.2.0, data directory D:\Rapport\data\machine'
+        '2026-12-14T00:00:04.000000Z  INFO signaling: wss://sig.example.com/v1/ws: connect timed out (DNS 3 ms, TCP unfinished after 3997 ms)'
+        '2026-12-14T00:00:05.000000Z  INFO signaling: wss://entry.example.net/v1/ws: connect timed out (DNS 2 ms, TCP 150 ms, TLS unfinished after 3848 ms)'
+        '2026-12-14T00:00:06.000000Z  INFO signaling: wss://sig.example.com/v1/ws: name lookup: No such host is known. (os error 11001) (DNS unfinished after 12 ms)'
+        '2026-12-14T00:00:07.000000Z  INFO signaling: connected to wss://entry.example.net/v1/ws (DNS 3 ms, TCP 151 ms, TLS 302 ms, WebSocket 150 ms)'
+        '2026-12-14T00:00:07.000000Z  INFO signaling: wss://sig.example.com/v1/ws not needed any more (DNS 3 ms, TCP unfinished after 900 ms)'
+        '2026-12-14T00:00:08.000000Z  INFO signaling: online at wss://entry.example.net/v1/ws as 111-222-333-44'
+        '2026-12-14T00:00:10.000000Z  INFO signaling: disconnected from wss://entry.example.net/v1/ws after 2 s: replaced, probably by our own late login'
+    )
+    [IO.File]::WriteAllLines((Join-Path $timed 'agent-2026-12-14.log'), $lines)
+    $t = & $script -Path $timed -PassThru
+    Check 'timed: attempts'     $t.Attempts 4
+    Check 'timed: successes'    $t.Successes 1
+    Check 'timed: disconnects'  $t.Disconnects 1
+    Check 'timed: one reason'   $t.FailureReasons['connect timed out'] 2
+    Check 'timed: other reason' $t.FailureReasons['name lookup: No such host is known. (os error 11001)'] 1
+
     # The printed report runs without errors and names the state.
     $text = (& $script -Path $tmp | Out-String)
     Check 'report: state line' ($text -match 'State at end:\s+OFFLINE') 'True'

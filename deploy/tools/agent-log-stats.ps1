@@ -102,6 +102,9 @@ $onlineRe   = '^signaling: online at (?<url>\S+) as (?<id>\S+)'
 $discRe     = '^signaling: disconnected from (?<url>\S+) after (?<secs>\d+) s: (?<why>.*)$'
 $replacedRe = '^signaling: another connection logged in'
 $failRe     = '^signaling: (?<url>wss?://\S+?): (?<why>.*)$'
+# How long each step of the attempt took: different every time, so not part
+# of the reason.
+$stagesRe   = '\s\((?:DNS|TCP|TLS|WebSocket) [^()]*\)$'
 $refusedRe  = '^signaling: (?<url>wss?://\S+) (?<why>requires a newer version|refused the registration.*|does not know this device.*)$'
 
 # A running agent keeps today's file open for writing, which ReadAllLines
@@ -141,7 +144,7 @@ foreach ($f in $files) {
         } elseif (($mm = [regex]::Match($msg, $refusedRe)).Success) {
             $ev = @{ Kind = 'failed'; Url = $mm.Groups['url'].Value; Why = $mm.Groups['why'].Value }
         } elseif (($mm = [regex]::Match($msg, $failRe)).Success) {
-            $ev = @{ Kind = 'failed'; Url = $mm.Groups['url'].Value; Why = $mm.Groups['why'].Value }
+            $ev = @{ Kind = 'failed'; Url = $mm.Groups['url'].Value; Why = ($mm.Groups['why'].Value -replace $stagesRe, '') }
         } else {
             $ev = @{ Kind = 'other' }
         }

@@ -52,7 +52,7 @@ use crate::auth_store::{CodeUsed, StoredSecondFactor};
 use crate::controllers::{Outcome, RecentControllers};
 use crate::media::quality::NATIVE;
 use crate::media::{DesktopState, MediaEvent, StreamLimits, Subscription};
-use crate::signal::SignalHandle;
+use crate::signal::{Hurry, SignalHandle};
 use rapport_protocol::audit;
 
 type Pk = [u8; PUBLIC_KEY_LEN];
@@ -839,6 +839,7 @@ impl Incoming {
             turn_refresh_sent: None,
             quality: None,
             interrupted_at: None,
+            hurry: None,
         };
         for s in pending {
             if let Err(end) = self.on_live_sealed(&mut live, &s).await {
@@ -1445,6 +1446,7 @@ impl Incoming {
                     // The restart comes over signaling, which may have
                     // broken too (design §12.4).
                     self.signal.probe();
+                    live.hurry = Some(self.signal.hurry());
                     tracing::info!(
                         "session {:?}: connection interrupted ({cause}; {}; {})",
                         self.id,
@@ -1470,6 +1472,7 @@ impl Incoming {
                     }
                     m.request_keyframe();
                     live.media = Some(m);
+                    live.hurry = None;
                     let after = live.interrupted_at.take().map(|t| t.elapsed());
                     tracing::info!(
                         "session {:?}: connection back after {:.1} s",
@@ -1569,6 +1572,8 @@ struct Live {
     /// The controller's latest quality choice, kept for a resumed stream.
     quality: Option<(QualityMode, u32)>,
     interrupted_at: Option<Instant>,
+    /// While recovering: signaling reconnects faster (recovery design §13.5).
+    hurry: Option<Hurry>,
 }
 
 const EARLY_MAX_MESSAGES: usize = 16;
