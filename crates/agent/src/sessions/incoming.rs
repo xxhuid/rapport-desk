@@ -34,6 +34,7 @@ use rapport_session::establish::{
     AgentEstablish, AgentProgress, Failure, FailureKind, SealedChannel, SecondFactor,
     SecondFactorError, check_description,
 };
+use rapport_session::log_limit::LogLimit;
 use rapport_session::path::{PathLog, combined_path};
 use rapport_session::recovery::{RestartGate, TURN_REFRESH_MARGIN};
 use rapport_session::{AgentAction, AgentSession, Cause, Outgoing};
@@ -834,6 +835,7 @@ impl Incoming {
             early: Vec::new(),
             early_bytes: 0,
             path_log: PathLog::new(Instant::now()),
+            dropped: LogLimit::default(),
             restarts: RestartGate::default(),
             turn_expires_at_s,
             turn_refresh_sent: None,
@@ -910,10 +912,12 @@ impl Incoming {
             // Once connected, signaling cannot end the session this way
             // (review of PR #68, finding 3): dropped, genuine ones still open.
             Err(f) if live.channel.tolerates_loss() => {
-                tracing::warn!(
-                    "security: session {:?}: sealed message dropped: {f}",
-                    self.id
-                );
+                if let Some(more) = live.dropped.check(Instant::now(), &f.to_string()) {
+                    tracing::warn!(
+                        "security: session {:?}: sealed message dropped: {f}{more}",
+                        self.id
+                    );
+                }
                 Ok(())
             }
             Err(f) => {
@@ -1540,7 +1544,7 @@ async fn report_path(id: &str, live: &mut Live, now: Instant) {
     let shown = combined_path(&report, live.session.peer_path());
     let mut logged = report.clone();
     (logged.path, logged.relay_region) = (shown.0 as i32, shown.1);
-    for line in live.path_log.record(now, &logged) {
+    for line in live.path_log.record(now, &logged, &path.candidates) {
         tracing::info!("session {id}: {line}");
     }
     let o = live.session.path_report(report);
@@ -1564,6 +1568,8 @@ struct Live {
     early: Vec<(Channel, Vec<u8>)>,
     early_bytes: usize,
     path_log: PathLog,
+    /// For the warnings about sealed messages that do not open.
+    dropped: LogLimit,
     /// ICE restarts accepted in the last minute (design §5.3).
     restarts: RestartGate,
     /// When the relay credentials in use expire (UTC seconds).

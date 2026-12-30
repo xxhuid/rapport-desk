@@ -148,6 +148,8 @@ pub enum PathLogLine {
         from: PathType,
         to: PathType,
         region: String,
+        /// Candidate types of our own side's pair, e.g. `host/prflx`.
+        candidates: String,
     },
     Summary {
         path: PathType,
@@ -161,17 +163,18 @@ pub enum PathLogLine {
 impl std::fmt::Display for PathLogLine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Changed { from, to, region } => write!(
-                f,
-                "path {} -> {}{}",
-                from.as_str_name(),
-                to.as_str_name(),
-                if region.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({region})")
+            Self::Changed {
+                from,
+                to,
+                region,
+                candidates,
+            } => {
+                write!(f, "path {} -> {}", from.as_str_name(), to.as_str_name())?;
+                if !region.is_empty() {
+                    write!(f, " ({region})")?;
                 }
-            ),
+                write!(f, ", candidates {candidates}")
+            }
             Self::Summary {
                 path,
                 region,
@@ -226,8 +229,9 @@ impl PathLog {
         &self.latest
     }
 
-    /// One report of ours (or the combined path); lines to log, if any.
-    pub fn record(&mut self, now: Instant, r: &PathReport) -> Vec<PathLogLine> {
+    /// One report of ours (or the combined path) and the candidate types of
+    /// our pair; lines to log, if any.
+    pub fn record(&mut self, now: Instant, r: &PathReport, candidates: &str) -> Vec<PathLogLine> {
         let mut out = Vec::new();
         let path = PathType::try_from(r.path).unwrap_or(PathType::Unspecified);
         if path != self.current {
@@ -235,6 +239,7 @@ impl PathLog {
                 from: self.current,
                 to: path,
                 region: r.relay_region.clone(),
+                candidates: candidates.to_owned(),
             });
             self.current = path;
         }
@@ -364,33 +369,41 @@ mod tests {
     fn the_log_has_changes_and_a_summary_a_minute() {
         let t0 = Instant::now();
         let mut log = PathLog::new(t0);
-        let lines = log.record(t0, &report(PathType::PathDirectV4, ""));
+        let lines = log.record(t0, &report(PathType::PathDirectV4, ""), "host/srflx");
+        assert_eq!(
+            lines[0].to_string(),
+            "path PATH_TYPE_UNSPECIFIED -> PATH_DIRECT_V4, candidates host/srflx"
+        );
         assert_eq!(
             lines,
             vec![PathLogLine::Changed {
                 from: PathType::Unspecified,
                 to: PathType::PathDirectV4,
-                region: String::new()
+                region: String::new(),
+                candidates: "host/srflx".to_owned(),
             }]
         );
         assert!(
             log.record(
                 t0 + Duration::from_secs(5),
-                &report(PathType::PathDirectV4, "")
+                &report(PathType::PathDirectV4, ""),
+                "host/prflx",
             )
             .is_empty()
         );
         let lines = log.record(
             t0 + Duration::from_secs(10),
             &report(PathType::PathRelayTls, "usw"),
+            "relay/srflx",
         );
         assert_eq!(
             lines[0].to_string(),
-            "path PATH_DIRECT_V4 -> PATH_RELAY_TLS (usw)"
+            "path PATH_DIRECT_V4 -> PATH_RELAY_TLS (usw), candidates relay/srflx"
         );
         let lines = log.record(
             t0 + Duration::from_secs(60),
             &report(PathType::PathRelayTls, "usw"),
+            "relay/srflx",
         );
         assert_eq!(
             lines,

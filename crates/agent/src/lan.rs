@@ -17,6 +17,7 @@ use rapport_protocol::Channel;
 use rapport_protocol::v1::{DisplayInfo, ErrorCode, Permission, QualityMode, TrustOutcome};
 use rapport_session::agent::InputCommand;
 use rapport_session::dev_lan;
+use rapport_session::log_limit::LogLimit;
 use rapport_session::{AgentAction, AgentSession};
 use rapport_transport::{Event, Peer, Role, TransportConfig, sdp_fingerprint};
 use std::net::TcpListener;
@@ -481,6 +482,7 @@ fn spawn_input(displays: &[DisplayInfo]) -> std::sync::mpsc::Sender<InputJob> {
             return;
         };
         inj.set_displays(&rects);
+        let mut failures = LogLimit::default();
         for job in rx {
             let r = match job {
                 InputJob::ReleaseAll => inj.release_all(),
@@ -489,8 +491,10 @@ fn spawn_input(displays: &[DisplayInfo]) -> std::sync::mpsc::Sender<InputJob> {
                 InputJob::Cmd(InputCommand::Mouse(m)) => inj.mouse(m),
                 InputJob::Cmd(InputCommand::SyncLocks(l)) => inj.sync_locks(l),
             };
-            if let Err(e) = r {
-                tracing::warn!("inject: {e}");
+            if let Err(e) = r
+                && let Some(more) = failures.check(Instant::now(), &e.to_string())
+            {
+                tracing::warn!("inject: {e}{more}");
             }
         }
         // Channel closed: the session is over. The injector also releases

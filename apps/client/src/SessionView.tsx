@@ -5,6 +5,7 @@ import {
   disconnect,
   focusVideo,
   onEnded,
+  onInputHeld,
   onRecovering,
   onSecureDesktop,
   onStats,
@@ -59,6 +60,7 @@ export function SessionView({ session, host, viewOnly, onEnded: ended, onClosed 
   const [quality, setQualityMode] = useState<QualityMode>("auto");
   const [secureDesktop, setSecureDesktop] = useState(false);
   const [recovering, setRecovering] = useState<number | null>(null);
+  const [inputHeld, setInputHeld] = useState(false);
   const closing = useRef(false);
 
   useEffect(() => {
@@ -66,6 +68,7 @@ export function SessionView({ session, host, viewOnly, onEnded: ended, onClosed 
       onStats(session, setStats),
       onSecureDesktop(session, setSecureDesktop),
       onRecovering(session, setRecovering),
+      onInputHeld(session, setInputHeld),
       onEnded(session, (f) => {
         if (!closing.current) ended(f);
       }),
@@ -198,6 +201,11 @@ export function SessionView({ session, host, viewOnly, onEnded: ended, onClosed 
         </button>
         {recovering !== null && (
           <Localized id="notice-recovering" vars={{ seconds: recovering }}>
+            <div className="notice" role="status" />
+          </Localized>
+        )}
+        {inputHeld && !viewOnly && recovering === null && (
+          <Localized id="notice-input-held">
             <div className="notice" role="status" />
           </Localized>
         )}

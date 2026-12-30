@@ -55,6 +55,14 @@ impl Urgency {
                 && lock(&self.offline_since).is_none_or(|t| t.elapsed() < RELAY_LIMIT))
     }
 
+    /// How long signaling has been lost, if a session here is waiting for it.
+    pub fn waited(&self) -> Option<Duration> {
+        if self.recovering.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        lock(&self.offline_since).map(|t| t.elapsed())
+    }
+
     pub fn set_online(&self, online: bool) {
         *lock(&self.offline_since) = (!online).then(Instant::now);
     }
@@ -126,6 +134,19 @@ mod tests {
         assert!(u.is_urgent());
         drop(b);
         assert!(!u.is_urgent());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_time_without_signaling_counts_only_for_a_recovering_session() {
+        let u = Arc::new(Urgency::new());
+        u.set_online(true);
+        let h = Hurry::new(&u);
+        assert_eq!(u.waited(), None);
+        u.set_online(false);
+        tokio::time::advance(S * 7).await;
+        assert_eq!(u.waited(), Some(S * 7));
+        drop(h);
+        assert_eq!(u.waited(), None);
     }
 
     #[tokio::test(start_paused = true)]

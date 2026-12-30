@@ -194,6 +194,14 @@ export function onRecovering(
   });
 }
 
+/** True while the connection is up but the remote computer does not answer:
+ * keys, clicks and the wheel are not sent then. */
+export function onInputHeld(session: SessionId, f: (active: boolean) => void): Promise<UnlistenFn> {
+  return listen<{ session: SessionId; active: boolean }>("input-held", (e) => {
+    if (e.payload.session === session) f(e.payload.active);
+  });
+}
+
 /** The session ended by itself (not through `disconnect`). */
 export function onEnded(session: SessionId, f: (failure: Failure) => void): Promise<UnlistenFn> {
   return listen<{ session: SessionId; failure: Failure }>("session-ended", (e) => {

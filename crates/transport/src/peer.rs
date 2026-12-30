@@ -36,6 +36,7 @@ use rtc::statistics::StatsSelector;
 use rtc::statistics::report::{RTCStatsReport, RTCStatsReportEntry};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -137,7 +138,7 @@ impl PeerConnectionEventHandler for Handler {
             && event
                 .candidate
                 .address
-                .parse::<std::net::IpAddr>()
+                .parse::<IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
         {
             return;
@@ -791,22 +792,23 @@ impl Peer {
             .await
             .ok()??;
         let (local, remote) = (pair.local(), pair.remote());
-        let mut l = cand(local);
+        let (mut l, r) = (local_cand(local), cand(remote));
         let mut region = String::new();
         if l.kind == Kind::Relay {
-            let (t, r) = lock(&self.routes)
+            let (t, name) = lock(&self.routes)
                 .relay_of(&local.address, local.port)
                 .cloned()
                 .unwrap_or((RelayTransport::Udp, String::new()));
             l.relay = Some(t);
-            region = r;
+            region = name;
         }
         let rtt = selected_pair_stats(report).map_or(0.0, |p| p.current_round_trip_time);
         Some(PathInfo {
-            path: classify(&l, &cand(remote)),
+            path: classify(&l, &r),
             relay: l.relay,
             relay_region: region,
             rtt_ms: (rtt > 0.0).then(|| (rtt * 1000.0).round() as u32),
+            candidates: format!("{}/{}", l.kind.name(), r.kind.name()),
         })
     }
 
@@ -870,13 +872,27 @@ fn cand(c: &RTCIceCandidate) -> Cand {
     let kind = match c.typ {
         RTCIceCandidateType::Host => Kind::Host,
         RTCIceCandidateType::Relay => Kind::Relay,
-        _ => Kind::Reflexive,
+        RTCIceCandidateType::Prflx => Kind::PeerReflexive,
+        _ => Kind::ServerReflexive,
     };
     Cand {
         kind,
         ip: c.address.parse().ok(),
         relay: None,
     }
+}
+
+/// One of ours. The address of a reflexive candidate is the router's;
+/// packets leave from its base, given as the related address.
+fn local_cand(c: &RTCIceCandidate) -> Cand {
+    let mut l = cand(c);
+    if matches!(l.kind, Kind::ServerReflexive | Kind::PeerReflexive)
+        && let Ok(base) = c.related_address.parse::<IpAddr>()
+        && !base.is_unspecified()
+    {
+        l.ip = Some(base);
+    }
+    l
 }
 
 fn without_candidates(sdp: &str) -> String {
@@ -969,4 +985,32 @@ fn rand_u32() -> u32 {
         .map_or(0, |d| d.as_nanos());
     let mixed = t ^ (u128::from(std::process::id()) << 64);
     (mixed as u32) ^ ((mixed >> 32) as u32) ^ ((mixed >> 64) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn our_reflexive_candidate_counts_by_its_base() {
+        let of = |typ, address: &str, base: &str| RTCIceCandidate {
+            typ,
+            address: address.into(),
+            related_address: base.into(),
+            ..Default::default()
+        };
+        let srflx = of(RTCIceCandidateType::Srflx, "203.0.113.9", "192.168.1.20");
+        let ip = |c: Cand| c.ip.map(|ip| ip.to_string()).unwrap_or_default();
+        assert_eq!(ip(local_cand(&srflx)), "192.168.1.20");
+        // The peer's: we send to the address itself.
+        assert_eq!(ip(cand(&srflx)), "203.0.113.9");
+        // No base known.
+        for base in ["", "0.0.0.0"] {
+            let c = of(RTCIceCandidateType::Srflx, "203.0.113.9", base);
+            assert_eq!(ip(local_cand(&c)), "203.0.113.9");
+        }
+        // A relay candidate's related address is not where it sends from.
+        let relay = of(RTCIceCandidateType::Relay, "198.51.100.7", "192.168.1.20");
+        assert_eq!(ip(local_cand(&relay)), "198.51.100.7");
+    }
 }

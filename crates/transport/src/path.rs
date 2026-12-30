@@ -18,6 +18,9 @@ pub struct PathInfo {
     pub relay_region: String,
     /// ICE round-trip time of the selected pair.
     pub rtt_ms: Option<u32>,
+    /// Types of the selected candidates for the log, ours first, e.g.
+    /// `host/prflx`; no addresses.
+    pub candidates: String,
 }
 
 /// What arrived on the path in use, to tell a broken path from a blocked
@@ -50,14 +53,29 @@ pub struct LinkStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Host,
-    Reflexive,
+    ServerReflexive,
+    PeerReflexive,
     Relay,
+}
+
+impl Kind {
+    /// As in an SDP candidate line.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::ServerReflexive => "srflx",
+            Self::PeerReflexive => "prflx",
+            Self::Relay => "relay",
+        }
+    }
 }
 
 /// One side of the selected candidate pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Cand {
     pub kind: Kind,
+    /// Where packets really go: the peer's address, or our own socket's
+    /// (of a reflexive candidate its base, not the router's address).
     pub ip: Option<IpAddr>,
     /// Our own relay candidates only: how we reach the relay.
     pub relay: Option<RelayTransport>,
@@ -73,8 +91,10 @@ pub(crate) fn classify(local: &Cand, remote: &Cand) -> PathType {
     if local.kind == Kind::Relay || remote.kind == Kind::Relay {
         return PathType::PathRelayUdp;
     }
+    // Whatever the candidate types: a check that arrives before the peer's
+    // candidate makes it peer-reflexive, also on a LAN (§12.6).
     let private = |c: &Cand| c.ip.is_some_and(is_private);
-    if local.kind == Kind::Host && remote.kind == Kind::Host && private(local) && private(remote) {
+    if private(local) && private(remote) {
         return PathType::PathLan;
     }
     if local.ip.is_some_and(|ip| ip.is_ipv6()) {
@@ -179,8 +199,13 @@ mod tests {
         let relay_udp = c(Relay, "198.51.100.7", Some(Udp));
         let host_lan = c(Host, "192.168.1.20", None);
         let host_lan2 = c(Host, "192.168.1.30", None);
-        let srflx = c(Reflexive, "203.0.113.9", None);
-        let srflx6 = c(Reflexive, "2001:db8::9", None);
+        let srflx = c(ServerReflexive, "203.0.113.9", None);
+        let srflx6 = c(ServerReflexive, "2001:db8::9", None);
+        // Our own, by its base; the peer's, seen before its candidate.
+        let srflx_lan = c(ServerReflexive, "192.168.1.20", None);
+        let prflx_lan = c(PeerReflexive, "192.168.1.30", None);
+        let prflx = c(PeerReflexive, "203.0.113.9", None);
+        let relay_lan = c(Relay, "192.168.1.7", None);
         let host6 = c(Host, "2001:db8::10", None);
         let ula = c(Host, "fd12::1", None);
         let ula2 = c(Host, "fd12::2", None);
@@ -194,8 +219,15 @@ mod tests {
             (&srflx, &relay_udp, PathType::PathRelayUdp),
             (&host_lan, &host_lan2, PathType::PathLan),
             (&ula, &ula2, PathType::PathLan),
+            (&host_lan, &prflx_lan, PathType::PathLan),
+            (&srflx_lan, &host_lan2, PathType::PathLan),
+            (&srflx_lan, &prflx_lan, PathType::PathLan),
+            // A relay is one, wherever it stands.
+            (&host_lan, &relay_lan, PathType::PathRelayUdp),
             // One public: not a LAN.
             (&host_lan, &srflx, PathType::PathDirectV4),
+            (&host_lan, &prflx, PathType::PathDirectV4),
+            (&srflx_lan, &prflx, PathType::PathDirectV4),
             (&cgnat, &cgnat2, PathType::PathDirectV4),
             (&srflx, &srflx, PathType::PathDirectV4),
             (&host6, &srflx6, PathType::PathDirectV6),

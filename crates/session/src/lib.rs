@@ -13,6 +13,7 @@ pub mod cursor;
 pub mod dev_lan;
 pub mod establish;
 pub mod liveness;
+pub mod log_limit;
 pub mod path;
 pub mod recovery;
 
