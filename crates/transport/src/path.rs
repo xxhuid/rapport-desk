@@ -2,6 +2,7 @@
 //! and where its relay candidates come from.
 
 use crate::RelayTransport;
+use crate::bitrate::PacketTimes;
 use rapport_protocol::v1::PathType;
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -48,6 +49,8 @@ pub struct LinkStats {
     /// Agent: the loss the controller reported in its latest receiver
     /// report, in 1/1000.
     pub remote_loss_permille: Option<u32>,
+    /// Agent: how long video packets take, once some were reported.
+    pub packet_times: Option<PacketTimes>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

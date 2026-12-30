@@ -129,6 +129,22 @@ try {
     Check 'timed: one reason'   $t.FailureReasons['connect timed out'] 2
     Check 'timed: other reason' $t.FailureReasons['name lookup: No such host is known. (os error 11001)'] 1
 
+    # Repeated failures while a session waits (congestion design, section 6).
+    $repeated = Join-Path $tmp 'repeated'
+    New-Item -ItemType Directory -Path $repeated | Out-Null
+    $lines = @(
+        '2026-12-15T00:00:00.000000Z  INFO rapport-agent 0.2.0, data directory D:\Rapport\data\machine'
+        '2026-12-15T00:00:01.000000Z  INFO signaling: wss://sig.example.com/v1/ws: name lookup: No such host is known. (os error 11001) (DNS unfinished after 12 ms)'
+        '2026-12-15T00:01:01.000000Z  INFO signaling: wss://sig.example.com/v1/ws: name lookup: No such host is known. (os error 11001) (DNS unfinished after 3 ms) (59 more since the last such line)'
+        '2026-12-15T00:01:20.000000Z  INFO signaling: wss://sig.example.com/v1/ws: name lookup: No such host is known. (os error 11001) (18 more since the last such line)'
+        '2026-12-15T00:01:21.000000Z  INFO signaling: online at wss://sig.example.com/v1/ws as 111-222-333-44'
+    )
+    [IO.File]::WriteAllLines((Join-Path $repeated 'agent-2026-12-15.log'), $lines)
+    $p = & $script -Path $repeated -PassThru
+    Check 'repeated: attempts' $p.Attempts 81
+    Check 'repeated: failures' $p.ByUrl[0].Failed 80
+    Check 'repeated: reason'   $p.FailureReasons['name lookup: No such host is known. (os error 11001)'] 80
+
     # The printed report runs without errors and names the state.
     $text = (& $script -Path $tmp | Out-String)
     Check 'report: state line' ($text -match 'State at end:\s+OFFLINE') 'True'

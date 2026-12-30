@@ -69,6 +69,19 @@ impl LogLimit {
         *oldest = new;
         Some(LeftOut(left_out))
     }
+
+    /// What is left out by now, as if the last of each were written: for a
+    /// log that is counted, once no more are expected.
+    pub fn flush(&mut self) -> Vec<(String, LeftOut)> {
+        self.lines
+            .iter_mut()
+            .filter(|l| l.left_out > 0)
+            .map(|l| {
+                let more = std::mem::take(&mut l.left_out) - 1;
+                (l.text.clone(), LeftOut(more))
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -113,6 +126,26 @@ mod tests {
         assert_eq!(l.lines.len(), MAX_LINES);
         // A minute later there is room again, and the count is not lost.
         assert_eq!(l.check(t0 + S * 60, "new"), Some(LeftOut(992)));
+    }
+
+    #[test]
+    fn a_flush_accounts_for_every_line_left_out() {
+        let mut l = LogLimit::default();
+        let t0 = Instant::now();
+        l.check(t0, "once");
+        for s in 0..4 {
+            l.check(t0 + S * s, "often");
+        }
+        l.check(t0, "twice");
+        l.check(t0 + S, "twice");
+        assert_eq!(
+            l.flush(),
+            [
+                ("often".to_owned(), LeftOut(2)),
+                ("twice".to_owned(), LeftOut(0))
+            ]
+        );
+        assert!(l.flush().is_empty());
     }
 
     #[test]

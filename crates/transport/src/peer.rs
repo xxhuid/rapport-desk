@@ -2,6 +2,7 @@
 //! sender-side bandwidth estimate.
 
 use crate::assembler::{Assembler, Output};
+use crate::bitrate::{Limits, RateControl, RateCut};
 use crate::keyframe::KeyframeForwarder;
 use crate::path::{Cand, Kind, LinkStats, PathInfo, Routes, Traffic, classify};
 use crate::turn_bridge::{Dial, TurnBridge, parse_turn_url, platform_tls};
@@ -11,10 +12,7 @@ use crate::{
 };
 use bytes::{Bytes, BytesMut};
 use rtc::data_channel::RTCDataChannelInit;
-use rtc::interceptor::{
-    BandwidthEstimator, EstimatorStats, Gcc, NackGeneratorBuilder, NackResponderBuilder,
-    PacketReport, Registry, Slot,
-};
+use rtc::interceptor::{NackGeneratorBuilder, NackResponderBuilder, Registry, Slot};
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
@@ -37,7 +35,6 @@ use rtc::statistics::report::{RTCStatsReport, RTCStatsReportEntry};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -53,8 +50,6 @@ use webrtc::peer_connection::{
 use webrtc::rtp_transceiver::RtpSender;
 
 const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640034";
-/// Pace at 2.5x the estimate so frame bursts drain quickly (ADR 0001).
-const PACING_FACTOR: f64 = 2.5;
 /// Minimum time between keyframe requests from the controller.
 const PLI_INTERVAL: Duration = Duration::from_millis(300);
 /// While still waiting for a keyframe, ask again this often (the request or
@@ -78,40 +73,6 @@ const EVENT_QUEUE: usize = 1024;
 type ChannelMap = Arc<Mutex<HashMap<Channel, Arc<dyn DataChannel>>>>;
 type SharedRoutes = Arc<Mutex<Routes>>;
 type RemoteVideo = Arc<Mutex<Option<Arc<dyn TrackRemote>>>>;
-
-/// Wraps GCC and publishes its estimate; reports a pacing rate above it.
-struct ReportingEstimator {
-    inner: Gcc,
-    target: Arc<AtomicU64>,
-}
-
-impl ReportingEstimator {
-    fn publish(&self) {
-        self.target
-            .store(self.inner.target_bitrate() as u64, Ordering::Relaxed);
-    }
-}
-
-impl BandwidthEstimator for ReportingEstimator {
-    fn on_reports(&mut self, now: Instant, reports: &[PacketReport]) {
-        self.inner.on_reports(now, reports);
-        self.publish();
-    }
-    fn target_bitrate(&self) -> f64 {
-        // The pacer paces at whatever this returns.
-        self.inner.target_bitrate() * PACING_FACTOR
-    }
-    fn handle_timeout(&mut self, now: Instant) {
-        self.inner.handle_timeout(now);
-        self.publish();
-    }
-    fn poll_timeout(&self) -> Option<Instant> {
-        self.inner.poll_timeout()
-    }
-    fn stats(&self) -> EstimatorStats {
-        self.inner.stats()
-    }
-}
 
 #[derive(Clone)]
 struct Handler {
@@ -306,7 +267,7 @@ pub struct Peer {
     channels: ChannelMap,
     gathered: Arc<Notify>,
     events: mpsc::Sender<Event>,
-    estimate: Arc<AtomicU64>,
+    rate: RateControl,
     video: tokio::sync::Mutex<Option<VideoOut>>,
     remote_video: RemoteVideo,
 }
@@ -319,20 +280,16 @@ impl Peer {
         let (tx, rx) = mpsc::channel(EVENT_QUEUE);
         let mut me = MediaEngine::default();
         me.register_default_codecs()?;
-        let estimate = Arc::new(AtomicU64::new(cfg.initial_bitrate_bps));
+        let rate = RateControl::new(Limits {
+            initial: cfg.initial_bitrate_bps as f64,
+            min: cfg.min_bitrate_bps as f64,
+            max: cfg.max_bitrate_bps as f64,
+        });
         let registry = match cfg.role {
             Role::Agent => {
-                let est = ReportingEstimator {
-                    inner: Gcc::new(
-                        cfg.initial_bitrate_bps as f64,
-                        cfg.min_bitrate_bps as f64,
-                        cfg.max_bitrate_bps as f64,
-                    ),
-                    target: estimate.clone(),
-                };
                 let r = configure_congestion_control(
                     Registry::new(),
-                    est,
+                    rate.estimator(),
                     CongestionFeedback::Twcc,
                     &mut me,
                 )?;
@@ -423,7 +380,7 @@ impl Peer {
                 channels,
                 gathered,
                 events: tx,
-                estimate,
+                rate,
                 video: tokio::sync::Mutex::new(None),
                 remote_video,
             },
@@ -631,6 +588,7 @@ impl Peer {
         }
         let pt =
             v.pt.ok_or_else(|| TransportError::WebRtc("no negotiated video codec".into()))?;
+        self.rate.sent(Instant::now());
         v.track
             .sample_writer(v.ssrc, pt)
             .write_sample(&Sample {
@@ -644,7 +602,19 @@ impl Peer {
 
     /// Agent: current bandwidth estimate in bit/s (the encoder targets ~85 %).
     pub fn bandwidth_estimate_bps(&self) -> u64 {
-        self.estimate.load(Ordering::Relaxed)
+        self.rate.target_bps() as u64
+    }
+
+    /// Agent: the connection is back after a break
+    /// (`docs/stage2-congestion-design.md`). `other_path`: on another kind
+    /// of path; the estimate then starts anew.
+    pub fn path_restarted(&self, other_path: bool) {
+        self.rate.path_restarted(Instant::now(), other_path);
+    }
+
+    /// Agent: why and how the estimate was lowered since the last call.
+    pub fn take_rate_cuts(&self) -> Vec<RateCut> {
+        self.rate.take_cuts()
     }
 
     /// Controller: asks the agent for a keyframe (PLI), e.g. after a decode
@@ -760,6 +730,7 @@ impl Peer {
         let report = self.pc.get_stats(Instant::now(), StatsSelector::None).await;
         let mut s = LinkStats {
             path: self.path_in(&report).await,
+            packet_times: self.rate.times(),
             ..Default::default()
         };
         if let Some(pair) = selected_pair_stats(&report) {

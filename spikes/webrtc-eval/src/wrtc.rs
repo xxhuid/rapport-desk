@@ -5,7 +5,9 @@ use crate::workload::{self, Shared, Workload};
 use anyhow::{Context, Result, anyhow};
 use bytes::{Bytes, BytesMut};
 use rtc::data_channel::RTCDataChannelInit;
-use rtc::interceptor::{BandwidthEstimator, EstimatorStats, Gcc, PacketReport, Registry};
+use rtc::interceptor::Registry;
+use crate::bitrate::{Limits, RateControl};
+use crate::estimator::{Mode, ReportingEstimator};
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::{
@@ -19,7 +21,7 @@ use rtc::rtp_transceiver::rtp_sender::{
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
@@ -32,39 +34,6 @@ use webrtc::peer_connection::{
 };
 
 const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
-
-struct ReportingEstimator {
-    inner: Gcc,
-    target: Arc<AtomicU64>,
-    /// The pacer paces at whatever `target_bitrate` returns. libwebrtc paces
-    /// at 2.5x the estimate so frame bursts drain quickly; webrtc-rs paces at
-    /// 1x. This factor lets the experiment compare both (WRTC_PACING env).
-    pacing_factor: f64,
-}
-impl ReportingEstimator {
-    fn publish(&self) {
-        self.target.store(self.inner.target_bitrate().to_bits(), Ordering::Relaxed);
-    }
-}
-impl BandwidthEstimator for ReportingEstimator {
-    fn on_reports(&mut self, now: Instant, reports: &[PacketReport]) {
-        self.inner.on_reports(now, reports);
-        self.publish();
-    }
-    fn target_bitrate(&self) -> f64 {
-        self.inner.target_bitrate() * self.pacing_factor
-    }
-    fn handle_timeout(&mut self, now: Instant) {
-        self.inner.handle_timeout(now);
-        self.publish();
-    }
-    fn poll_timeout(&self) -> Option<Instant> {
-        self.inner.poll_timeout()
-    }
-    fn stats(&self) -> EstimatorStats {
-        self.inner.stats()
-    }
-}
 
 #[derive(Clone)]
 struct Handler {
@@ -211,12 +180,26 @@ pub async fn run(w: Workload, net: &Netem, rec: Shared) -> Result<()> {
     // ---- Peer A: sender (agent) with send-side congestion control.
     let mut me_a = media_engine()?;
     let target = Arc::new(AtomicU64::new((w.initial_bitrate_bps as f64).to_bits()));
-    let est = ReportingEstimator {
-        inner: Gcc::new(w.initial_bitrate_bps as f64, 300_000.0, w.max_bitrate_bps as f64),
-        target: target.clone(),
-        pacing_factor: std::env::var("WRTC_PACING").ok().and_then(|v| v.parse().ok()).unwrap_or(2.5),
+    let path_changed = Arc::new(AtomicBool::new(false));
+    // EST=product: the code in crates/transport, told that the kind of path
+    // changed; product-same: told that it is the same kind.
+    let product = std::env::var("EST").ok().filter(|v| v.starts_with("product")).map(|v| {
+        let limits =
+            Limits { initial: w.initial_bitrate_bps as f64, min: 300_000.0, max: w.max_bitrate_bps as f64 };
+        (RateControl::new(limits), v == "product")
+    });
+    let reg_a = if let Some((ctl, _)) = &product {
+        configure_congestion_control(Registry::new(), ctl.estimator(), CongestionFeedback::Twcc, &mut me_a)?
+    } else {
+        let mut est = ReportingEstimator::new(
+            (w.initial_bitrate_bps as f64, 300_000.0, w.max_bitrate_bps as f64),
+            Mode::from_env(),
+            target.clone(),
+            path_changed.clone(),
+        );
+        est.pacing_factor = std::env::var("WRTC_PACING").ok().and_then(|v| v.parse().ok()).unwrap_or(2.5);
+        configure_congestion_control(Registry::new(), est, CongestionFeedback::Twcc, &mut me_a)?
     };
-    let reg_a = configure_congestion_control(Registry::new(), est, CongestionFeedback::Twcc, &mut me_a)?;
     let reg_a = register_default_interceptors(reg_a, &mut me_a)?;
     let (ga_tx, mut ga_rx) = mpsc::channel(1);
     let (ca_tx, mut ca_rx) = mpsc::channel(1);
@@ -355,8 +338,21 @@ pub async fn run(w: Workload, net: &Netem, rec: Shared) -> Result<()> {
     let mut next_input = Instant::now();
     while start.elapsed() < w.duration {
         tick.tick().await;
-        let bwe = f64::from_bits(target.load(Ordering::Relaxed));
-        let rate = ((bwe * workload::ENCODER_HEADROOM) as u64).min(w.max_bitrate_bps);
+        let bwe = match &product {
+            Some((ctl, _)) => ctl.target_bps(),
+            None => f64::from_bits(target.load(Ordering::Relaxed)),
+        };
+        let mut rate = ((bwe * workload::ENCODER_HEADROOM) as u64).min(w.max_bitrate_bps);
+        if let Some((at, imp)) = w.change {
+            if start.elapsed() < at {
+                rate = rate.min(w.still_bps);
+            } else if !path_changed.swap(true, Ordering::Relaxed) {
+                net.set_impairment(imp);
+                if let Some((ctl, other)) = &product {
+                    ctl.path_restarted(Instant::now(), *other);
+                }
+            }
+        }
         let frame = workload::make_frame(index, index == 0, rate, w.fps);
         {
             let mut r = rec.lock().unwrap();
@@ -364,6 +360,12 @@ pub async fn run(w: Workload, net: &Netem, rec: Shared) -> Result<()> {
             r.frames_sent += 1;
             r.bytes_sent += frame.len() as u64;
             r.bwe_samples_bps.push((start.elapsed().as_secs_f64(), bwe));
+        }
+        if let Some((ctl, _)) = &product {
+            ctl.sent(Instant::now());
+            for c in ctl.take_cuts() {
+                eprintln!("{:.1} s: {c:?}", start.elapsed().as_secs_f64());
+            }
         }
         track
             .sample_writer(ssrc, pt)

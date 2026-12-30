@@ -20,6 +20,7 @@ use rapport_protocol::v1::{
     ClientHello, ErrorCode, Heartbeat, Login, PeerEnvelope, Presence, Register, SignalMessage,
     TurnCredentials, VersionInfo, peer_envelope, signal_message::Body,
 };
+use rapport_session::log_limit::LogLimit;
 use thiserror::Error;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
@@ -242,6 +243,7 @@ pub fn spawn(
         sent_invite: None,
         login_unanswered: false,
         late_login_until: None,
+        repeated: LogLimit::default(),
     };
     let task = tokio::spawn(client.run());
     (
@@ -322,6 +324,8 @@ struct Client {
     /// Until then, a login that we gave up may still arrive at the server
     /// and end the connection we made after it.
     late_login_until: Option<tokio::time::Instant>,
+    /// Attempts that fail the same way while a session waits.
+    repeated: LogLimit,
 }
 
 impl Client {
@@ -539,7 +543,14 @@ impl Client {
     /// Connects to `endpoints[first]`, or in a hurry to the first of two
     /// that opens, and stays online until that connection ends.
     async fn connect_once(&mut self, first: usize) -> Try {
-        let opening = open_first(&self.cfg.endpoints, first, &self.cfg.timing, &self.urgency).await;
+        let opening = open_first(
+            &self.cfg.endpoints,
+            first,
+            &self.cfg.timing,
+            &self.urgency,
+            &mut self.repeated,
+        )
+        .await;
         let outcome = match opening.ws {
             Some(ws) => self.log_in(ws, opening.endpoint).await,
             None => Outcome::Failed,

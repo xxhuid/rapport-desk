@@ -51,7 +51,11 @@ pub struct Netem {
     pub a_to_b: Arc<DirStats>,
     pub b_to_a: Arc<DirStats>,
     peers: Arc<Mutex<(Option<SocketAddr>, Option<SocketAddr>)>>,
+    imp: SharedImp,
 }
+
+/// The impairment in force; may change while packets flow.
+type SharedImp = Arc<std::sync::Mutex<Impairment>>;
 
 impl Netem {
     pub async fn start(imp: Impairment) -> anyhow::Result<Netem> {
@@ -60,17 +64,24 @@ impl Netem {
         let peers = Arc::new(Mutex::new((None, None)));
         let a_to_b = Arc::new(DirStats::default());
         let b_to_a = Arc::new(DirStats::default());
+        let imp = Arc::new(std::sync::Mutex::new(imp));
         let n = Netem {
             to_b: sock_a.local_addr()?,
             to_a: sock_b.local_addr()?,
             a_to_b: a_to_b.clone(),
             b_to_a: b_to_a.clone(),
             peers: peers.clone(),
+            imp: imp.clone(),
         };
         // A sends into sock_a; forward out of sock_b to B.
-        tokio::spawn(pump(sock_a.clone(), sock_b.clone(), peers.clone(), true, imp, a_to_b));
+        tokio::spawn(pump(sock_a.clone(), sock_b.clone(), peers.clone(), true, imp.clone(), a_to_b));
         tokio::spawn(pump(sock_b, sock_a, peers, false, imp, b_to_a));
         Ok(n)
+    }
+
+    /// The path changes, e.g. from Wi-Fi to a phone hotspot.
+    pub fn set_impairment(&self, imp: Impairment) {
+        *self.imp.lock().unwrap() = imp;
     }
 
     /// Real addresses of the peers, known once they have bound their sockets.
@@ -84,7 +95,7 @@ async fn pump(
     tx: Arc<UdpSocket>,
     peers: Arc<Mutex<(Option<SocketAddr>, Option<SocketAddr>)>>,
     a_to_b: bool,
-    imp: Impairment,
+    shared: SharedImp,
     stats: Arc<DirStats>,
 ) {
     let mut buf = vec![0u8; 2048];
@@ -102,6 +113,7 @@ async fn pump(
         stats.packets.fetch_add(1, Ordering::Relaxed);
         stats.bytes.fetch_add(n as u64, Ordering::Relaxed);
 
+        let imp = *shared.lock().unwrap();
         let mut rng = rand::rng();
         if imp.loss > 0.0 && rng.random::<f64>() < imp.loss {
             stats.dropped_random.fetch_add(1, Ordering::Relaxed);
