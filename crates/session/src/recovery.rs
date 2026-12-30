@@ -20,9 +20,13 @@ pub const CONNECT_WAIT: Duration = Duration::from_secs(8);
 /// Controller: no two restarts are closer than this, whatever the agent
 /// answers.
 pub const MIN_ATTEMPT_INTERVAL: Duration = Duration::from_secs(1);
-/// Both: once ICE connected again after a restart, `control` may stay
-/// blocked this long, until SCTP retransmits what was lost (design §12.12).
-pub const CONTROL_GRACE: Duration = Duration::from_secs(16);
+/// Both: `control` may stay blocked this long while something arrives on
+/// the path, until SCTP retransmits what was lost (design §12.12, §13.3).
+/// Not longer: those bytes are not authenticated.
+pub const CONTROL_STALL_LIMIT: Duration = Duration::from_secs(16);
+/// Both: after this many recoveries in a row that brought no message, the
+/// next interruption ends the session (design §13.4).
+pub const MAX_EMPTY_RECOVERIES: u32 = 3;
 /// Controller: refresh TURN credentials first when they expire sooner.
 pub const TURN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 /// Controller: how long to wait for refreshed credentials.

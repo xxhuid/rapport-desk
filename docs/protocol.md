@@ -523,7 +523,19 @@ ciphertext = ChaCha20-Poly1305(k_dir, nonce, aad, SealedPayload 的序列化字�
 1. C → A：`SessionHello{features, path_policy, requested_permissions, display_preference}`
 2. A → C：`SessionHelloAck{features, granted_permissions, displays[], active_display_id, restore_token}`
 
-**会话心跳**：双方每 1 秒发 `Ping{seq, sent_at_ms}`，对方立即回 `Pong{seq, echo_sent_at_ms}`。3 秒没收到任何 `control` 消息即判定会话异常，进入第 9 节的恢复流程。C 另有一条：连续 6 秒没收到自己 `Ping` 的 `Pong`，也判定异常，即使还收得到 A 的其他消息（只有 C → A 不通时，C 只能这样发现）。
+**会话心跳**：双方每 1 秒发 `Ping{seq, sent_at_ms}`，对方立即回 `Pong{seq, echo_sent_at_ms}`。
+
+**中断判断**：`control` 可靠、有序，丢包时会停住好几秒，所以不能只凭它没有消息就算断线。两端各自看本端的计数，满足任一条即判定会话中断，进入第 9 节的恢复流程：
+
+| 谁 | 条件 |
+|---|---|
+| C、A | 当前路径上 3 秒没有收到任何字节 |
+| C | 6 秒没收到自己 `Ping` 的 `Pong`，并且 6 秒没有 ICE 连通性检查的应答（只有 C → A 不通时，C 只能这样发现） |
+| C | 有字节，但 16 秒没收到自己 `Ping` 的 `Pong` |
+| A | 有字节，但 16 秒没收到任何 `control` 消息 |
+| C、A | ICE 报告 `Failed`：立即中断 |
+
+收到的字节没有经过认证，只能用来推迟判断，最多 16 秒。
 
 **其他消息**
 
@@ -564,7 +576,7 @@ MouseButton{ button, down }                # LEFT/RIGHT/MIDDLE/BACK/FORWARD
 MouseWheel{ delta_x, delta_y }             # 单位 1/120 格（Windows WHEEL_DELTA），支持高精度触控板
 ```
 
-**释放所有键**：`ReleaseAll{}`。C 在窗口失焦时发送；A 在**会话心跳中断、通道关闭、权限收回**时自动执行，不等 C 发送（防止 Ctrl/Shift 卡住）。
+**释放所有键**：`ReleaseAll{}`。C 在窗口失焦时发送；A 在**会话中断、通道关闭、权限收回**时，以及 **3 秒没收到任何 `control` 或 `input` 消息**时自动执行，不等 C 发送（防止 Ctrl/Shift 卡住）。后一种情况可能只是丢包，画面不停，也不进入恢复。
 
 **扩展**：`TouchEvent`、`PenEvent` 预留 `oneof` 编号 20–29。
 
@@ -605,14 +617,15 @@ FileCancel{ transfer_id, reason }
 
 ### 9.1 ICE 重启
 
-- 会话心跳中断后，C 查对方在信令上的状态：
+- 会话中断（8.2）后，C 查对方在信令上的状态：
   - 对方在线 → C 发 `Sealed{IceRestart{sdp, dtls_fingerprint}}`，A 回 `Sealed{Answer}`，交换新候选；DTLS 证书不变时指纹不变。
   - 对方离线 → 等 `Presence{online}` 后走 9.2。
   - 自己连不上信令 → 本机断网，界面提示，信令恢复后再判断。
 - 重启期间 A 保持会话状态（显示器、画质、权限），**已执行 `ReleaseAll`**。
 - **重试**：C 发出重启后 4 秒没收到应答就再发一次；收到应答后等 8 秒，没连上再发。一次恢复中若发现应答迟到（对不上最新的请求），之后改为 8 秒没收到应答才重发。A 每会话每分钟最多接受 12 次，多的丢弃。
-- **何时算恢复**：重启之后 ICE 重新连上，两端各自立即恢复。没有重启、自己接上的情况：C 收到中断**之后**发出的 `Ping` 的 `Pong`，A 收到任何 `control` 消息。
-- **宽限**：重启恢复后，`control` 可能还要等 SCTP 重传才通，所以 16 秒内收不到消息不算新的中断；收到第一条消息，或 ICE 报告断开、失败，宽限立即结束。
+- **何时算恢复**：重启之后 ICE 重新连上，两端各自立即恢复。没有重启、自己接上的情况：C 收到中断**之后**发出的 `Ping` 的 `Pong`；A 收到任何 `control` 消息，或因完全没有字节而中断后又收到字节。
+- **恢复之后**：8.2 的各项时间从头计算。`control` 可能还要等 SCTP 重传才通，由 8.2 的 16 秒覆盖。
+- **空恢复**：重启恢复之后，还没收到对方的消息（C 看 `Pong`，A 看任何 `control` 消息）就又中断，算一次空恢复；收到就清零。连续 3 次空恢复后再中断，直接结束会话。A 因 C 发起重启而进入的中断不计入。
 - **过时的输入**（特性 `input.resync`，C 在 `SessionHello.features` 里声明）：C 在一次用过 ICE 重启的恢复之后，先在 `input` 通道发一条 `ReleaseAll`，再发新的输入；A 接受重启后，丢弃 `input` 通道上的消息，直到收到 `ReleaseAll`。C 没有声明时 A 不丢弃。
 - C 在 30 秒内没恢复 → 转 9.2。A 等 40 秒：两端发现中断的时间可能差几秒，而只有 C 能发起重启。
 
@@ -698,7 +711,10 @@ FileCancel{ transfer_id, reason }
 | 握手完成时限 | 10 秒 |
 | 建立阶段无进展 | 60 秒销毁会话 |
 | 设备 ↔ 信令心跳 / TTL | 30 秒 / 90 秒 |
-| 会话心跳 / 超时 | 1 秒 / 3 秒（C 的 `Pong` 超时 6 秒） |
+| 会话心跳 | 1 秒 |
+| 会话中断判断（8.2） | 没有字节 3 秒；C 没有 `Pong` 和检查应答 6 秒；有字节没有消息 16 秒 |
+| A 没有消息时抬起按键（8.3） | 3 秒 |
+| 空恢复上限（9.1） | 连续 3 次 |
 | 断线恢复 | C 30 秒，A 40 秒 |
 | TURN 凭证有效期 | 10 分钟 |
 | 恢复令牌 | 断线后 10 分钟，进行中每 10 分钟轮换 |

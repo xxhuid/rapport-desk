@@ -14,7 +14,7 @@ mod path;
 mod peer;
 mod turn_bridge;
 
-pub use path::{LinkStats, PathInfo};
+pub use path::{LinkStats, PathInfo, Traffic};
 pub use turn_bridge::RelayTransport;
 
 pub use peer::Peer;

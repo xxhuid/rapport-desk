@@ -609,13 +609,15 @@ impl Manager {
                     if used_input {
                         used.push(audit::Grant::Input);
                     }
+                    let duration_s = now_s().saturating_sub(since);
+                    tracing::info!("session {session:?}: ended after {duration_s} s: {reason:?}");
                     note(
                         &*self.deps.audit,
                         audit::Event::SessionEnded {
                             session: session_hex(&session),
                             controller: e.peer,
                             reason: reason.audit(),
-                            duration_s: now_s().saturating_sub(since),
+                            duration_s,
                             used,
                         },
                     );

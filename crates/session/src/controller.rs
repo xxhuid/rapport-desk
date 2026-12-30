@@ -2,11 +2,10 @@
 //! and notices, and encoding of the user's keyboard and mouse input.
 
 use crate::cursor::ShapeCache;
+use crate::liveness::{Cause, Silence, Watch};
 use crate::path::{ReportTimer, check_path_report, report_message};
-use crate::recovery::{CONTROL_GRACE, Liveness, RECOVERY_LIMIT};
-use crate::{
-    FEATURE_INPUT_RESYNC, HeartbeatMonitor, Outgoing, PONG_TIMEOUT, Pinger, SessionError, decode,
-};
+use crate::recovery::{Liveness, RECOVERY_LIMIT};
+use crate::{FEATURE_INPUT_RESYNC, Outgoing, Pinger, SessionError, decode};
 use rapport_protocol::Channel;
 use rapport_protocol::v1::{
     ControlMessage, CursorMessage, CursorShape, DisplayInfo, Hangup, InputMessage, KeyEvent,
@@ -46,14 +45,14 @@ pub enum ControllerEvent {
     },
     /// The agent's latest path report, already checked.
     PeerPath(PathReport),
-    /// No control message for `HEARTBEAT_TIMEOUT`, no answer to our pings
-    /// for `PONG_TIMEOUT`, or ICE failed: show "reconnecting", stop sending
-    /// input, restart ICE (design §5.2, §12.5).
-    Interrupted,
+    /// The path broke: show "reconnecting", stop sending input, restart ICE
+    /// (design §5.2, §13.3).
+    Interrupted(Cause),
     /// The agent hears us again, or ICE reconnected after a restart: back
     /// to normal.
     Resumed,
-    /// Not recovered within [`RECOVERY_LIMIT`](crate::recovery::RECOVERY_LIMIT).
+    /// Not recovered within [`RECOVERY_LIMIT`](crate::recovery::RECOVERY_LIMIT),
+    /// or again and again without any answer.
     SessionLost,
     Hangup {
         reason: i32,
@@ -65,8 +64,7 @@ pub struct ControllerSession {
     preferred_display: u32,
     started: bool,
     liveness: Liveness,
-    heartbeat: HeartbeatMonitor,
-    pongs: HeartbeatMonitor,
+    watch: Watch,
     pinger: Pinger,
     /// The first ping of the current recovery: only its answer, or a later
     /// one, shows that the agent hears us again (design §12.5).
@@ -90,8 +88,7 @@ impl ControllerSession {
             preferred_display,
             started: false,
             liveness: Liveness::Active,
-            heartbeat: HeartbeatMonitor::new(now),
-            pongs: HeartbeatMonitor::with_timeout(now, PONG_TIMEOUT),
+            watch: Watch::new(now),
             fresh_ping: 0,
             restart_pending: false,
             restarted: false,
@@ -104,7 +101,7 @@ impl ControllerSession {
 
     /// The first message once the `control` channel is open.
     pub fn hello(&mut self, now: Instant) -> Outgoing {
-        self.heartbeat.on_message(now);
+        self.watch.on_control(now);
         let hello = SessionHello {
             features: vec![FEATURE_INPUT_RESYNC.to_owned()],
             path_policy: 0,
@@ -143,13 +140,13 @@ impl ControllerSession {
         bytes: &[u8],
     ) -> Result<Vec<ControllerEvent>, SessionError> {
         let msg: ControlMessage = decode(bytes)?;
-        self.heartbeat.on_message(now);
+        self.watch.on_control(now);
         use control_message::Body;
         let mut out = Vec::new();
         match msg.body {
             Some(Body::SessionHelloAck(a)) if !self.started => {
                 self.started = true;
-                self.pongs.on_message(now);
+                self.watch.on_pong(now);
                 out.push(ControllerEvent::Ready {
                     displays: a.displays,
                     active_display: a.active_display_id,
@@ -162,7 +159,8 @@ impl ControllerSession {
             })))),
             Some(Body::Pong(p)) => {
                 if self.pinger.on_pong(now, &p) {
-                    self.pongs.on_message(now);
+                    self.watch.on_pong(now);
+                    self.watch.heard();
                     // Other messages, and answers to older pings, only show
                     // that we hear the agent.
                     if p.seq >= self.fresh_ping {
@@ -218,8 +216,10 @@ impl ControllerSession {
             ))));
         }
         match self.liveness {
-            Liveness::Active if !(self.heartbeat.is_alive(now) && self.pongs.is_alive(now)) => {
-                out.extend(self.interrupt(now));
+            Liveness::Active => {
+                if let Some(cause) = self.watch.controller_break(now) {
+                    out.extend(self.interrupt(now, cause));
+                }
             }
             Liveness::Recovering(since)
                 if now.saturating_duration_since(since) >= RECOVERY_LIMIT =>
@@ -232,16 +232,30 @@ impl ControllerSession {
         out
     }
 
+    /// The transport's counters for the path in use (design §13.3); call
+    /// before [`tick`](Self::tick).
+    pub fn on_traffic(&mut self, now: Instant, bytes: u64, checks: u64) {
+        self.watch.on_traffic(now, bytes, checks);
+    }
+
+    /// How long nothing was heard, for the log.
+    pub fn silence(&self, now: Instant) -> Silence {
+        self.watch.silence(now)
+    }
+
     /// The connection broke (ICE failed): start recovering now instead of
-    /// waiting for the heartbeat (design §5.1).
-    pub fn interrupt(&mut self, now: Instant) -> Vec<ControllerEvent> {
+    /// waiting for silence (design §5.1).
+    pub fn interrupt(&mut self, now: Instant, cause: Cause) -> Vec<ControllerEvent> {
         if !self.started || self.liveness != Liveness::Active {
             return Vec::new();
         }
+        if self.watch.interrupted(cause) {
+            self.liveness = Liveness::Lost;
+            return vec![ControllerEvent::SessionLost];
+        }
         self.liveness = Liveness::Recovering(now);
         self.fresh_ping = self.pinger.hurry(now);
-        self.end_grace();
-        vec![ControllerEvent::Interrupted]
+        vec![ControllerEvent::Interrupted(cause)]
     }
 
     /// An ICE restart was started: the old path is gone.
@@ -257,15 +271,8 @@ impl ControllerSession {
         if !std::mem::take(&mut self.restart_pending) {
             return Vec::new();
         }
-        self.heartbeat.grace(now, CONTROL_GRACE);
-        self.pongs.grace(now, CONTROL_GRACE);
+        self.watch.reconnected(now);
         self.resume()
-    }
-
-    /// ICE lost the path: silence counts at once.
-    pub fn end_grace(&mut self) {
-        self.heartbeat.end_grace();
-        self.pongs.end_grace();
     }
 
     fn resume(&mut self) -> Vec<ControllerEvent> {

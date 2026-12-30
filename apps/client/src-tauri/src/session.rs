@@ -15,7 +15,7 @@ use rapport_input::MouseButton;
 use rapport_protocol::Channel;
 use rapport_protocol::v1::{ErrorCode, NoticeKind, PathReport, PathType, Permission, QualityMode};
 use rapport_session::path::{PathLog, Rates, combined_path};
-use rapport_session::{ControllerEvent, ControllerSession};
+use rapport_session::{Cause, ControllerEvent, ControllerSession};
 use rapport_transport::{Event, Peer};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -367,8 +367,7 @@ impl Ctx<'_> {
             ControllerEvent::Send(o) => {
                 let _ = self.peer.send(o.channel, &o.data).await;
             }
-            ControllerEvent::Interrupted => {
-                tracing::info!("connection interrupted; recovering");
+            ControllerEvent::Interrupted(_) => {
                 if let Some(r) = recovery {
                     r.begin(Instant::now());
                 }
@@ -395,6 +394,25 @@ impl Ctx<'_> {
                 active,
             },
         );
+    }
+}
+
+/// Writes why the connection counts as broken (recovery design §13.6): no
+/// addresses, only the kind of path.
+fn log_interruption(
+    evs: &[ControllerEvent],
+    session: &ControllerSession,
+    path_log: &PathLog,
+    now: Instant,
+) {
+    for e in evs {
+        if let ControllerEvent::Interrupted(cause) = e {
+            tracing::info!(
+                "connection interrupted ({cause}; {}; {}); recovering",
+                session.silence(now),
+                path_log.latest()
+            );
+        }
     }
 }
 
@@ -506,20 +524,22 @@ async fn net_loop(
                         // frames back until it arrives.
                         tracing::debug!("video packets lost; waiting for a keyframe");
                     }
-                    // Often back within a second by itself; the heartbeat
-                    // decides (design §5.1).
-                    Event::Disconnected => {
-                        tracing::debug!("ICE disconnected");
-                        session.end_grace();
-                    }
+                    // Often back within a second by itself; the session
+                    // decides (design §5.1, §13.3).
+                    Event::Disconnected => tracing::debug!("ICE disconnected"),
                     Event::Failed => {
-                        let evs = session.interrupt(Instant::now());
+                        let now = Instant::now();
+                        let evs = session.interrupt(now, Cause::IceFailed);
                         if evs.is_empty() && session.recovering_since().is_none() {
                             // Not started yet: nothing to recover (review of
                             // PR #68, finding 4).
                             return Some(Failure::with(Reason::ConnectionLost, "Failed"));
                         }
+                        log_interruption(&evs, &session, &path_log, now);
                         for e in evs {
+                            if e == ControllerEvent::SessionLost {
+                                return Some(Failure::new(Reason::SessionLost));
+                            }
                             ctx.on_recovery(&e, recovery).await;
                         }
                     }
@@ -597,7 +617,13 @@ async fn net_loop(
                 }
             }
             _ = tick.tick() => {
-                for e in session.tick(Instant::now()) {
+                let now = Instant::now();
+                if let Some(t) = peer.traffic().await {
+                    session.on_traffic(now, t.bytes, t.checks);
+                }
+                let evs = session.tick(now);
+                log_interruption(&evs, &session, &path_log, now);
+                for e in evs {
                     match e {
                         ControllerEvent::SessionLost => return Some(Failure::new(Reason::SessionLost)),
                         e => ctx.on_recovery(&e, recovery).await,

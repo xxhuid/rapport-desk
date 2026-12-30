@@ -5,12 +5,13 @@
 //!   controller's `SessionHello`;
 //! * §8.2 permissions are checked per message; denied input is dropped with
 //!   a `Notice`, the session stays up;
-//! * §8.3 every key and button is released when the heartbeat stops, the
+//! * §8.3 every key and button is released when messages stop, the
 //!   peer hangs up, or input permission is revoked.
 
 use crate::cursor::ShapeSender;
-use crate::recovery::{AGENT_RECOVERY_LIMIT, CONTROL_GRACE, Liveness};
-use crate::{FEATURE_INPUT_RESYNC, HeartbeatMonitor, Outgoing, Pinger, SessionError, decode};
+use crate::liveness::{Cause, Silence, Watch};
+use crate::recovery::{AGENT_RECOVERY_LIMIT, Liveness};
+use crate::{FEATURE_INPUT_RESYNC, Outgoing, Pinger, RELEASE_TIMEOUT, SessionError, decode};
 use rapport_input::{LockState, MouseButton, MouseEvent};
 use rapport_protocol::Channel;
 use rapport_protocol::v1::{
@@ -33,15 +34,15 @@ pub enum AgentAction {
     },
     SelectDisplay(u32),
     Quality(QualitySettings),
-    /// No control message for `HEARTBEAT_TIMEOUT` (or ICE failed): stop
-    /// streaming and wait for the controller's ICE restart (design §5.3).
-    Interrupted,
-    /// A control message arrived again, or ICE reconnected after a restart:
+    /// The path broke: stop streaming and wait for the controller's ICE
+    /// restart (design §5.3, §13.3).
+    Interrupted(Cause),
+    /// The controller is heard again, or ICE reconnected after a restart:
     /// force a keyframe and stream again.
     Resumed,
     /// Not recovered within
-    /// [`AGENT_RECOVERY_LIMIT`](crate::recovery::AGENT_RECOVERY_LIMIT): the
-    /// session is over.
+    /// [`AGENT_RECOVERY_LIMIT`](crate::recovery::AGENT_RECOVERY_LIMIT), or
+    /// again and again without any message: the session is over.
     SessionLost,
     /// The controller ended the session (authoritative: it came over DTLS).
     Hangup {
@@ -86,7 +87,13 @@ pub struct AgentSession {
     granted: Vec<Permission>,
     started: bool,
     liveness: Liveness,
-    heartbeat: HeartbeatMonitor,
+    watch: Watch,
+    /// The last message on `control` or `input`.
+    last_message: Instant,
+    /// The keys were released because messages stopped.
+    released: bool,
+    /// Why the current recovery began.
+    cause: Option<Cause>,
     pinger: Pinger,
     shapes: ShapeSender,
     last_notice: Option<Instant>,
@@ -119,7 +126,10 @@ impl AgentSession {
             granted,
             started: false,
             liveness: Liveness::Active,
-            heartbeat: HeartbeatMonitor::new(now),
+            watch: Watch::new(now),
+            last_message: now,
+            released: false,
+            cause: None,
             pinger: Pinger::new(now),
             shapes: ShapeSender::default(),
             last_notice: None,
@@ -173,7 +183,9 @@ impl AgentSession {
         bytes: &[u8],
     ) -> Result<Vec<AgentAction>, SessionError> {
         let msg: ControlMessage = decode(bytes)?;
-        self.heartbeat.on_message(now);
+        self.watch.on_control(now);
+        self.watch.heard();
+        self.on_message(now);
         let mut out = Vec::new();
         if self.started && matches!(self.liveness, Liveness::Recovering(_)) {
             self.liveness = Liveness::Active;
@@ -206,7 +218,9 @@ impl AgentSession {
                 echo_sent_at_ms: p.sent_at_ms,
             }))),
             Some(Body::Pong(p)) => {
-                self.pinger.on_pong(now, &p);
+                if self.pinger.on_pong(now, &p) {
+                    self.watch.on_pong(now);
+                }
             }
             Some(Body::SelectDisplay(s)) if self.started => {
                 if self.displays.iter().any(|d| d.display_id == s.display_id) {
@@ -257,6 +271,7 @@ impl AgentSession {
             return Err(SessionError::NotStarted);
         }
         let msg: InputMessage = decode(bytes)?;
+        self.on_message(now);
         // Keys and clicks that were on their way when the path broke must
         // not act seconds later (design §12.13).
         if self.input_stale {
@@ -330,7 +345,18 @@ impl AgentSession {
             out.push(control(control_message::Body::Ping(p)));
         }
         match self.liveness {
-            Liveness::Active if !self.heartbeat.is_alive(now) => out.extend(self.interrupt(now)),
+            Liveness::Active => {
+                if let Some(cause) = self.watch.agent_break(now) {
+                    out.extend(self.interrupt(now, cause));
+                } else if !self.released
+                    && now.saturating_duration_since(self.last_message) >= RELEASE_TIMEOUT
+                {
+                    // Perhaps only packet loss, so the picture goes on; but
+                    // a key held down must not repeat for seconds.
+                    self.released = true;
+                    out.push(AgentAction::ReleaseAll);
+                }
+            }
             Liveness::Recovering(since)
                 if now.saturating_duration_since(since) >= AGENT_RECOVERY_LIMIT =>
             {
@@ -342,15 +368,46 @@ impl AgentSession {
         out
     }
 
+    fn on_message(&mut self, now: Instant) {
+        self.last_message = self.last_message.max(now);
+        self.released = false;
+    }
+
+    /// The transport's counters for the path in use (design §13.3); call
+    /// before [`tick`](Self::tick).
+    pub fn on_traffic(&mut self, now: Instant, bytes: u64, checks: u64) -> Vec<AgentAction> {
+        // The path came back by itself. The controller may not have noticed
+        // a thing, and `control` may be blocked for some seconds more.
+        if self.watch.on_traffic(now, bytes, checks)
+            && self.is_recovering()
+            && self.cause == Some(Cause::NoData)
+            && !self.restart_pending
+        {
+            self.liveness = Liveness::Active;
+            return vec![AgentAction::Resumed];
+        }
+        Vec::new()
+    }
+
+    /// How long nothing was heard, for the log.
+    pub fn silence(&self, now: Instant) -> Silence {
+        self.watch.silence(now)
+    }
+
     /// The connection broke (ICE failed, or the controller's ICE restart
     /// arrived first): start recovering now (design §5.3 steps 1 and 6).
-    pub fn interrupt(&mut self, now: Instant) -> Vec<AgentAction> {
+    pub fn interrupt(&mut self, now: Instant, cause: Cause) -> Vec<AgentAction> {
         if !self.started || self.liveness != Liveness::Active {
             return Vec::new();
         }
+        self.cause = Some(cause);
+        self.released = true;
+        if self.watch.interrupted(cause) {
+            self.liveness = Liveness::Lost;
+            return vec![AgentAction::ReleaseAll, AgentAction::SessionLost];
+        }
         self.liveness = Liveness::Recovering(now);
-        self.end_grace();
-        vec![AgentAction::ReleaseAll, AgentAction::Interrupted]
+        vec![AgentAction::ReleaseAll, AgentAction::Interrupted(cause)]
     }
 
     /// The controller's ICE restart was accepted: the old path is gone.
@@ -366,17 +423,12 @@ impl AgentSession {
         if !std::mem::take(&mut self.restart_pending) {
             return Vec::new();
         }
-        self.heartbeat.grace(now, CONTROL_GRACE);
+        self.watch.reconnected(now);
         if !self.is_recovering() {
             return Vec::new();
         }
         self.liveness = Liveness::Active;
         vec![AgentAction::Resumed]
-    }
-
-    /// ICE lost the path: silence counts at once.
-    pub fn end_grace(&mut self) {
-        self.heartbeat.end_grace();
     }
 
     pub fn is_recovering(&self) -> bool {

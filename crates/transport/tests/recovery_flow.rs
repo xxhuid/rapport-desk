@@ -11,7 +11,9 @@ mod path;
 use path::{Path, To};
 use rapport_protocol::v1::{DisplayInfo, Permission};
 use rapport_session::recovery::{Attempts, RestartGate};
-use rapport_session::{AgentAction, AgentSession, ControllerEvent, ControllerSession, Outgoing};
+use rapport_session::{
+    AgentAction, AgentSession, Cause, ControllerEvent, ControllerSession, Outgoing,
+};
 use rapport_transport::{Channel, Event, Peer, Role, TransportConfig};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Receiver;
@@ -34,9 +36,9 @@ struct Both {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Seen {
     Ready,
-    ControllerInterrupted,
+    ControllerInterrupted(Cause),
     ControllerResumed,
-    AgentInterrupted,
+    AgentInterrupted(Cause),
     AgentResumed,
     Lost,
     Key(u32),
@@ -112,13 +114,28 @@ impl Both {
         self.log.iter().filter(|(_, s)| *s == what).count()
     }
 
+    fn controller_interruptions(&self) -> usize {
+        self.log
+            .iter()
+            .filter(|(_, s)| matches!(s, Seen::ControllerInterrupted(_)))
+            .count()
+    }
+
     async fn step(&mut self) {
         tokio::select! {
             e = self.crx.recv() => self.at_controller(e.expect("events")).await,
             e = self.arx.recv() => self.at_agent(e.expect("events")).await,
             () = tokio::time::sleep(Duration::from_millis(20)) => {}
         }
+        let (c, a) = (self.ctrl.traffic().await, self.agent.traffic().await);
         let now = Instant::now();
+        if let Some(t) = c {
+            self.c.on_traffic(now, t.bytes, t.checks);
+        }
+        if let Some(t) = a {
+            let acts = self.a.on_traffic(now, t.bytes, t.checks);
+            self.agent_actions(acts).await;
+        }
         let ev = self.c.tick(now);
         self.controller_events(ev).await;
         let acts = self.a.tick(now);
@@ -133,7 +150,7 @@ impl Both {
         let offer = self.ctrl.ice_restart_offer().await.unwrap();
         self.c.restart_sent();
         assert!(self.gate.allow(Instant::now()));
-        let acts = self.a.interrupt(Instant::now());
+        let acts = self.a.interrupt(Instant::now(), Cause::PeerRestart);
         self.agent_actions(acts).await;
         let answer = self.agent.accept_ice_restart(&offer).await.unwrap();
         self.a.restart_accepted();
@@ -158,11 +175,7 @@ impl Both {
             }
             Event::Connected if self.ctrl.has_path().await => self.c.reconnected(now),
             Event::Data { data, .. } => self.c.on_control(now, &data).unwrap(),
-            Event::Failed => self.c.interrupt(now),
-            Event::Disconnected => {
-                self.c.end_grace();
-                return;
-            }
+            Event::Failed => self.c.interrupt(now, Cause::IceFailed),
             _ => return,
         };
         self.controller_events(ev).await;
@@ -182,11 +195,7 @@ impl Both {
                 data,
             } => self.a.on_input(now, &data).unwrap(),
             Event::Data { data, .. } => self.a.on_control(now, &data).unwrap(),
-            Event::Failed => self.a.interrupt(now),
-            Event::Disconnected => {
-                self.a.end_grace();
-                return;
-            }
+            Event::Failed => self.a.interrupt(now, Cause::IceFailed),
             _ => return,
         };
         self.agent_actions(acts).await;
@@ -201,9 +210,9 @@ impl Both {
                     continue;
                 }
                 ControllerEvent::Ready { .. } => Seen::Ready,
-                ControllerEvent::Interrupted => {
+                ControllerEvent::Interrupted(cause) => {
                     self.attempts = Some(Attempts::new(now));
-                    Seen::ControllerInterrupted
+                    Seen::ControllerInterrupted(cause)
                 }
                 ControllerEvent::Resumed => {
                     self.attempts = None;
@@ -224,7 +233,7 @@ impl Both {
                     self.send(&o, To::Controller).await;
                     continue;
                 }
-                AgentAction::Interrupted => Seen::AgentInterrupted,
+                AgentAction::Interrupted(cause) => Seen::AgentInterrupted(cause),
                 AgentAction::Resumed => Seen::AgentResumed,
                 AgentAction::SessionLost => Seen::Lost,
                 AgentAction::Inject(InputCommand::Key { hid_usage, .. }) => Seen::Key(hid_usage),
@@ -243,6 +252,41 @@ impl Both {
     }
 }
 
+/// Recovery design §13.2: packets get lost, but the path works all the time.
+/// `control` stands still for seconds now and then; that is no break.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn packet_loss_is_no_interruption() {
+    let mut sessions = tokio::task::JoinSet::new();
+    for _ in 0..10 {
+        sessions.spawn(async {
+            let mut s = Both::start().await;
+            s.path.lose(100);
+            s.run(Duration::from_secs(35)).await;
+            s.log
+        });
+    }
+    while let Some(log) = sessions.join_next().await {
+        let log = log.unwrap();
+        assert!(log.iter().all(|(_, s)| *s == Seen::Ready), "{log:?}");
+    }
+}
+
+/// Only what the agent sends is lost: nothing arrives at the controller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_controller_notices_that_it_hears_nothing() {
+    let mut s = Both::start().await;
+    s.cut(To::Controller, true);
+    let cut = Instant::now();
+    let at = s
+        .until(Seen::ControllerInterrupted(Cause::NoData), 10)
+        .await;
+    assert!(at - cut < Duration::from_millis(3500), "{:?}", at - cut);
+    s.cut(To::Controller, false);
+    s.until(Seen::ControllerResumed, 10).await;
+    s.run(Duration::from_secs(3)).await;
+    assert_eq!(s.controller_interruptions(), 1, "{:?}", s.log);
+}
+
 /// Both directions break and come back 8 s later. The picture must not wait
 /// for `control`, and what was typed as the path broke must not arrive late.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -254,7 +298,7 @@ async fn an_outage_is_over_once_ice_connects() {
     s.cut(To::Controller, true);
     s.key(5).await;
     s.run(Duration::from_secs(8)).await;
-    assert_eq!(s.count(Seen::ControllerInterrupted), 1);
+    assert_eq!(s.controller_interruptions(), 1);
     assert_eq!(s.count(Seen::ControllerResumed), 0);
     s.cut(To::Agent, false);
     s.cut(To::Controller, false);
@@ -267,7 +311,7 @@ async fn an_outage_is_over_once_ice_connects() {
     s.until(Seen::Key(6), 20).await;
     s.run(Duration::from_secs(5)).await;
     assert_eq!(s.count(Seen::AgentResumed), 1, "{:?}", s.log);
-    assert_eq!(s.count(Seen::ControllerInterrupted), 1, "{:?}", s.log);
+    assert_eq!(s.controller_interruptions(), 1, "{:?}", s.log);
     assert_eq!(s.count(Seen::Key(5)), 0, "typed before the break");
     assert_eq!(s.count(Seen::Lost), 0);
 }
@@ -279,7 +323,9 @@ async fn the_controller_notices_that_the_agent_does_not_hear_it() {
     let mut s = Both::start().await;
     s.cut(To::Agent, true);
     let cut = Instant::now();
-    let at = s.until(Seen::ControllerInterrupted, 10).await;
+    let at = s
+        .until(Seen::ControllerInterrupted(Cause::NoPong), 10)
+        .await;
     let after = at - cut;
     assert!(after < Duration::from_millis(6500), "{after:?}");
     // Messages of the agent do not end it.
@@ -288,7 +334,7 @@ async fn the_controller_notices_that_the_agent_does_not_hear_it() {
     s.cut(To::Agent, false);
     s.until(Seen::ControllerResumed, 10).await;
     s.run(Duration::from_secs(10)).await;
-    assert_eq!(s.count(Seen::ControllerInterrupted), 1, "{:?}", s.log);
+    assert_eq!(s.controller_interruptions(), 1, "{:?}", s.log);
     assert_eq!(s.count(Seen::Lost), 0);
     assert!(s.restarts >= 1);
 }
