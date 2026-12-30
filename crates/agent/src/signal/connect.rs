@@ -353,11 +353,12 @@ mod tests {
         );
     }
 
-    /// A TLS server with a certificate of its own for `signal.test`, and a
-    /// client configuration that trusts only it.
+    /// A TLS server with a certificate of its own for `signal.test` and
+    /// `127.0.0.1`, and a client configuration that trusts only it.
     async fn tls_server() -> (std::net::SocketAddr, Arc<rustls::ClientConfig>) {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let cert = rcgen::generate_simple_self_signed(vec!["signal.test".into()]).unwrap();
+        let names = vec!["signal.test".into(), "127.0.0.1".into()];
+        let cert = rcgen::generate_simple_self_signed(names).unwrap();
         let der = cert.cert.der().clone();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
         let mut roots = rustls::RootCertStore::empty();
@@ -391,7 +392,8 @@ mod tests {
         for (host, ok) in [
             ("signal.test", true),
             ("other.test", false),
-            ("127.0.0.1", false),
+            ("127.0.0.1", true),
+            ("127.0.0.2", false),
         ] {
             let tcp = TcpStream::connect(addr).await.unwrap();
             let r = tls_connect(host, tcp, client.clone()).await;
@@ -399,6 +401,7 @@ mod tests {
         }
     }
 
+    /// Its name is right (see above): only the trust is missing.
     #[tokio::test]
     async fn a_certificate_the_system_does_not_trust_is_refused() {
         let (addr, _) = tls_server().await;

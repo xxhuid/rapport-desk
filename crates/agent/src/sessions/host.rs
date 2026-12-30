@@ -4,7 +4,7 @@
 //! session logic and its tests do not see it.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rapport_protocol::v1::DisplayInfo;
 use rapport_session::agent::InputCommand;
@@ -63,6 +63,8 @@ pub struct Host {
     pub pipeline: MediaPipeline,
     displays: Arc<Displays>,
     input: std::sync::mpsc::Sender<InputJob>,
+    /// The injector is gone, for good, and the log says so.
+    input_gone: AtomicBool,
     gate: InputGate,
 }
 
@@ -79,6 +81,7 @@ impl Host {
             pipeline,
             displays: Arc::new(displays),
             input,
+            input_gone: AtomicBool::new(false),
             gate,
         }
     }
@@ -95,7 +98,7 @@ impl Host {
 
     /// Queues a job for the injector. Fails only if its thread is gone.
     pub fn inject(&self, job: InputJob) {
-        if self.input.send(job).is_err() {
+        if self.input.send(job).is_err() && !self.input_gone.swap(true, Ordering::Relaxed) {
             tracing::warn!("input injection is not running");
         }
     }
@@ -108,6 +111,8 @@ pub mod windows {
     use super::*;
     use crate::media::windows::DxgiSource;
     use rapport_input::DisplayRect;
+    use rapport_session::log_limit::LogLimit;
+    use std::time::Instant;
 
     /// Frame rate of the capture.
     pub const FPS: u32 = 60;
@@ -146,6 +151,7 @@ pub mod windows {
                 tracing::error!("input injection unavailable");
                 return;
             };
+            let mut failures = LogLimit::default();
             for job in rx {
                 if !gate.admits(&job) {
                     continue;
@@ -173,8 +179,10 @@ pub mod windows {
                     InputJob::Cmd(InputCommand::Mouse(m)) => inj.mouse(m),
                     InputJob::Cmd(InputCommand::SyncLocks(l)) => inj.sync_locks(l),
                 };
-                if let Err(e) = r {
-                    tracing::warn!("inject: {e}");
+                if let Err(e) = r
+                    && let Some(more) = failures.check(Instant::now(), &e.to_string())
+                {
+                    tracing::warn!("inject: {e}{more}");
                 }
             }
             let _ = inj.release_all();

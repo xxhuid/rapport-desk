@@ -11,6 +11,7 @@ use rapport_protocol::v1::{
     SessionDescription, TurnCredentials, peer_envelope, sealed_payload,
 };
 use rapport_session::establish::{SealedChannel, check_description};
+use rapport_session::log_limit::LogLimit;
 use rapport_session::recovery::Attempts;
 use rapport_transport::{IceCandidate, IceServer, Peer};
 use std::time::Instant;
@@ -40,6 +41,9 @@ pub struct Restarter {
     /// The agent's, from the sealed answer the session started with.
     agent_fp: [u8; 32],
     attempts: Option<Attempts>,
+    /// For the warnings about sealed messages that do not open: signaling
+    /// could send them without end.
+    dropped: LogLimit,
 }
 
 impl std::fmt::Debug for Restarter {
@@ -61,6 +65,7 @@ impl Restarter {
             own_fp,
             agent_fp,
             attempts: None,
+            dropped: LogLimit::default(),
         }
     }
 
@@ -182,7 +187,9 @@ impl Restarter {
             // and it must not end a working session (review of PR #68,
             // finding 3). The channel stays usable for genuine messages.
             Err(f) if self.channel.tolerates_loss() => {
-                tracing::warn!("security: sealed message from signaling dropped: {f}");
+                if let Some(more) = self.dropped.check(Instant::now(), &f.to_string()) {
+                    tracing::warn!("security: sealed message from signaling dropped: {f}{more}");
+                }
                 return Ok(());
             }
             Err(f) => return Err(RecoveryError::Remote(f.code)),
@@ -212,12 +219,27 @@ impl Restarter {
                     // pending: an earlier answer, perhaps a late one, was
                     // applied to the latest offer, whose own answer cannot be
                     // applied now. The next attempt goes out without waiting.
-                    tracing::debug!("ICE restart answer not applied");
                     if let Some(a) = self.attempts.as_mut() {
-                        a.retry_now(Instant::now());
+                        let now = Instant::now();
+                        tracing::info!(
+                            "ICE restart answer not usable any more, {:.1} s after attempt {}",
+                            a.since_last(now).as_secs_f64(),
+                            a.made()
+                        );
+                        a.retry_now(now);
+                    } else {
+                        tracing::debug!("ICE restart answer not applied");
                     }
                 } else if let Some(a) = self.attempts.as_mut() {
-                    a.answered(Instant::now());
+                    let now = Instant::now();
+                    tracing::info!(
+                        "ICE restart answer received, {:.1} s after attempt {}",
+                        a.since_last(now).as_secs_f64(),
+                        a.made()
+                    );
+                    a.answered(now);
+                } else {
+                    tracing::info!("ICE restart answer received after the connection was back");
                 }
                 Ok(())
             }

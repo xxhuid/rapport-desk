@@ -45,6 +45,9 @@ pub const SECURE_DESKTOP_EVENT: &str = "secure-desktop";
 /// (design §5.2), once a second while it lasts, then once with `active`
 /// false.
 pub const RECOVERING_EVENT: &str = "recovering";
+/// UI event ([`InputHeld`]): the connection is up but the agent does not
+/// answer, so keys, clicks and the wheel are not sent (design §13.12).
+pub const INPUT_HELD_EVENT: &str = "input-held";
 /// UI event ([`Stats`]), once a second per session.
 pub const STATS_EVENT: &str = "stats";
 /// UI event ([`Ended`]): the session ended by itself (not by `disconnect`).
@@ -63,6 +66,13 @@ pub struct Recovering {
     pub session: String,
     pub active: bool,
     pub elapsed_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputHeld {
+    pub session: String,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -395,6 +405,16 @@ impl Ctx<'_> {
             },
         );
     }
+
+    fn input_held(&self, active: bool) {
+        let _ = self.app.emit(
+            INPUT_HELD_EVENT,
+            InputHeld {
+                session: session_hex(&self.session),
+                active,
+            },
+        );
+    }
 }
 
 /// No input while the connection is down: keys are released at the agent
@@ -443,6 +463,9 @@ async fn net_loop(
     // The agent shows the secure desktop (UAC, lock screen) and sends no
     // video; the UI shows a banner until video resumes.
     let mut secure_desktop = false;
+    // What the UI was told: input is held back without a recovery, which
+    // has a banner of its own.
+    let mut held_shown = false;
     let mut sent_shapes: HashSet<u32> = HashSet::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut last_rtt = Instant::now();
@@ -636,6 +659,11 @@ async fn net_loop(
                         e => ctx.on_recovery(&e, recovery).await,
                     }
                 }
+                let held = session.input_held() && session.recovering_since().is_none();
+                if held != held_shown {
+                    held_shown = held;
+                    ctx.input_held(held);
+                }
                 let now = Instant::now();
                 if let Some(since) = session.recovering_since() {
                     if let (Some(r), Some(s)) = (recovery.as_mut(), signal.as_mut()) {
@@ -674,7 +702,7 @@ async fn net_loop(
                         let (shown, region) = combined_path(&report, session.peer_path());
                         let mut logged = report.clone();
                         (logged.path, logged.relay_region) = (shown as i32, region.clone());
-                        for line in path_log.record(now, &logged) {
+                        for line in path_log.record(now, &logged, &path.candidates) {
                             tracing::info!("{line}");
                         }
                         if let Some(v) = PathView::new(shown, region, loss) {

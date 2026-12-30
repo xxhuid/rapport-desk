@@ -640,7 +640,7 @@ fn hurried(url: String) -> ClientConfig {
     let mut cfg = client_config(&[url]);
     cfg.timing.connect = WAIT;
     cfg.timing.handshake = WAIT;
-    cfg.timing.urgent_connect = Duration::from_secs(1);
+    cfg.timing.urgent_connect = Duration::from_secs(2);
     cfg.timing.urgent_retry = Duration::from_millis(50);
     cfg.timing.urgent_spacing = Duration::from_millis(50);
     cfg
@@ -729,7 +729,7 @@ async fn a_registration_gets_its_time_even_in_a_hurry() {
     let _hurry = h.hurry();
     let mut ws = accept(&mut conns).await;
     assert!(matches!(greet(&mut ws, now_s()).await, Body::Register(_)));
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
     put(
         &mut ws,
         Body::Registered(Registered {

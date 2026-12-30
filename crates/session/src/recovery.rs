@@ -87,6 +87,12 @@ impl Attempts {
         self.made
     }
 
+    /// Since the last attempt; zero before the first.
+    pub fn since_last(&self, now: Instant) -> Duration {
+        self.last
+            .map_or(Duration::ZERO, |t| now.saturating_duration_since(t))
+    }
+
     pub fn expired(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.started) >= RECOVERY_LIMIT
     }

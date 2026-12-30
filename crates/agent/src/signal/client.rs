@@ -583,6 +583,12 @@ impl Client {
             }
         };
         tracing::info!("signaling: online at {ep} as {device_id}");
+        if let Some(t) = self.urgency.waited() {
+            tracing::info!(
+                "signaling: back after {:.1} s, with a session waiting to be restored",
+                t.as_secs_f64()
+            );
+        }
         self.status.send_replace(Status::Online { device_id });
         self.urgency.set_online(true);
         let outcome = self.online(&mut ws, heartbeat).await;
