@@ -271,6 +271,24 @@ async fn packet_loss_is_no_interruption() {
     }
 }
 
+/// Connectivity checks alone are no sign of life: ICE connects again and
+/// again, but nothing else gets through, and both sides give up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checks_without_data_end_the_session() {
+    let mut s = Both::start().await;
+    s.path.only_stun();
+    let cut = Instant::now();
+    let at = s
+        .until(Seen::ControllerInterrupted(Cause::NoData), 10)
+        .await;
+    assert!(at - cut < Duration::from_secs(4), "{:?}", at - cut);
+    let deadline = cut + Duration::from_secs(30);
+    while s.count(Seen::Lost) < 2 && Instant::now() < deadline {
+        s.step().await;
+    }
+    assert_eq!(s.count(Seen::Lost), 2, "{:?}", s.log);
+}
+
 /// Only what the agent sends is lost: nothing arrives at the controller.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_controller_notices_that_it_hears_nothing() {

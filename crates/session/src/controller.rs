@@ -5,7 +5,7 @@ use crate::cursor::ShapeCache;
 use crate::liveness::{Cause, Silence, Watch};
 use crate::path::{ReportTimer, check_path_report, report_message};
 use crate::recovery::{Liveness, RECOVERY_LIMIT};
-use crate::{FEATURE_INPUT_RESYNC, Outgoing, Pinger, SessionError, decode};
+use crate::{FEATURE_INPUT_RESYNC, Outgoing, Pinger, RELEASE_TIMEOUT, SessionError, decode};
 use rapport_protocol::Channel;
 use rapport_protocol::v1::{
     ControlMessage, CursorMessage, CursorShape, DisplayInfo, Hangup, InputMessage, KeyEvent,
@@ -65,14 +65,14 @@ pub struct ControllerSession {
     started: bool,
     liveness: Liveness,
     watch: Watch,
+    /// No answer for a while: the user's input is held back.
+    input_held: bool,
     pinger: Pinger,
     /// The first ping of the current recovery: only its answer, or a later
     /// one, shows that the agent hears us again (design §12.5).
     fresh_ping: u64,
     /// ICE was restarted and has not connected since.
     restart_pending: bool,
-    /// ICE was restarted in the current recovery.
-    restarted: bool,
     shapes: ShapeCache,
     path_timer: ReportTimer,
     peer_path: Option<PathReport>,
@@ -89,9 +89,9 @@ impl ControllerSession {
             started: false,
             liveness: Liveness::Active,
             watch: Watch::new(now),
+            input_held: false,
             fresh_ping: 0,
             restart_pending: false,
-            restarted: false,
             pinger: Pinger::new(now),
             shapes: ShapeCache::default(),
             path_timer: ReportTimer::new(now),
@@ -161,6 +161,7 @@ impl ControllerSession {
                 if self.pinger.on_pong(now, &p) {
                     self.watch.on_pong(now);
                     self.watch.heard();
+                    self.input_held = false;
                     // Other messages, and answers to older pings, only show
                     // that we hear the agent.
                     if p.seq >= self.fresh_ping {
@@ -219,6 +220,11 @@ impl ControllerSession {
             Liveness::Active => {
                 if let Some(cause) = self.watch.controller_break(now) {
                     out.extend(self.interrupt(now, cause));
+                } else if !self.input_held && self.watch.silence(now).pong >= RELEASE_TIMEOUT {
+                    // The agent has released the keys, or will: what is
+                    // typed now would arrive late and without its Shift.
+                    self.input_held = true;
+                    out.push(ControllerEvent::Send(self.release_all()));
                 }
             }
             Liveness::Recovering(since)
@@ -251,7 +257,10 @@ impl ControllerSession {
         }
         if self.watch.interrupted(cause) {
             self.liveness = Liveness::Lost;
-            return vec![ControllerEvent::SessionLost];
+            return vec![
+                ControllerEvent::Interrupted(cause),
+                ControllerEvent::SessionLost,
+            ];
         }
         self.liveness = Liveness::Recovering(now);
         self.fresh_ping = self.pinger.hurry(now);
@@ -261,7 +270,6 @@ impl ControllerSession {
     /// An ICE restart was started: the old path is gone.
     pub fn restart_sent(&mut self) {
         self.restart_pending = true;
-        self.restarted = true;
     }
 
     /// ICE has a path now. After a restart that ends the recovery (design
@@ -280,13 +288,20 @@ impl ControllerSession {
             return Vec::new();
         }
         self.liveness = Liveness::Active;
-        let mut out = vec![ControllerEvent::Resumed];
-        if std::mem::take(&mut self.restarted) {
-            // What the agent gets on `input` before this is from before the
-            // break (design §12.13).
-            out.push(ControllerEvent::Send(self.release_all()));
-        }
-        out
+        self.input_held = false;
+        // Keys let go meanwhile were not sent. After an ICE restart this
+        // also tells the agent that what it got on `input` before is from
+        // before the break (design §12.13).
+        vec![
+            ControllerEvent::Resumed,
+            ControllerEvent::Send(self.release_all()),
+        ]
+    }
+
+    /// Keys, clicks and the wheel must not be sent now: they would act late,
+    /// or without the modifier keys held with them (design §13.12).
+    pub fn input_held(&self) -> bool {
+        self.input_held || self.liveness != Liveness::Active
     }
 
     /// When the current recovery began.

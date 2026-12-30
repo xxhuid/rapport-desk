@@ -68,9 +68,10 @@ pub(crate) struct Watch {
     checks: Instant,
     /// The transport's counters when last looked at: bytes, check answers.
     counters: Option<(u64, u64)>,
-    /// The other side was heard since the last recovery through ICE.
-    heard: bool,
-    /// Recoveries in a row after which it was not.
+    /// ICE recovered, and nothing was heard from the other side since; not
+    /// yet counted in `empty`.
+    unanswered: bool,
+    /// Recoveries in a row after which it was not heard.
     empty: u32,
 }
 
@@ -82,7 +83,7 @@ impl Watch {
             pong: now,
             checks: now,
             counters: None,
-            heard: true,
+            unanswered: false,
             empty: 0,
         }
     }
@@ -98,7 +99,7 @@ impl Watch {
 
     /// The other side was understood: the path carries messages.
     pub fn heard(&mut self) {
-        self.heard = true;
+        self.unanswered = false;
         self.empty = 0;
     }
 
@@ -120,7 +121,7 @@ impl Watch {
     /// ICE connected after a restart: everything counts from now on.
     pub fn reconnected(&mut self, now: Instant) {
         (self.data, self.control, self.pong, self.checks) = (now, now, now, now);
-        self.heard = false;
+        self.unanswered = true;
     }
 
     /// The agent's rule.
@@ -152,10 +153,11 @@ impl Watch {
 
     /// The session is interrupted. True: give up, as the last
     /// [`MAX_EMPTY_RECOVERIES`] recoveries brought no message (design
-    /// §13.4). A restart by the controller does not count: it may need
-    /// several until one connects on both sides.
+    /// §13.4). Each recovery through ICE counts once, however often the path
+    /// breaks after it. A restart by the controller does not count: it may
+    /// need several until one connects on both sides.
     pub fn interrupted(&mut self, cause: Cause) -> bool {
-        if !self.heard && cause != Cause::PeerRestart {
+        if cause != Cause::PeerRestart && std::mem::take(&mut self.unanswered) {
             self.empty += 1;
         }
         self.empty >= MAX_EMPTY_RECOVERIES
@@ -265,6 +267,9 @@ mod tests {
             w.reconnected(now);
             assert!(!w.interrupted(Cause::IceFailed));
         }
+        // One recovery counts once, however often the path breaks after it.
+        assert!(!w.interrupted(Cause::NoData));
+        assert!(!w.interrupted(Cause::NoData));
         // The controller's further attempts do not count.
         w.reconnected(now);
         assert!(!w.interrupted(Cause::PeerRestart));

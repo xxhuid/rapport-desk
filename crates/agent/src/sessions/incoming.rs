@@ -1446,7 +1446,7 @@ impl Incoming {
                     // broken too (design §12.4).
                     self.signal.probe();
                     tracing::info!(
-                        "session {:?}: connection interrupted ({cause}; {}; {}), waiting",
+                        "session {:?}: connection interrupted ({cause}; {}; {})",
                         self.id,
                         live.session.silence(Instant::now()),
                         live.path_log.latest()
@@ -1620,7 +1620,7 @@ fn ice_servers(t: TurnCredentials) -> Vec<IceServer> {
     t.servers
         .into_iter()
         .map(|s| IceServer {
-            region: s.region,
+            region: rapport_session::path::checked_region(s.region),
             urls: s.urls,
             username: t.username.clone(),
             credential: t.password.clone(),

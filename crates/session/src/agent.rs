@@ -10,7 +10,7 @@
 
 use crate::cursor::ShapeSender;
 use crate::liveness::{Cause, Silence, Watch};
-use crate::recovery::{AGENT_RECOVERY_LIMIT, Liveness};
+use crate::recovery::{AGENT_RECOVERY_LIMIT, CONTROL_STALL_LIMIT, Liveness};
 use crate::{FEATURE_INPUT_RESYNC, Outgoing, Pinger, RELEASE_TIMEOUT, SessionError, decode};
 use rapport_input::{LockState, MouseButton, MouseEvent};
 use rapport_protocol::Channel;
@@ -377,11 +377,13 @@ impl AgentSession {
     /// before [`tick`](Self::tick).
     pub fn on_traffic(&mut self, now: Instant, bytes: u64, checks: u64) -> Vec<AgentAction> {
         // The path came back by itself. The controller may not have noticed
-        // a thing, and `control` may be blocked for some seconds more.
+        // a thing, and `control` may be blocked for some seconds more. After
+        // CONTROL_STALL_LIMIT only a message or an ICE restart will do.
         if self.watch.on_traffic(now, bytes, checks)
             && self.is_recovering()
             && self.cause == Some(Cause::NoData)
             && !self.restart_pending
+            && self.watch.silence(now).control < CONTROL_STALL_LIMIT
         {
             self.liveness = Liveness::Active;
             return vec![AgentAction::Resumed];
@@ -404,7 +406,11 @@ impl AgentSession {
         self.released = true;
         if self.watch.interrupted(cause) {
             self.liveness = Liveness::Lost;
-            return vec![AgentAction::ReleaseAll, AgentAction::SessionLost];
+            return vec![
+                AgentAction::ReleaseAll,
+                AgentAction::Interrupted(cause),
+                AgentAction::SessionLost,
+            ];
         }
         self.liveness = Liveness::Recovering(now);
         vec![AgentAction::ReleaseAll, AgentAction::Interrupted(cause)]

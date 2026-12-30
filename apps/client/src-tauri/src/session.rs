@@ -397,6 +397,17 @@ impl Ctx<'_> {
     }
 }
 
+/// No input while the connection is down: keys are released at the agent
+/// and not replayed (recovery design §5.2 step 1). While it is up but the
+/// agent does not answer, only the pointer still moves (§13.12).
+fn held_back(msg: &ToNet, recovering: bool, input_held: bool) -> bool {
+    match msg {
+        ToNet::Move { .. } => recovering,
+        ToNet::Key { .. } | ToNet::Button { .. } | ToNet::Wheel { .. } => recovering || input_held,
+        _ => false,
+    }
+}
+
 /// Writes why the connection counts as broken (recovery design §13.6): no
 /// addresses, only the kind of path.
 fn log_interruption(
@@ -408,7 +419,7 @@ fn log_interruption(
     for e in evs {
         if let ControllerEvent::Interrupted(cause) = e {
             tracing::info!(
-                "connection interrupted ({cause}; {}; {}); recovering",
+                "connection interrupted ({cause}; {}; {})",
                 session.silence(now),
                 path_log.latest()
             );
@@ -568,11 +579,7 @@ async fn net_loop(
             msg = from_ui.recv() => {
                 // All senders gone: the client is shutting down.
                 let msg = msg?;
-                // No input while the connection is down: keys are released
-                // at the agent and not replayed (design §5.2 step 1).
-                if session.recovering_since().is_some()
-                    && matches!(msg, ToNet::Key { .. } | ToNet::Move { .. } | ToNet::Button { .. } | ToNet::Wheel { .. })
-                {
+                if held_back(&msg, session.recovering_since().is_some(), session.input_held()) {
                     continue;
                 }
                 let out = match msg {
@@ -692,5 +699,30 @@ mod tests {
         assert_eq!(s.get(), (1920, 1080));
         s.set((3840, 2160));
         assert_eq!(s.get(), (3840, 2160));
+    }
+
+    #[test]
+    fn only_the_pointer_moves_while_the_agent_does_not_answer() {
+        let key = ToNet::Key { hid: 4, down: true };
+        let click = ToNet::Button {
+            button: MouseButton::Left,
+            down: true,
+        };
+        let wheel = ToNet::Wheel { dx: 0, dy: 120 };
+        let moved = ToNet::Move { x: 1, y: 2 };
+        // (recovering, input held) → dropped: input, pointer.
+        for (recovering, held, input, pointer) in [
+            (false, false, false, false),
+            (false, true, true, false),
+            (true, true, true, true),
+        ] {
+            for m in [&key, &click, &wheel] {
+                assert_eq!(held_back(m, recovering, held), input);
+            }
+            assert_eq!(held_back(&moved, recovering, held), pointer);
+            for m in [ToNet::ReleaseAll, ToNet::Hangup] {
+                assert!(!held_back(&m, recovering, held));
+            }
+        }
     }
 }

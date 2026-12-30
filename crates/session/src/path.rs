@@ -21,15 +21,28 @@ pub fn check_path_report(mut r: PathReport) -> Option<PathReport> {
     if path == PathType::Unspecified {
         return None;
     }
-    let region_ok = r.relay_region.len() <= MAX_REGION_LEN
-        && r.relay_region
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    if !region_ok {
+    if !region_ok(&r.relay_region) {
         return None;
     }
     r.loss_permille = r.loss_permille.min(1000);
     Some(r)
+}
+
+fn region_ok(region: &str) -> bool {
+    region.len() <= MAX_REGION_LEN
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// A relay's region as the signaling server names it: it is shown and
+/// logged, so anything but a short lowercase code becomes empty (unknown).
+pub fn checked_region(region: String) -> String {
+    if region_ok(&region) {
+        region
+    } else {
+        String::new()
+    }
 }
 
 /// How slow a path is, for showing the slower of the two sides' paths

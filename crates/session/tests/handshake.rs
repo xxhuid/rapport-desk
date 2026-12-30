@@ -357,10 +357,11 @@ fn only_an_answer_to_a_new_ping_ends_the_recovery() {
     // The next ping does not wait for its turn.
     let new = answered_ping(&mut c, &mut a, t1);
     assert_eq!(new.len(), 1);
-    // No ICE restart was needed: no input to tell apart.
+    // Keys let go meanwhile were not sent, ICE restart or not.
+    let release = c.release_all();
     assert_eq!(
         c.on_control(t1, &new[0].data).unwrap(),
-        vec![ControllerEvent::Resumed]
+        vec![ControllerEvent::Resumed, ControllerEvent::Send(release)]
     );
 }
 
@@ -457,6 +458,35 @@ fn keys_are_released_while_messages_are_blocked_and_work_afterwards() {
     assert!(a.tick(t + S * 3).contains(&AgentAction::ReleaseAll));
 }
 
+/// Review of PR #81: Shift was released at the agent, so an Enter typed
+/// now must not arrive later without it.
+#[test]
+fn input_is_held_back_while_the_agent_does_not_answer() {
+    let t0 = Instant::now();
+    let (mut c, mut a, _) = handshake(t0, vec![Permission::Input]);
+    let release = ControllerEvent::Send(c.release_all());
+    c.on_traffic(t0, 0, 0);
+    let mut released = Vec::new();
+    for s in 1..=10u32 {
+        let now = t0 + S * s;
+        c.on_traffic(now, u64::from(s), u64::from(s));
+        if c.tick(now).contains(&release) {
+            released.push(s);
+        }
+        assert_eq!(c.input_held(), s >= 3, "at {s} s");
+    }
+    assert_eq!(released, [3], "once");
+    assert!(c.recovering_since().is_none());
+    // Any answer shows that messages get through again.
+    let t = t0 + S * 11;
+    let pong = answered_ping(&mut c, &mut a, t);
+    assert!(c.on_control(t, &pong[0].data).unwrap().is_empty());
+    assert!(!c.input_held());
+    // Nothing is sent during a recovery either.
+    c.interrupt(t, Cause::IceFailed);
+    assert!(c.input_held());
+}
+
 /// Only the way to the agent broke for a moment; the controller noticed
 /// nothing and will not restart ICE.
 #[test]
@@ -482,6 +512,14 @@ fn the_agent_goes_on_when_the_path_comes_back_by_itself() {
     a.tick(t0 + S * 16);
     assert!(a.is_recovering());
     assert!(a.on_traffic(t0 + S * 17, 100, 0).is_empty());
+
+    // Nor do they bring back a session that heard nothing for so long, and
+    // its 40 s do not start anew.
+    let mut a = start();
+    a.tick(t0 + S * 3);
+    assert!(a.on_traffic(t0 + S * 16, 11, 0).is_empty());
+    assert!(a.is_recovering());
+    assert!(a.tick(t0 + S * 43).contains(&AgentAction::SessionLost));
 
     // Nor do they end a recovery with an ICE restart.
     let mut a = start();
@@ -512,11 +550,20 @@ fn recoveries_that_bring_no_message_end_the_session() {
         a.reconnected(now);
         now += DATA_TIMEOUT;
     }
-    assert!(c.tick(now).contains(&ControllerEvent::SessionLost));
+    // The cause is reported for the log.
+    let ev = c.tick(now);
+    assert!(ev.ends_with(&[
+        ControllerEvent::Interrupted(Cause::NoData),
+        ControllerEvent::SessionLost
+    ]));
     let acts = a.tick(now);
     assert_eq!(
         not_sends(&acts),
-        [&AgentAction::ReleaseAll, &AgentAction::SessionLost]
+        [
+            &AgentAction::ReleaseAll,
+            &AgentAction::Interrupted(Cause::NoData),
+            &AgentAction::SessionLost
+        ]
     );
     assert!(c.tick(now + S).is_empty() && a.tick(now + S).is_empty());
 }
@@ -757,6 +804,21 @@ fn path_reports_flow_both_ways_and_bad_ones_are_dropped() {
         a.peer_path().map(|r| r.path),
         Some(PathType::PathDirectV4 as i32)
     );
+}
+
+/// The signaling server names the regions, and they are logged.
+#[test]
+fn a_region_that_is_no_short_code_counts_as_unknown() {
+    use rapport_session::path::checked_region;
+    for (given, want) in [
+        ("usw", "usw"),
+        ("", ""),
+        ("US-West", ""),
+        ("x\nsession ended", ""),
+        ("abcdefghijklmnopq", ""),
+    ] {
+        assert_eq!(checked_region(given.to_owned()), want);
+    }
 }
 
 #[test]

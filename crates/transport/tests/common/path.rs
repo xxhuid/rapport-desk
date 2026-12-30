@@ -37,6 +37,8 @@ struct Cut {
     agent: AtomicBool,
     /// Loses this many of 1000 packets at random, both ways.
     loss: AtomicU64,
+    /// Loses everything but STUN, both ways.
+    only_stun: AtomicBool,
 }
 
 /// A path between two peers on this computer: each learns only addresses
@@ -74,6 +76,12 @@ impl Path {
         self.cut.loss.store(permille, Ordering::SeqCst);
     }
 
+    /// From now on only STUN gets through: ICE's checks, but no data.
+    #[allow(dead_code)]
+    pub fn only_stun(&self) {
+        self.cut.only_stun.store(true, Ordering::SeqCst);
+    }
+
     /// `c`, a candidate of `owner`, as the other side is to see it.
     pub async fn through(&self, owner: To, mut c: IceCandidate) -> IceCandidate {
         // candidate:<foundation> <component> <transport> <priority> <ip> <port> ...
@@ -97,7 +105,12 @@ impl Path {
                             To::Agent => &cut.agent,
                         };
                         let loss = cut.loss.load(Ordering::SeqCst);
-                        if lost.load(Ordering::SeqCst) || random() % 1000 < loss {
+                        // STUN's magic cookie (RFC 8489).
+                        let stun = buf[..n].get(4..8) == Some(&[0x21, 0x12, 0xA4, 0x42]);
+                        if lost.load(Ordering::SeqCst)
+                            || (cut.only_stun.load(Ordering::SeqCst) && !stun)
+                            || random() % 1000 < loss
+                        {
                             continue;
                         }
                         // It arrives from the address the receiver knows.

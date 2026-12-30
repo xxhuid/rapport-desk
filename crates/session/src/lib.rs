@@ -31,7 +31,8 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// is broken (recovery design §13.3).
 pub const DATA_TIMEOUT: Duration = Duration::from_secs(3);
 /// Agent: no message for this long releases every key, even if the path
-/// still works (recovery design §13.3).
+/// still works (recovery design §13.3). Controller: no answer to its own
+/// pings for this long holds the user's input back (§13.12).
 pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Controller: no answer to its own pings nor to ICE's checks for this long
 /// means the agent does not hear it, even if the agent is still heard

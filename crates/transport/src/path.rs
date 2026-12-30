@@ -21,10 +21,12 @@ pub struct PathInfo {
 }
 
 /// What arrived on the path in use, to tell a broken path from a blocked
-/// channel (recovery design §13.3). Counted before decryption: whoever can
-/// send to our port can raise `bytes`.
+/// channel (recovery design §13.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Traffic {
+    /// Packets other than STUN (so no connectivity checks) from the
+    /// selected remote address, once ICE authenticated it. Counted before
+    /// decryption: whoever can send from that address can raise it.
     pub bytes: u64,
     /// Answers to our ICE connectivity checks, which go out every 2 s:
     /// both directions work.
