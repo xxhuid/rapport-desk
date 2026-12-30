@@ -11,7 +11,7 @@ use rapport_crypto::IdentityKey;
 use rapport_crypto::identity::sign_register;
 use rapport_protocol::v1::{
     ClientHello, Error as ErrorMsg, ErrorCode, HeartbeatAck, LoggedIn, PeerEnvelope, Register,
-    Registered, ServerHello, SignalMessage, signal_message::Body,
+    Registered, Sealed, ServerHello, SignalMessage, peer_envelope, signal_message::Body,
 };
 use rapport_signal_server::config::{Config, FileConfig, TurnSecret};
 use rapport_signal_server::server;
@@ -468,6 +468,152 @@ async fn a_session_message_after_a_silence_checks_the_connection() {
     assert!(matches!(take(&mut ws).await, Some(Body::Heartbeat(_))));
     // Not answered: reconnects.
     accept(&mut conns).await;
+}
+
+// ---------------------------------------------------------------------------
+// Connecting while a session waits for signaling (recovery design §13.5)
+// ---------------------------------------------------------------------------
+
+/// A server that takes TCP connections but answers nothing, like one behind
+/// a path that broke. Yields what each client sent until it closed.
+async fn silent_server() -> (String, mpsc::Receiver<Vec<u8>>) {
+    use tokio::io::AsyncReadExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut sent = Vec::new();
+                let _ = stream.read_to_end(&mut sent).await;
+                let _ = tx.send(sent).await;
+            });
+        }
+    });
+    (format!("ws://{addr}/v1/ws"), rx)
+}
+
+/// A server that closes every connection at once; reports when each came.
+async fn refusing_server() -> (String, mpsc::Receiver<std::time::Instant>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+            if tx.send(std::time::Instant::now()).await.is_err() {
+                return;
+            }
+        }
+    });
+    (format!("ws://{addr}/v1/ws"), rx)
+}
+
+fn spawn_known(cfg: ClientConfig) -> (SignalHandle, mpsc::Receiver<SignalEvent>) {
+    let key = Arc::new(IdentityKey::generate().unwrap());
+    let (tx, rx) = mpsc::channel(16);
+    let (h, _task) = spawn(cfg, key, known_ids(), tx);
+    (h, rx)
+}
+
+fn sealed() -> Body {
+    Body::Peer(PeerEnvelope {
+        body: Some(peer_envelope::Body::Sealed(Sealed::default())),
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn in_a_hurry_the_second_address_is_tried_next_to_the_first() {
+    let (silent, mut closed) = silent_server().await;
+    let (url, mut conns) = fake_server().await;
+    let mut cfg = client_config(&[silent, url]);
+    cfg.timing.connect = Duration::from_secs(60);
+    cfg.timing.second_after = Duration::from_millis(500);
+    let start = std::time::Instant::now();
+    let (h, _rx) = spawn_known(cfg);
+    let _hurry = h.hurry();
+    let mut ws = accept(&mut conns).await;
+    assert!(start.elapsed() >= Duration::from_millis(500));
+    assert!(start.elapsed() < Duration::from_secs(4), "not in parallel");
+    log_in(&mut ws, 30).await;
+    online(&h).await;
+    // The other attempt was given up after its upgrade request: only one
+    // connection may log in.
+    let sent = tokio::time::timeout(WAIT, closed.recv())
+        .await
+        .expect("closed in time")
+        .unwrap();
+    assert!(sent.starts_with(b"GET "), "{sent:?}");
+    assert!(sent.ends_with(b"\r\n\r\n"), "{sent:?}");
+    // And nobody connects again.
+    let again = tokio::time::timeout(Duration::from_millis(1500), conns.recv()).await;
+    assert!(again.is_err());
+}
+
+#[tokio::test]
+async fn without_a_hurry_the_addresses_are_tried_one_after_the_other() {
+    let (silent, _closed) = silent_server().await;
+    let (url, mut conns) = fake_server().await;
+    let mut cfg = client_config(&[silent, url]);
+    cfg.timing.connect = Duration::from_secs(2);
+    cfg.timing.second_after = Duration::from_millis(100);
+    cfg.timing.urgent_connect = Duration::from_millis(100);
+    let start = std::time::Instant::now();
+    let (_h, _rx) = spawn_known(cfg);
+    accept(&mut conns).await;
+    assert!(start.elapsed() >= Duration::from_secs(2));
+}
+
+/// The network changed: signaling is lost and backs off before the session
+/// notices anything. Both a session here and a controller's restart request
+/// (also one that cannot be sent) end the wait.
+#[tokio::test]
+async fn a_session_that_needs_signaling_ends_the_backoff() {
+    let run = |by_message: bool| async move {
+        let (url, mut tries) = refusing_server().await;
+        let mut cfg = client_config(&[url]);
+        cfg.timing.urgent_spacing = Duration::from_millis(100);
+        cfg.timing.urgent_retry = Duration::from_millis(200);
+        let (h, _rx) = spawn_known(cfg);
+        // After about 0, 1 and 3 s; the next one is due 3.2 s later or more.
+        for _ in 0..3 {
+            tokio::time::timeout(WAIT, tries.recv())
+                .await
+                .expect("a try")
+                .unwrap();
+        }
+        wait_status(&h, |s| *s == Status::Offline(OfflineReason::Disconnected)).await;
+        let start = std::time::Instant::now();
+        let _hurry = (!by_message).then(|| h.hurry());
+        if by_message {
+            assert_eq!(h.send(sealed()), Err(SendError::Offline));
+        }
+        let next = tokio::time::timeout(WAIT, tries.recv())
+            .await
+            .expect("a try")
+            .unwrap();
+        assert!(next - start < Duration::from_secs(2), "{:?}", next - start);
+    };
+    tokio::join!(run(false), run(true));
+}
+
+/// The server accepts 60 new connections a minute from one address.
+#[tokio::test]
+async fn a_hurry_does_not_flood_a_server_that_refuses() {
+    let (url, mut tries) = refusing_server().await;
+    let mut cfg = client_config(&[url]);
+    cfg.timing.urgent_retry = Duration::from_millis(50);
+    cfg.timing.urgent_spacing = Duration::from_secs(1);
+    let (h, _rx) = spawn_known(cfg);
+    let _hurry = h.hurry();
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let mut n = 0;
+    while tries.try_recv().is_ok() {
+        n += 1;
+    }
+    assert!((2..=4).contains(&n), "{n} connections in 3.5 s");
 }
 
 #[tokio::test]

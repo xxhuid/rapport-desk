@@ -40,6 +40,9 @@ serde_json = "1.0.154"
 subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "signal"] }
+# TLS to the signaling server as a step of its own, to time it; already in
+# the lock file through tokio-tungstenite.
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
 toml = "1.2.3"
 tracing = "0.1.44"

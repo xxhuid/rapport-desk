@@ -487,6 +487,25 @@ fn input_is_held_back_while_the_agent_does_not_answer() {
     assert!(c.input_held());
 }
 
+/// The input was held back before the connection broke, too: once ICE is
+/// back the user can type, without waiting for the first answer.
+#[test]
+fn input_held_back_before_a_break_is_free_after_the_recovery() {
+    let t0 = Instant::now();
+    let (mut c, _, _) = handshake(t0, vec![Permission::Input]);
+    c.on_traffic(t0, 0, 0);
+    for s in 1..=4u32 {
+        c.on_traffic(t0 + S * s, u64::from(s), u64::from(s));
+        c.tick(t0 + S * s);
+    }
+    assert!(c.input_held() && c.recovering_since().is_none());
+    c.interrupt(t0 + S * 4, Cause::IceFailed);
+    c.restart_sent();
+    assert!(c.input_held());
+    c.reconnected(t0 + S * 5);
+    assert!(!c.input_held());
+}
+
 /// Only the way to the agent broke for a moment; the controller noticed
 /// nothing and will not restart ICE.
 #[test]
