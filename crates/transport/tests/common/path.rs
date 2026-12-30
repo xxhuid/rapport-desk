@@ -5,14 +5,23 @@
 
 use rapport_transport::IceCandidate;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::net::UdpSocket;
 use tokio::task::AbortHandle;
 
+/// Every packet takes this long while the path is lossy.
+const LOSSY_DELAY: std::time::Duration = std::time::Duration::from_millis(40);
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn random() -> u64 {
+    // Seeded anew each time; good enough to drop packets.
+    RandomState::new().build_hasher().finish()
 }
 
 /// Which end a packet is on its way to.
@@ -26,6 +35,10 @@ pub enum To {
 struct Cut {
     controller: AtomicBool,
     agent: AtomicBool,
+    /// Loses this many of 1000 packets at random, both ways.
+    loss: AtomicU64,
+    /// Loses everything but STUN, both ways.
+    only_stun: AtomicBool,
 }
 
 /// A path between two peers on this computer: each learns only addresses
@@ -55,6 +68,20 @@ impl Path {
         }
     }
 
+    /// Loses `permille` of the packets at random from now on and delays the
+    /// rest a little; the path itself stays up.
+    // Not every test file that uses this module needs it.
+    #[allow(dead_code)]
+    pub fn lose(&self, permille: u64) {
+        self.cut.loss.store(permille, Ordering::SeqCst);
+    }
+
+    /// From now on only STUN gets through: ICE's checks, but no data.
+    #[allow(dead_code)]
+    pub fn only_stun(&self) {
+        self.cut.only_stun.store(true, Ordering::SeqCst);
+    }
+
     /// `c`, a candidate of `owner`, as the other side is to see it.
     pub async fn through(&self, owner: To, mut c: IceCandidate) -> IceCandidate {
         // candidate:<foundation> <component> <transport> <priority> <ip> <port> ...
@@ -77,13 +104,26 @@ impl Path {
                             To::Controller => &cut.controller,
                             To::Agent => &cut.agent,
                         };
-                        if lost.load(Ordering::SeqCst) {
+                        let loss = cut.loss.load(Ordering::SeqCst);
+                        // STUN's magic cookie (RFC 8489).
+                        let stun = buf[..n].get(4..8) == Some(&[0x21, 0x12, 0xA4, 0x42]);
+                        if lost.load(Ordering::SeqCst)
+                            || (cut.only_stun.load(Ordering::SeqCst) && !stun)
+                            || random() % 1000 < loss
+                        {
                             continue;
                         }
                         // It arrives from the address the receiver knows.
                         let as_known = lock(&ends).get(&from).cloned();
-                        if let Some(s) = as_known {
+                        let Some(s) = as_known else { continue };
+                        if loss == 0 {
                             let _ = s.send_to(&buf[..n], real).await;
+                        } else {
+                            let data = buf[..n].to_vec();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(LOSSY_DELAY).await;
+                                let _ = s.send_to(&data, real).await;
+                            });
                         }
                     }
                 });

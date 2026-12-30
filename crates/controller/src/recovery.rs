@@ -254,7 +254,7 @@ pub(crate) fn ice_servers(t: TurnCredentials) -> Vec<IceServer> {
     t.servers
         .into_iter()
         .map(|s| IceServer {
-            region: s.region,
+            region: rapport_session::path::checked_region(s.region),
             urls: s.urls,
             username: t.username.clone(),
             credential: t.password.clone(),

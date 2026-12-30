@@ -3,7 +3,7 @@
 
 use crate::assembler::{Assembler, Output};
 use crate::keyframe::KeyframeForwarder;
-use crate::path::{Cand, Kind, LinkStats, PathInfo, Routes, classify};
+use crate::path::{Cand, Kind, LinkStats, PathInfo, Routes, Traffic, classify};
 use crate::turn_bridge::{Dial, TurnBridge, parse_turn_url, platform_tls};
 use crate::{
     Channel, Event, IceCandidate, IceServer, RelayTransport, Role, TransportConfig, TransportError,
@@ -742,6 +742,16 @@ impl Peer {
     pub async fn path(&self) -> Option<PathInfo> {
         let report = self.pc.get_stats(Instant::now(), StatsSelector::None).await;
         self.path_in(&report).await
+    }
+
+    /// What arrived on the path in use so far; it starts anew on another
+    /// path. `None` without one.
+    pub async fn traffic(&self) -> Option<Traffic> {
+        let report = self.pc.get_stats(Instant::now(), StatsSelector::None).await;
+        selected_pair_stats(&report).map(|p| Traffic {
+            bytes: p.bytes_received,
+            checks: p.responses_received,
+        })
     }
 
     /// Counters for `PathReport` (design §4.3).

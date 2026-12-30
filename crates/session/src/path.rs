@@ -21,15 +21,28 @@ pub fn check_path_report(mut r: PathReport) -> Option<PathReport> {
     if path == PathType::Unspecified {
         return None;
     }
-    let region_ok = r.relay_region.len() <= MAX_REGION_LEN
-        && r.relay_region
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    if !region_ok {
+    if !region_ok(&r.relay_region) {
         return None;
     }
     r.loss_permille = r.loss_permille.min(1000);
     Some(r)
+}
+
+fn region_ok(region: &str) -> bool {
+    region.len() <= MAX_REGION_LEN
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// A relay's region as the signaling server names it: it is shown and
+/// logged, so anything but a short lowercase code becomes empty (unknown).
+pub fn checked_region(region: String) -> String {
+    if region_ok(&region) {
+        region
+    } else {
+        String::new()
+    }
 }
 
 /// How slow a path is, for showing the slower of the two sides' paths
@@ -184,6 +197,8 @@ impl std::fmt::Display for PathLogLine {
 #[derive(Debug)]
 pub struct PathLog {
     current: PathType,
+    /// The latest report: path, region, round trip, loss.
+    latest: String,
     since: Instant,
     rtt_sum: u64,
     rtt_n: u64,
@@ -196,6 +211,7 @@ impl PathLog {
     pub fn new(now: Instant) -> Self {
         Self {
             current: PathType::Unspecified,
+            latest: "no path known".to_owned(),
             since: now,
             rtt_sum: 0,
             rtt_n: 0,
@@ -203,6 +219,11 @@ impl PathLog {
             kbps_sum: 0,
             n: 0,
         }
+    }
+
+    /// The latest report, to log with an interruption.
+    pub fn latest(&self) -> &str {
+        &self.latest
     }
 
     /// One report of ours (or the combined path); lines to log, if any.
@@ -217,6 +238,16 @@ impl PathLog {
             });
             self.current = path;
         }
+        let region = match r.relay_region.as_str() {
+            "" => String::new(),
+            region => format!(" ({region})"),
+        };
+        self.latest = format!(
+            "{}{region}, rtt {} ms, loss {}‰",
+            path.as_str_name(),
+            r.rtt_ms,
+            r.loss_permille
+        );
         if r.rtt_ms > 0 {
             self.rtt_sum += u64::from(r.rtt_ms);
             self.rtt_n += 1;

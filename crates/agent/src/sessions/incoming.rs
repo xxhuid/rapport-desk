@@ -36,7 +36,7 @@ use rapport_session::establish::{
 };
 use rapport_session::path::{PathLog, combined_path};
 use rapport_session::recovery::{RestartGate, TURN_REFRESH_MARGIN};
-use rapport_session::{AgentAction, AgentSession, Outgoing};
+use rapport_session::{AgentAction, AgentSession, Cause, Outgoing};
 use rapport_transport::{
     Event, IceCandidate, IceServer, Peer, Role, TransportConfig, sdp_fingerprint,
 };
@@ -984,7 +984,7 @@ impl Incoming {
             return Ok(());
         }
         // The controller may have noticed first (design §5.3 step 6).
-        let actions = live.session.interrupt(Instant::now());
+        let actions = live.session.interrupt(Instant::now(), Cause::PeerRestart);
         if let Some(end) = self.run_actions(live, actions).await {
             return Err(end);
         }
@@ -1280,14 +1280,13 @@ impl Incoming {
             // (design §5.1); one that never connected is over.
             // Not started yet: nothing to recover (finding 4).
             Event::Failed if live.verified && live.session.is_started() => {
-                let actions = live.session.interrupt(Instant::now());
+                let actions = live.session.interrupt(Instant::now(), Cause::IceFailed);
                 self.run_actions(live, actions).await
             }
             Event::Failed | Event::Closed => Some(End::quiet(EndReason::Lost)),
-            // ICE may recover; the session heartbeat decides (3 s).
+            // ICE may recover; the session decides (design §13.3).
             Event::Disconnected => {
-                tracing::debug!("session {:?}: connection interrupted", self.id);
-                live.session.end_grace();
+                tracing::debug!("session {:?}: ICE disconnected", self.id);
                 None
             }
             _ => None,
@@ -1357,7 +1356,11 @@ impl Incoming {
                 ErrorCode::ConnectTimeout,
             ));
         }
-        let actions = live.session.tick(now);
+        let mut actions = match live.peer.traffic().await {
+            Some(t) => live.session.on_traffic(now, t.bytes, t.checks),
+            None => Vec::new(),
+        };
+        actions.extend(live.session.tick(now));
         if let Some(end) = self.run_actions(live, actions).await {
             return Some(end);
         }
@@ -1434,7 +1437,7 @@ impl Incoming {
                     ));
                     tracing::info!("session {:?}: streaming display #{display_id}", self.id);
                 }
-                AgentAction::Interrupted => {
+                AgentAction::Interrupted(cause) => {
                     // Design §5.3 step 1: no capture or encoding for a path
                     // that is down; the session itself stays.
                     live.media = None;
@@ -1442,7 +1445,12 @@ impl Incoming {
                     // The restart comes over signaling, which may have
                     // broken too (design §12.4).
                     self.signal.probe();
-                    tracing::info!("session {:?}: connection interrupted, waiting", self.id);
+                    tracing::info!(
+                        "session {:?}: connection interrupted ({cause}; {}; {})",
+                        self.id,
+                        live.session.silence(Instant::now()),
+                        live.path_log.latest()
+                    );
                     let _ = self
                         .manager
                         .send(FromSession::Recovering {
@@ -1612,7 +1620,7 @@ fn ice_servers(t: TurnCredentials) -> Vec<IceServer> {
     t.servers
         .into_iter()
         .map(|s| IceServer {
-            region: s.region,
+            region: rapport_session::path::checked_region(s.region),
             urls: s.urls,
             username: t.username.clone(),
             credential: t.password.clone(),

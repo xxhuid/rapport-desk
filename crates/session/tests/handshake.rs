@@ -5,7 +5,7 @@ use rapport_protocol::Channel;
 use rapport_protocol::v1::{DisplayInfo, NoticeKind, Permission, QualityMode, QualitySettings};
 use rapport_session::agent::InputCommand;
 use rapport_session::{
-    AgentAction, AgentSession, ControllerEvent, ControllerSession, HEARTBEAT_TIMEOUT, Outgoing,
+    AgentAction, AgentSession, Cause, ControllerEvent, ControllerSession, DATA_TIMEOUT, Outgoing,
     SessionError,
 };
 use std::time::{Duration, Instant};
@@ -223,28 +223,34 @@ fn a_heartbeat_timeout_starts_recovery_and_releases_keys_once() {
     let t0 = Instant::now();
     let (_, mut a, _) = handshake(t0, vec![Permission::Input]);
     assert!(not_sends(&a.tick(t0 + Duration::from_millis(500))).is_empty());
-    let dead = a.tick(t0 + HEARTBEAT_TIMEOUT);
+    let dead = a.tick(t0 + DATA_TIMEOUT);
     assert_eq!(
         not_sends(&dead),
-        vec![&AgentAction::ReleaseAll, &AgentAction::Interrupted]
+        vec![
+            &AgentAction::ReleaseAll,
+            &AgentAction::Interrupted(Cause::NoData)
+        ]
     );
     assert!(a.is_recovering());
     // Only once; pings go on so the controller can answer.
-    let later = a.tick(t0 + HEARTBEAT_TIMEOUT * 2);
+    let later = a.tick(t0 + DATA_TIMEOUT * 2);
     assert!(not_sends(&later).is_empty());
     assert!(later.iter().any(|x| matches!(x, AgentAction::Send(_))));
     // No path reports while recovering.
-    assert!(!a.path_report_due(t0 + HEARTBEAT_TIMEOUT * 2));
+    assert!(!a.path_report_due(t0 + DATA_TIMEOUT * 2));
 }
 
 #[test]
 fn recovery_ends_with_the_next_control_message() {
     let t0 = Instant::now();
     let (mut c, mut a, _) = handshake(t0, vec![Permission::Input]);
-    let t1 = t0 + HEARTBEAT_TIMEOUT;
-    assert!(c.tick(t1).contains(&ControllerEvent::Interrupted));
+    let t1 = t0 + DATA_TIMEOUT;
+    assert!(
+        c.tick(t1)
+            .contains(&ControllerEvent::Interrupted(Cause::NoData))
+    );
     assert_eq!(c.recovering_since(), Some(t1));
-    assert!(not_sends(&a.tick(t1)).contains(&&AgentAction::Interrupted));
+    assert!(not_sends(&a.tick(t1)).contains(&&AgentAction::Interrupted(Cause::NoData)));
     // Input sent meanwhile is not injected.
     let key = c.key(4, true, None);
     assert!(a.on_input(t1, &key.data).unwrap().is_empty());
@@ -274,7 +280,7 @@ fn the_controller_waits_thirty_seconds_and_the_agent_forty() {
     use rapport_session::recovery::{AGENT_RECOVERY_LIMIT, RECOVERY_LIMIT};
     let t0 = Instant::now();
     let (mut c, mut a, _) = handshake(t0, vec![Permission::Input]);
-    let t1 = t0 + HEARTBEAT_TIMEOUT;
+    let t1 = t0 + DATA_TIMEOUT;
     c.tick(t1);
     a.tick(t1);
     let ms = Duration::from_millis(1);
@@ -324,7 +330,7 @@ fn unanswered_pings_interrupt_the_controller_though_it_hears_the_agent() {
         let now = t0 + S * s;
         // The controller's pings are lost; the agent's arrive.
         let ev = c.tick(now);
-        if ev.contains(&ControllerEvent::Interrupted) {
+        if ev.contains(&ControllerEvent::Interrupted(Cause::NoPong)) {
             interrupted.get_or_insert(s);
         }
         let ev = to_controller(&mut c, now, &a.tick(now));
@@ -341,17 +347,21 @@ fn only_an_answer_to_a_new_ping_ends_the_recovery() {
     let old = answered_ping(&mut c, &mut a, t0 + S);
     assert_eq!(old.len(), 1);
     let t1 = t0 + S * 2;
-    assert_eq!(c.interrupt(t1), vec![ControllerEvent::Interrupted]);
+    assert_eq!(
+        c.interrupt(t1, Cause::IceFailed),
+        vec![ControllerEvent::Interrupted(Cause::IceFailed)]
+    );
     // Late, from before the break.
     assert!(c.on_control(t1, &old[0].data).unwrap().is_empty());
     assert!(c.recovering_since().is_some());
     // The next ping does not wait for its turn.
     let new = answered_ping(&mut c, &mut a, t1);
     assert_eq!(new.len(), 1);
-    // No ICE restart was needed: no input to tell apart.
+    // Keys let go meanwhile were not sent, ICE restart or not.
+    let release = c.release_all();
     assert_eq!(
         c.on_control(t1, &new[0].data).unwrap(),
-        vec![ControllerEvent::Resumed]
+        vec![ControllerEvent::Resumed, ControllerEvent::Send(release)]
     );
 }
 
@@ -361,7 +371,7 @@ fn only_an_answer_to_a_new_ping_ends_the_recovery() {
 fn ice_connecting_after_a_restart_ends_the_recovery() {
     let t0 = Instant::now();
     let (mut c, mut a, _) = handshake(t0, vec![Permission::Input]);
-    let t1 = t0 + HEARTBEAT_TIMEOUT;
+    let t1 = t0 + DATA_TIMEOUT;
     c.tick(t1);
     a.tick(t1);
     // Without a restart it says nothing about the session.
@@ -378,47 +388,184 @@ fn ice_connecting_after_a_restart_ends_the_recovery() {
         vec![ControllerEvent::Resumed, ControllerEvent::Send(release)]
     );
     assert_eq!(a.reconnected(t2), vec![AgentAction::Resumed]);
-    // Silence is accepted for 16 s, no longer.
-    let quiet = |c: &mut ControllerSession, a: &mut AgentSession, now| {
-        !c.tick(now).contains(&ControllerEvent::Interrupted)
-            && !a.tick(now).contains(&AgentAction::Interrupted)
+    // `control` may be blocked for 16 s while something arrives, no longer.
+    let mut bytes = 0;
+    let mut tick = |c: &mut ControllerSession, a: &mut AgentSession, now| {
+        bytes += 100;
+        c.on_traffic(now, bytes, bytes);
+        assert!(a.on_traffic(now, bytes, bytes).is_empty());
+        (c.tick(now), a.tick(now))
     };
-    assert!(quiet(&mut c, &mut a, t2 + S * 15));
-    let t3 = t2 + S * 16;
-    assert!(c.tick(t3).contains(&ControllerEvent::Interrupted));
-    assert!(a.tick(t3).contains(&AgentAction::Interrupted));
+    for s in 1..16 {
+        let (ev, acts) = tick(&mut c, &mut a, t2 + S * s);
+        assert!(
+            !ev.iter()
+                .any(|e| matches!(e, ControllerEvent::Interrupted(_)))
+        );
+        // The keys were released when the path broke, and none came since.
+        assert!(not_sends(&acts).is_empty(), "at {s} s");
+    }
+    let (ev, acts) = tick(&mut c, &mut a, t2 + S * 16);
+    assert!(ev.contains(&ControllerEvent::Interrupted(Cause::ControlStalled)));
+    assert!(acts.contains(&AgentAction::Interrupted(Cause::ControlStalled)));
 }
 
 #[test]
-fn losing_the_path_or_the_first_message_ends_the_grace() {
+fn a_path_lost_again_after_a_recovery_is_noticed_after_three_seconds() {
     let t0 = Instant::now();
-    let recovered = || {
-        let (mut c, mut a, _) = handshake(t0, vec![Permission::Input]);
-        let t1 = t0 + HEARTBEAT_TIMEOUT;
-        c.tick(t1);
-        a.tick(t1);
+    let (mut c, mut a, _) = handshake(t0, vec![Permission::Input]);
+    let t1 = t0 + DATA_TIMEOUT;
+    c.tick(t1);
+    a.tick(t1);
+    c.restart_sent();
+    a.restart_accepted();
+    c.reconnected(t1 + S);
+    a.reconnected(t1 + S);
+    let almost = t1 + S * 4 - Duration::from_millis(1);
+    let gone = |c: &mut ControllerSession, a: &mut AgentSession, now| {
+        (
+            c.tick(now)
+                .contains(&ControllerEvent::Interrupted(Cause::NoData)),
+            a.tick(now)
+                .contains(&AgentAction::Interrupted(Cause::NoData)),
+        )
+    };
+    assert_eq!(gone(&mut c, &mut a, almost), (false, false));
+    assert_eq!(gone(&mut c, &mut a, t1 + S * 4), (true, true));
+}
+
+/// Packet loss blocks `control`, but the path works (design §13.2).
+#[test]
+fn keys_are_released_while_messages_are_blocked_and_work_afterwards() {
+    let t0 = Instant::now();
+    let (c, mut a, _) = handshake(t0, vec![Permission::Input]);
+    let down = c.key(4, true, None);
+    assert_eq!(a.on_input(t0 + S, &down.data).unwrap().len(), 1);
+    a.on_traffic(t0, 0, 0);
+    let mut released = Vec::new();
+    for s in 1..=10 {
+        let now = t0 + S * s;
+        a.on_traffic(now, u64::from(s), 0);
+        if not_sends(&a.tick(now)).contains(&&AgentAction::ReleaseAll) {
+            released.push(s);
+        }
+    }
+    assert_eq!(released, [4], "once, 3 s after the last message");
+    assert!(!a.is_recovering());
+    let t = t0 + S * 11;
+    assert_eq!(a.on_input(t, &down.data).unwrap().len(), 1);
+    a.on_traffic(t + S * 3, 99, 0);
+    assert!(a.tick(t + S * 3).contains(&AgentAction::ReleaseAll));
+}
+
+/// Review of PR #81: Shift was released at the agent, so an Enter typed
+/// now must not arrive later without it.
+#[test]
+fn input_is_held_back_while_the_agent_does_not_answer() {
+    let t0 = Instant::now();
+    let (mut c, mut a, _) = handshake(t0, vec![Permission::Input]);
+    let release = ControllerEvent::Send(c.release_all());
+    c.on_traffic(t0, 0, 0);
+    let mut released = Vec::new();
+    for s in 1..=10u32 {
+        let now = t0 + S * s;
+        c.on_traffic(now, u64::from(s), u64::from(s));
+        if c.tick(now).contains(&release) {
+            released.push(s);
+        }
+        assert_eq!(c.input_held(), s >= 3, "at {s} s");
+    }
+    assert_eq!(released, [3], "once");
+    assert!(c.recovering_since().is_none());
+    // Any answer shows that messages get through again.
+    let t = t0 + S * 11;
+    let pong = answered_ping(&mut c, &mut a, t);
+    assert!(c.on_control(t, &pong[0].data).unwrap().is_empty());
+    assert!(!c.input_held());
+    // Nothing is sent during a recovery either.
+    c.interrupt(t, Cause::IceFailed);
+    assert!(c.input_held());
+}
+
+/// Only the way to the agent broke for a moment; the controller noticed
+/// nothing and will not restart ICE.
+#[test]
+fn the_agent_goes_on_when_the_path_comes_back_by_itself() {
+    let t0 = Instant::now();
+    let start = || {
+        let (_, mut a, _) = handshake(t0, vec![Permission::Input]);
+        a.on_traffic(t0, 10, 0);
+        a
+    };
+    let mut a = start();
+    a.tick(t0 + S * 3);
+    assert!(a.is_recovering());
+    assert!(a.on_traffic(t0 + S * 4, 10, 0).is_empty());
+    assert_eq!(a.on_traffic(t0 + S * 4, 11, 0), [AgentAction::Resumed]);
+    // Bytes alone do not keep it going: 16 s after the last message.
+    for s in 5..16 {
+        a.on_traffic(t0 + S * s, 11 + u64::from(s), 0);
+        a.tick(t0 + S * s);
+        assert!(!a.is_recovering(), "at {s} s");
+    }
+    a.on_traffic(t0 + S * 16, 99, 0);
+    a.tick(t0 + S * 16);
+    assert!(a.is_recovering());
+    assert!(a.on_traffic(t0 + S * 17, 100, 0).is_empty());
+
+    // Nor do they bring back a session that heard nothing for so long, and
+    // its 40 s do not start anew.
+    let mut a = start();
+    a.tick(t0 + S * 3);
+    assert!(a.on_traffic(t0 + S * 16, 11, 0).is_empty());
+    assert!(a.is_recovering());
+    assert!(a.tick(t0 + S * 43).contains(&AgentAction::SessionLost));
+
+    // Nor do they end a recovery with an ICE restart.
+    let mut a = start();
+    a.tick(t0 + S * 3);
+    a.restart_accepted();
+    assert!(a.on_traffic(t0 + S * 4, 11, 0).is_empty());
+    assert!(a.is_recovering());
+}
+
+/// Checks get through, messages never do (review of PR #79, low 2).
+#[test]
+fn recoveries_that_bring_no_message_end_the_session() {
+    let t0 = Instant::now();
+    let (mut c, mut a, _) = handshake(t0, vec![Permission::Input]);
+    let mut now = t0 + DATA_TIMEOUT;
+    for _ in 0..3 {
+        assert!(
+            c.tick(now)
+                .contains(&ControllerEvent::Interrupted(Cause::NoData))
+        );
+        assert!(
+            a.tick(now)
+                .contains(&AgentAction::Interrupted(Cause::NoData))
+        );
         c.restart_sent();
         a.restart_accepted();
-        c.reconnected(t1 + S);
-        a.reconnected(t1 + S);
-        (c, a, t1 + S * 2)
-    };
-    let (mut c, mut a, t) = recovered();
-    c.end_grace();
-    a.end_grace();
-    assert!(c.tick(t).contains(&ControllerEvent::Interrupted));
-    assert!(a.tick(t).contains(&AgentAction::Interrupted));
-
-    let (mut c, mut a, t) = recovered();
-    for o in answered_ping(&mut c, &mut a, t) {
-        c.on_control(t, &o.data).unwrap();
+        c.reconnected(now);
+        a.reconnected(now);
+        now += DATA_TIMEOUT;
     }
-    let ok = t + HEARTBEAT_TIMEOUT - Duration::from_millis(1);
-    assert!(!c.tick(ok).contains(&ControllerEvent::Interrupted));
-    assert!(!a.tick(ok).contains(&AgentAction::Interrupted));
-    let t = t + HEARTBEAT_TIMEOUT;
-    assert!(c.tick(t).contains(&ControllerEvent::Interrupted));
-    assert!(a.tick(t).contains(&AgentAction::Interrupted));
+    // The cause is reported for the log.
+    let ev = c.tick(now);
+    assert!(ev.ends_with(&[
+        ControllerEvent::Interrupted(Cause::NoData),
+        ControllerEvent::SessionLost
+    ]));
+    let acts = a.tick(now);
+    assert_eq!(
+        not_sends(&acts),
+        [
+            &AgentAction::ReleaseAll,
+            &AgentAction::Interrupted(Cause::NoData),
+            &AgentAction::SessionLost
+        ]
+    );
+    assert!(c.tick(now + S).is_empty() && a.tick(now + S).is_empty());
 }
 
 /// Recovery design §12.13: a key pressed as the path broke arrives seconds
@@ -428,7 +575,7 @@ fn input_from_before_a_restart_is_not_injected() {
     let t0 = Instant::now();
     let (mut c, mut a, _) = handshake(t0, vec![Permission::Input]);
     let stale = c.key(0x28, true, None);
-    let t1 = t0 + HEARTBEAT_TIMEOUT;
+    let t1 = t0 + DATA_TIMEOUT;
     c.tick(t1);
     a.tick(t1);
     c.restart_sent();
@@ -463,7 +610,7 @@ fn an_older_controller_keeps_its_input_after_a_restart() {
         body: Some(Body::SessionHello(SessionHello::default())),
     };
     a.on_control(t0, &hello.encode_to_vec()).unwrap();
-    a.interrupt(t0);
+    a.interrupt(t0, Cause::IceFailed);
     a.restart_accepted();
     a.reconnected(t0);
     let c = ControllerSession::new(t0, vec![], 1);
@@ -475,15 +622,27 @@ fn an_older_controller_keeps_its_input_after_a_restart() {
 fn ice_failure_interrupts_at_once_but_only_an_active_session() {
     let t0 = Instant::now();
     let mut fresh = ControllerSession::new(t0, vec![Permission::View], 1);
-    assert!(fresh.interrupt(t0).is_empty(), "not started");
-    let (mut c, mut a, _) = handshake(t0, vec![Permission::Input]);
-    assert_eq!(c.interrupt(t0), vec![ControllerEvent::Interrupted]);
-    assert!(c.interrupt(t0).is_empty(), "already recovering");
-    assert_eq!(
-        a.interrupt(t0),
-        vec![AgentAction::ReleaseAll, AgentAction::Interrupted]
+    assert!(
+        fresh.interrupt(t0, Cause::IceFailed).is_empty(),
+        "not started"
     );
-    assert!(a.interrupt(t0).is_empty());
+    let (mut c, mut a, _) = handshake(t0, vec![Permission::Input]);
+    assert_eq!(
+        c.interrupt(t0, Cause::IceFailed),
+        vec![ControllerEvent::Interrupted(Cause::IceFailed)]
+    );
+    assert!(
+        c.interrupt(t0, Cause::IceFailed).is_empty(),
+        "already recovering"
+    );
+    assert_eq!(
+        a.interrupt(t0, Cause::IceFailed),
+        vec![
+            AgentAction::ReleaseAll,
+            AgentAction::Interrupted(Cause::IceFailed)
+        ]
+    );
+    assert!(a.interrupt(t0, Cause::IceFailed).is_empty());
 }
 
 #[test]
@@ -645,6 +804,21 @@ fn path_reports_flow_both_ways_and_bad_ones_are_dropped() {
         a.peer_path().map(|r| r.path),
         Some(PathType::PathDirectV4 as i32)
     );
+}
+
+/// The signaling server names the regions, and they are logged.
+#[test]
+fn a_region_that_is_no_short_code_counts_as_unknown() {
+    use rapport_session::path::checked_region;
+    for (given, want) in [
+        ("usw", "usw"),
+        ("", ""),
+        ("US-West", ""),
+        ("x\nsession ended", ""),
+        ("abcdefghijklmnopq", ""),
+    ] {
+        assert_eq!(checked_region(given.to_owned()), want);
+    }
 }
 
 #[test]

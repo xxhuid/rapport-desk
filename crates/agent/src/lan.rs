@@ -317,7 +317,11 @@ impl LanSession<'_> {
                 },
                 _ = tick.tick() => {
                     let now = Instant::now();
-                    let actions = self.session.tick(now);
+                    let mut actions = match self.peer.traffic().await {
+                        Some(t) => self.session.on_traffic(now, t.bytes, t.checks),
+                        None => Vec::new(),
+                    };
+                    actions.extend(self.session.tick(now));
                     if self.run_actions(actions).await? {
                         return Ok(());
                     }
@@ -389,9 +393,9 @@ impl LanSession<'_> {
                 }
                 // The LAN test has no signaling, so no ICE restart: the
                 // session waits up to 40 s for the path to come back by itself.
-                AgentAction::Interrupted => {
+                AgentAction::Interrupted(cause) => {
                     self.media = None;
-                    println!("  connection interrupted, waiting (up to 40 s)");
+                    println!("  connection interrupted ({cause}), waiting (up to 40 s)");
                 }
                 AgentAction::Resumed => {
                     let m = self.pipeline.subscribe(
@@ -424,7 +428,7 @@ impl LanSession<'_> {
                     }
                 }
                 AgentAction::SessionLost => {
-                    println!("  session lost (no heartbeat for 3 s)");
+                    println!("  session lost");
                     return Ok(true);
                 }
                 AgentAction::Hangup { reason } => {
