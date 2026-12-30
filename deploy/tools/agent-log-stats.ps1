@@ -17,7 +17,8 @@
       rapport-agent <version>[, data directory ...]    agent started
       shutting down[: <reason>]                        agent stopped
       signaling: online at <url> as <device id>        attempt succeeded
-      signaling: <url>: <error>                        attempt failed
+      signaling: <url>: <error>[ (N more since the last such line)]
+                                                       attempt(s) failed
       signaling: disconnected from <url> after N s: <why>
       signaling: another connection logged in ...      disconnected
     If the agent stopped without a "shutting down" line (PC turned off,
@@ -105,6 +106,9 @@ $failRe     = '^signaling: (?<url>wss?://\S+?): (?<why>.*)$'
 # How long each step of the attempt took: different every time, so not part
 # of the reason.
 $stagesRe   = '\s\((?:DNS|TCP|TLS|WebSocket) [^()]*\)$'
+# The same failure is written once a minute while a session waits; this many
+# more were left out.
+$moreRe     = '\s\((?<n>\d+) more since the last such line\)$'
 $refusedRe  = '^signaling: (?<url>wss?://\S+) (?<why>requires a newer version|refused the registration.*|does not know this device.*)$'
 
 # A running agent keeps today's file open for writing, which ReadAllLines
@@ -142,9 +146,16 @@ foreach ($f in $files) {
         } elseif ($msg -match $replacedRe) {
             $ev = @{ Kind = 'disconnected'; Url = ''; Why = 'another connection logged in with this device key' }
         } elseif (($mm = [regex]::Match($msg, $refusedRe)).Success) {
-            $ev = @{ Kind = 'failed'; Url = $mm.Groups['url'].Value; Why = $mm.Groups['why'].Value }
+            $ev = @{ Kind = 'failed'; Url = $mm.Groups['url'].Value; Why = $mm.Groups['why'].Value; Count = 1 }
         } elseif (($mm = [regex]::Match($msg, $failRe)).Success) {
-            $ev = @{ Kind = 'failed'; Url = $mm.Groups['url'].Value; Why = ($mm.Groups['why'].Value -replace $stagesRe, '') }
+            $why = $mm.Groups['why'].Value
+            $more = [regex]::Match($why, $moreRe)
+            $count = 1
+            if ($more.Success) {
+                $count += [int]$more.Groups['n'].Value
+                $why = $why.Substring(0, $more.Index)
+            }
+            $ev = @{ Kind = 'failed'; Url = $mm.Groups['url'].Value; Why = ($why -replace $stagesRe, ''); Count = $count }
         } else {
             $ev = @{ Kind = 'other' }
         }
@@ -239,10 +250,10 @@ foreach ($e in $events) {
                 $state = 'connecting'; $runningSince = $e.Time
                 $current = @{ Start = $e.Time; Kind = 'startup'; Why = 'logs begin offline'; Url = '' }
             }
-            $attempts++
-            (Get-UrlStats $e.Url).Failed++
+            $attempts += $e.Count
+            (Get-UrlStats $e.Url).Failed += $e.Count
             $why = $e.Why
-            if ($failReasons.ContainsKey($why)) { $failReasons[$why]++ } else { $failReasons[$why] = 1 }
+            if ($failReasons.ContainsKey($why)) { $failReasons[$why] += $e.Count } else { $failReasons[$why] = $e.Count }
             if ($null -ne $current -and $current.Kind -eq 'startup' -and $current.Why -eq 'agent started') {
                 $current.Why = "agent started; first error: $why"
             }

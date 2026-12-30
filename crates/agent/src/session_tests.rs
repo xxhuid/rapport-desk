@@ -4,7 +4,7 @@
 //! `rapport_session::establish` over loopback WebRTC.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rapport_crypto::{IdentityKey, PublicKey};
@@ -37,6 +37,7 @@ pub(crate) const PASSWORD: &[u8] = b"correct horse battery";
 /// Fake H.264 access units, one every 10 ms.
 struct Frames {
     starts: Arc<AtomicUsize>,
+    broken: Arc<AtomicBool>,
 }
 
 impl FrameSource for Frames {
@@ -48,6 +49,9 @@ impl FrameSource for Frames {
         self.starts.fetch_add(1, Ordering::SeqCst);
         let mut first = true;
         while !ctl.stopped() {
+            if self.broken.load(Ordering::SeqCst) {
+                return Err("the test broke the capture".into());
+            }
             let keyframe = ctl.take_keyframe() || first;
             first = false;
             let mut f = vec![0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }];
@@ -73,6 +77,8 @@ pub(crate) struct Agent {
     /// What the injector thread would check before each job.
     gate: crate::sessions::host::InputGate,
     captures: Arc<AtomicUsize>,
+    /// Set: the capture fails.
+    broken: Arc<AtomicBool>,
     /// Trusted devices and the allow list.
     pub(crate) controllers: Arc<crate::controllers::ControllerList>,
     /// What the tray and the indicator would show, and their commands.
@@ -92,7 +98,14 @@ impl Agent {
         let audit = Arc::new(MemoryAudit::default());
         let captures = Arc::new(AtomicUsize::new(0));
         let c = captures.clone();
-        let pipeline = MediaPipeline::new(move || Box::new(Frames { starts: c.clone() }));
+        let broken = Arc::new(AtomicBool::new(false));
+        let b = broken.clone();
+        let pipeline = MediaPipeline::new(move || {
+            Box::new(Frames {
+                starts: c.clone(),
+                broken: b.clone(),
+            })
+        });
         let (input_tx, input) = std::sync::mpsc::channel();
         let gate = crate::sessions::host::InputGate::default();
         let host = Host::new(
@@ -168,6 +181,7 @@ impl Agent {
                 input,
                 gate,
                 captures,
+                broken,
                 controllers,
                 view,
                 shell,
@@ -997,6 +1011,26 @@ async fn the_indicator_shows_the_session_and_disconnect_ends_it() {
         matches!(ev, ControllerEvent::Hangup { reason } if reason == ErrorCode::EndedByLocalUser as i32)
     );
     agent.view_until(|v| v.sessions.is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_controller_is_told_when_a_fault_ends_the_session() {
+    // Without the hangup it would wait 30 s for the agent to come back.
+    let (agent, url) = Agent::start(true).await;
+    let mut ctl = Controller::new(&url).await;
+    let mut c = ctl
+        .connect(&agent.id, PASSWORD, Offer::Honest)
+        .await
+        .unwrap();
+    c.start().await;
+    c.wait(|e| matches!(e, Event::VideoFrame { .. })).await;
+    agent.broken.store(true, Ordering::SeqCst);
+    let ev = c
+        .until_control(|e| matches!(e, ControllerEvent::Hangup { .. }))
+        .await;
+    assert!(
+        matches!(ev, ControllerEvent::Hangup { reason } if reason == ErrorCode::Internal as i32)
+    );
 }
 
 // -- trusted devices (docs/stage2-trusted-devices-design.md) -----------------

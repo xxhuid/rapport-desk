@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use rapport_protocol::MAX_MESSAGE_BYTES;
+use rapport_session::log_limit::{LeftOut, LogLimit};
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
@@ -166,12 +167,14 @@ pub(super) struct Opening {
 
 /// Opens a connection to `endpoints[first]`; while it is urgent, also to
 /// the address after it once the first took [`Timing::second_after`] or
-/// failed. Every attempt is logged here.
+/// failed. Every attempt is logged here; `repeated` holds back the same
+/// failure while it is urgent (`docs/stage2-congestion-design.md` §6).
 pub(super) async fn open_first(
     endpoints: &[Endpoint],
     first: usize,
     timing: &Timing,
     urgency: &Urgency,
+    repeated: &mut LogLimit,
 ) -> Opening {
     let started = Instant::now();
     let mut out = Opening {
@@ -191,7 +194,13 @@ pub(super) async fn open_first(
         };
         for slot in &mut slots {
             if let Some(a) = slot.take_if(|a| a.started.elapsed() >= limit) {
-                failed(&mut out, endpoints, &a, "connect timed out");
+                failed(
+                    &mut out,
+                    endpoints,
+                    &a,
+                    "connect timed out",
+                    urgent.then_some(&mut *repeated),
+                );
             }
         }
         let mut wake = started + timing.second_after;
@@ -220,6 +229,10 @@ pub(super) async fn open_first(
         match r {
             Ok(ws) => {
                 a.tracker.lock().finish();
+                // agent-log-stats.ps1 counts the failures.
+                for (line, more) in repeated.flush() {
+                    tracing::info!("signaling: {line}{more}");
+                }
                 tracing::info!(
                     "signaling: connected to {} ({})",
                     endpoints[a.endpoint],
@@ -237,18 +250,32 @@ pub(super) async fn open_first(
                 out.ws = Some(ws);
                 return out;
             }
-            Err(e) => failed(&mut out, endpoints, &a, &e),
+            Err(e) => {
+                let repeated = urgent.then_some(&mut *repeated);
+                failed(&mut out, endpoints, &a, &e, repeated);
+            }
         }
     }
 }
 
-fn failed(out: &mut Opening, endpoints: &[Endpoint], a: &Attempt, why: &str) {
+fn failed(
+    out: &mut Opening,
+    endpoints: &[Endpoint],
+    a: &Attempt,
+    why: &str,
+    repeated: Option<&mut LogLimit>,
+) {
     out.reached_server |= a.tracker.reached_server();
-    tracing::info!(
-        "signaling: {}: {why} ({})",
-        endpoints[a.endpoint],
-        a.tracker.lock().describe()
-    );
+    // The times of the steps differ every time: not part of what repeats.
+    let line = format!("{}: {why}", endpoints[a.endpoint]);
+    let more = match repeated {
+        Some(r) => match r.check(std::time::Instant::now(), &line) {
+            Some(more) => more,
+            None => return,
+        },
+        None => LeftOut(0),
+    };
+    tracing::info!("signaling: {line} ({}){more}", a.tracker.lock().describe());
 }
 
 fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {

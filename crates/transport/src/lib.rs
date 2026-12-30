@@ -9,11 +9,13 @@
 #![forbid(unsafe_code)]
 
 mod assembler;
+mod bitrate;
 mod keyframe;
 mod path;
 mod peer;
 mod turn_bridge;
 
+pub use bitrate::{CutReason, PacketTimes, RateCut};
 pub use path::{LinkStats, PathInfo, Traffic};
 pub use turn_bridge::RelayTransport;
 

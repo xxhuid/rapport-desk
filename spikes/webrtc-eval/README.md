@@ -26,6 +26,14 @@
 | `eu-cn-peak` | 130 ms | 15 ms | 3% | 6 Mbps | 大陆晚高峰 |
 | `capped-3m` | 40 ms | 0 | 0 | 3 Mbps | 带宽远低于想要的 8 Mbps，看拥塞控制会不会退让 |
 
+另有三个**中途换路径**的场景，只能按名字运行，要跑 60 秒。前 25 秒是局域网，画面基本静止；之后换成下面的路径，画面一直在动（丢包 0.5%、抖动 10 ms、队列最多 5 秒）：
+
+| 场景 | 单程延迟 | 带宽 | 代表 |
+|---|---|---|---|
+| `to-hotspot` | 60 ms | 1.5 Mbps | 换到手机热点（真机测试 R-7） |
+| `to-hotspot-3m` | 60 ms | 3 Mbps | 同上，快一些 |
+| `to-far` | 180 ms | 3 Mbps | 换到很远的线路 |
+
 ## 运行
 
 ```powershell
@@ -33,6 +41,8 @@ cargo run --release -- both all 30        # 两个库 × 全部场景 × 30 秒
 cargo run --release -- str0m eu-cn 60     # 单个组合
 $env:DUMP=1; cargo run --release -- webrtc-rs capped-3m 30   # 逐秒延迟和带宽估计
 ```
+
+`EST` 选择 webrtc-rs 的估计器做法（`src/estimator.rs`）：`base`（默认，现状）、`reset`（换路径后重新估计）、`guard`（按延迟退让）、`both`；`product` 直接用产品里的代码（`crates/transport/src/bitrate.rs`），`product-same` 同上，但告诉它路径类型没变。2026-12-30 的结果和结论见 [`docs/stage2-congestion-design.md`](../../docs/stage2-congestion-design.md)。
 
 `WRTC_PACING`（默认 2.5）设置 webrtc-rs 节奏器相对带宽估计的倍数，见下方"调参记录"。
 

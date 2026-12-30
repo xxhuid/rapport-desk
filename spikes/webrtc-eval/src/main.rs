@@ -1,8 +1,13 @@
 //! Stage 1.3 spike (ADR 0001): webrtc-rs vs str0m under identical load.
 //!
 //! Usage: webrtc-eval <webrtc-rs|str0m|both> [scenario|all] [seconds]
-//! Scenarios: clean, eu-cn, eu-cn-peak, capped-3m
+//! Scenarios: clean, eu-cn, eu-cn-peak, capped-3m; by name only:
+//! to-hotspot, to-hotspot-3m, to-far (60 s; EST chooses the estimator)
 
+#[path = "../../../crates/transport/src/bitrate.rs"]
+#[allow(dead_code)]
+mod bitrate;
+mod estimator;
 mod netem;
 mod s0;
 mod workload;
@@ -18,6 +23,10 @@ fn scenario(name: &str) -> Option<Impairment> {
     let ms = Duration::from_millis;
     Some(match name {
         "clean" => Impairment::NONE,
+        "to-hotspot" | "to-hotspot-3m" | "to-far" => Impairment {
+            one_way_delay: ms(2),
+            ..Impairment::NONE
+        },
         // Europe <-> mainland China, normal hours: ~220 ms RTT, light loss.
         "eu-cn" => Impairment {
             one_way_delay: ms(110),
@@ -44,6 +53,27 @@ fn scenario(name: &str) -> Option<Impairment> {
         },
         _ => return None,
     })
+}
+
+/// Scenarios whose path changes: LAN with a still picture for 25 s, then a
+/// phone hotspot (field test 2026-12-30, R-7) with a moving one.
+fn change(name: &str) -> Option<(Duration, Impairment)> {
+    // (bottleneck, one-way delay in ms)
+    let (rate, delay) = match name {
+        "to-hotspot" => (1_500_000, 60),
+        "to-hotspot-3m" => (3_000_000, 60),
+        // The quickest round trip on the old path says nothing here.
+        "to-far" => (3_000_000, 180),
+        _ => return None,
+    };
+    let hotspot = Impairment {
+        one_way_delay: Duration::from_millis(delay),
+        jitter: Duration::from_millis(10),
+        loss: 0.005,
+        rate_bps: Some(rate),
+        queue_limit: Duration::from_secs(5),
+    };
+    Some((Duration::from_secs(25), hotspot))
 }
 
 const SCENARIOS: [&str; 4] = ["clean", "eu-cn", "eu-cn-peak", "capped-3m"];
@@ -91,6 +121,8 @@ fn main() -> anyhow::Result<()> {
         max_bitrate_bps: 8_000_000,
         initial_bitrate_bps: 1_000_000,
         duration: Duration::from_secs(secs),
+        change: None,
+        still_bps: 1_400_000,
     };
 
     println!(
@@ -99,6 +131,11 @@ fn main() -> anyhow::Result<()> {
     println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
     for s in &scens {
         let imp = scenario(s).ok_or_else(|| anyhow::anyhow!("unknown scenario {s}"))?;
+        let mut w = w;
+        w.change = change(s);
+        if w.change.is_some() {
+            w.max_bitrate_bps = 20_000_000; // as the product
+        }
         for l in &libs {
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
             let rec = Arc::new(Mutex::new(Recorder::default()));

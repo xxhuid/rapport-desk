@@ -19,6 +19,10 @@ pub struct Workload {
     pub max_bitrate_bps: u64,
     pub initial_bitrate_bps: u64,
     pub duration: Duration,
+    /// The path changes to this one at this time; before that the picture
+    /// hardly moves and needs only `still_bps`.
+    pub change: Option<(Duration, crate::netem::Impairment)>,
+    pub still_bps: u64,
 }
 
 /// Builds one frame of roughly `target_bps / fps` bits (keyframes 8x).

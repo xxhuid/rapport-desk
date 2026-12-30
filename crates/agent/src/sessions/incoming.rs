@@ -23,19 +23,19 @@ use rapport_crypto::identity::PUBLIC_KEY_LEN;
 use rapport_crypto::{IdentityKey, PasswordRecord, SessionId};
 use rapport_keystore::SecretStore;
 use rapport_protocol::Channel;
-use rapport_protocol::v1::PathReport;
 use rapport_protocol::v1::{
     ControlMessage, ErrorCode, Hangup, IceCandidate as SealedCandidate, IceEndOfCandidates, Notice,
     NoticeKind, NoticeLevel, PeerEnvelope, Permission, QualityMode, Sealed, SessionDescription,
     SessionEstablished, TurnCredentials, TurnRefresh, control_message, peer_envelope,
     sealed_payload, signal_message,
 };
+use rapport_protocol::v1::{PathReport, PathType};
 use rapport_session::establish::{
     AgentEstablish, AgentProgress, Failure, FailureKind, SealedChannel, SecondFactor,
     SecondFactorError, check_description,
 };
 use rapport_session::log_limit::LogLimit;
-use rapport_session::path::{PathLog, combined_path};
+use rapport_session::path::{PathLog, PathLogLine, combined_path};
 use rapport_session::recovery::{RestartGate, TURN_REFRESH_MARGIN};
 use rapport_session::{AgentAction, AgentSession, Cause, Outgoing};
 use rapport_transport::{
@@ -836,6 +836,8 @@ impl Incoming {
             early_bytes: 0,
             path_log: PathLog::new(Instant::now()),
             dropped: LogLimit::default(),
+            rate_cuts: LogLimit::default(),
+            path_kind: None,
             restarts: RestartGate::default(),
             turn_expires_at_s,
             turn_refresh_sent: None,
@@ -851,6 +853,11 @@ impl Incoming {
             }
         }
         let end = self.live_loop(&mut live, events).await;
+        // Once connected the controller believes the control channel only;
+        // without this it would wait for us in vain.
+        if let (EndReason::Error, Some(code)) = (end.reason, end.code) {
+            self.control_hangup(&mut live, code).await;
+        }
         live.media = None;
         let _ = peer.close().await;
         end
@@ -1379,6 +1386,7 @@ impl Incoming {
         {
             let _ = live.peer.send(o.channel, &o.data).await;
         }
+        self.log_rate_cuts(live, now);
         if let Some(m) = &live.media {
             let bwe = live.peer.bandwidth_estimate_bps() / 1000;
             m.update_bandwidth(now, u32::try_from(bwe).unwrap_or(u32::MAX));
@@ -1389,6 +1397,22 @@ impl Incoming {
             report_path(&id, live, now).await;
         }
         None
+    }
+
+    fn log_rate_cuts(&self, live: &mut Live, now: Instant) {
+        for c in live.peer.take_rate_cuts() {
+            let Some(more) = live.rate_cuts.check(now, &c.reason.to_string()) else {
+                continue;
+            };
+            let took = c.took_ms.map_or(String::new(), |t| format!(", {t} ms"));
+            tracing::info!(
+                "session {:?}: send rate {} -> {} kbit/s ({}{took}){more}",
+                self.id,
+                c.from_kbps,
+                c.to_kbps,
+                c.reason
+            );
+        }
     }
 
     /// Executes session actions; `Some` ends the session.
@@ -1466,6 +1490,11 @@ impl Incoming {
                         .await;
                 }
                 AgentAction::Resumed => {
+                    let path = live.peer.path().await.map(|p| (p.path, p.relay_region));
+                    // Not known: rather too slow for a moment.
+                    let other = path.is_none() || path != live.path_kind;
+                    live.path_kind = path;
+                    live.peer.path_restarted(other);
                     let display_id = live.session.active_display();
                     let m = self
                         .host
@@ -1474,6 +1503,8 @@ impl Incoming {
                     if let Some((mode, kbps)) = live.quality {
                         m.set_quality(mode, kbps);
                     }
+                    let bwe = live.peer.bandwidth_estimate_bps() / 1000;
+                    m.update_bandwidth(Instant::now(), u32::try_from(bwe).unwrap_or(u32::MAX));
                     m.request_keyframe();
                     live.media = Some(m);
                     live.hurry = None;
@@ -1530,6 +1561,7 @@ async fn report_path(id: &str, live: &mut Live, now: Instant) {
     let Some(path) = stats.path else {
         return;
     };
+    live.path_kind = Some((path.path, path.relay_region.clone()));
     let rtt = live
         .session
         .rtt()
@@ -1545,7 +1577,15 @@ async fn report_path(id: &str, live: &mut Live, now: Instant) {
     let mut logged = report.clone();
     (logged.path, logged.relay_region) = (shown.0 as i32, shown.1);
     for line in live.path_log.record(now, &logged, &path.candidates) {
-        tracing::info!("session {id}: {line}");
+        // Whether the path is long or packets queue on it.
+        let packets = match (&line, stats.packet_times) {
+            (PathLogLine::Summary { .. }, Some(t)) => format!(
+                ", packets there and back {} ms, quickest {} ms",
+                t.latest_ms, t.quickest_ms
+            ),
+            _ => String::new(),
+        };
+        tracing::info!("session {id}: {line}{packets}");
     }
     let o = live.session.path_report(report);
     let _ = live.peer.send(o.channel, &o.data).await;
@@ -1570,6 +1610,10 @@ struct Live {
     path_log: PathLog,
     /// For the warnings about sealed messages that do not open.
     dropped: LogLimit,
+    /// For the steps down of the send rate, one line per reason.
+    rate_cuts: LogLimit,
+    /// Our path when it was last looked at: type and relay region.
+    path_kind: Option<(PathType, String)>,
     /// ICE restarts accepted in the last minute (design §5.3).
     restarts: RestartGate,
     /// When the relay credentials in use expire (UTC seconds).

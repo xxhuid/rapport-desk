@@ -41,9 +41,9 @@ pub struct Restarter {
     /// The agent's, from the sealed answer the session started with.
     agent_fp: [u8; 32],
     attempts: Option<Attempts>,
-    /// For the warnings about sealed messages that do not open: signaling
-    /// could send them without end.
-    dropped: LogLimit,
+    /// For lines about messages from signaling: it could send them without
+    /// end.
+    log: LogLimit,
 }
 
 impl std::fmt::Debug for Restarter {
@@ -65,7 +65,7 @@ impl Restarter {
             own_fp,
             agent_fp,
             attempts: None,
-            dropped: LogLimit::default(),
+            log: LogLimit::default(),
         }
     }
 
@@ -162,7 +162,11 @@ impl Restarter {
             // E.g. `PEER_OFFLINE`: the agent may come back within the 30 s
             // (design §5.2 step 8); the session layer gives up in time.
             Inbound::Error(e) => {
-                tracing::info!("signaling during the session: {:?}", e.code());
+                // One for every message sent to an agent that is gone.
+                let line = format!("signaling during the session: {:?}", e.code());
+                if let Some(more) = self.log.check(Instant::now(), &line) {
+                    tracing::info!("{line}{more}");
+                }
                 Ok(())
             }
         }
@@ -187,7 +191,7 @@ impl Restarter {
             // and it must not end a working session (review of PR #68,
             // finding 3). The channel stays usable for genuine messages.
             Err(f) if self.channel.tolerates_loss() => {
-                if let Some(more) = self.dropped.check(Instant::now(), &f.to_string()) {
+                if let Some(more) = self.log.check(Instant::now(), &f.to_string()) {
                     tracing::warn!("security: sealed message from signaling dropped: {f}{more}");
                 }
                 return Ok(());
